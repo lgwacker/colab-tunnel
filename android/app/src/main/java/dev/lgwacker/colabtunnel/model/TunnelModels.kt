@@ -2,6 +2,8 @@ package dev.lgwacker.colabtunnel.model
 
 import org.json.JSONObject
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
@@ -110,6 +112,7 @@ data class TunnelStatus(
     val activeConnections: Int = 0,
     val connectedSinceUnix: Long = 0L,
     val lastActivityUnix: Long = 0L,
+    val lastSleepUnix: Long = 0L,
     val channels: Map<String, ChannelStatus> = emptyMap(),
     val lastError: String = "",
 ) {
@@ -166,6 +169,7 @@ data class TunnelStatus(
                 activeConnections = root.optInt("active_connections", 0).coerceAtLeast(0),
                 connectedSinceUnix = root.optLong("connected_since_unix", 0L).coerceAtLeast(0L),
                 lastActivityUnix = root.optLong("last_activity_unix", 0L).coerceAtLeast(0L),
+                lastSleepUnix = root.optLong("last_sleep_unix", 0L).coerceAtLeast(0L),
                 channels = channels,
                 lastError = root.optString("last_error", ""),
             )
@@ -216,6 +220,34 @@ fun formatIdleCountdown(idleTimeoutSeconds: Int, idleRemainingSeconds: Int): Str
     } else {
         "${seconds}s"
     }
+}
+
+/** Short elapsed duration since an epoch-second timestamp (e.g. `agora`, `4m`, `1h 12m`, `2d 3h`). */
+fun formatElapsedShort(sinceUnix: Long, nowUnix: Long = Instant.now().epochSecond): String {
+    if (sinceUnix <= 0L) return ""
+    val diffSeconds = (nowUnix - sinceUnix).coerceAtLeast(0L)
+    return when {
+        diffSeconds < 60L -> "agora"
+        diffSeconds < 3600L -> "${diffSeconds / 60L}m"
+        diffSeconds < 86400L -> {
+            val hours = diffSeconds / 3600L
+            val minutes = (diffSeconds % 3600L) / 60L
+            if (minutes > 0L) "${hours}h ${minutes}m" else "${hours}h"
+        }
+        else -> {
+            val days = diffSeconds / 86400L
+            val hours = (diffSeconds % 86400L) / 3600L
+            if (hours > 0L) "${days}d ${hours}h" else "${days}d"
+        }
+    }
+}
+
+private val LOCAL_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+
+/** Formats an epoch-second timestamp as local 24-hour `HH:mm`, or blank when unset. */
+fun formatLocalTimeHHMM(epochSeconds: Long, zoneId: ZoneId = ZoneId.systemDefault()): String {
+    if (epochSeconds <= 0L) return ""
+    return Instant.ofEpochSecond(epochSeconds).atZone(zoneId).format(LOCAL_TIME_FORMATTER)
 }
 
 /** Quota severity buckets shared with the Go quota reporter (`ok` / `warn` / `crit`). */

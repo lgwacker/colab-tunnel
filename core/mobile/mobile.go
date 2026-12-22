@@ -135,7 +135,7 @@ func (e *Engine) UpdateIdleTimeoutSeconds(seconds int32) {
 // GetStatusJSON returns the current status snapshot as JSON.
 func (e *Engine) GetStatusJSON() string {
 	if e == nil || e.inner == nil {
-		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"channels":{},"last_error":""}`
+		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"last_sleep_unix":0,"channels":{},"last_error":""}`
 	}
 	return e.inner.GetStatusJSON()
 }

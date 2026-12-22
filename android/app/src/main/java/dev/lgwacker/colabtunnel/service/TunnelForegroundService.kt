@@ -129,6 +129,7 @@ class TunnelForegroundService : Service() {
         when (val action = intent?.action) {
             ACTION_STOP -> submitStop()
             ACTION_REFRESH_QUOTAS -> submitRefreshQuotas()
+            ACTION_SYNC_SCREEN_STATE -> submitSyncScreenState()
             ACTION_START_STANDBY, ACTION_WAKE, ACTION_SLEEP, ACTION_RECONNECT, ACTION_RELOAD_CONFIG, null, "" -> {
                 // Uma nova solicitação explícita do usuário cancela um agendamento de parada ainda pendente.
                 if (stopping) {
@@ -218,6 +219,24 @@ class TunnelForegroundService : Service() {
         }
     }
 
+    private fun syncScreenState(eng: Engine) {
+        try {
+            eng.notifyScreenState(powerManager.isInteractive)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao sincronizar estado da tela", t)
+        }
+    }
+
+    private fun submitSyncScreenState() {
+        engineExecutor.execute {
+            if (destroyed || stopping) return@execute
+            // Sem engine ativo (ex.: serviço em espera/parada), não cria engine nem acorda o túnel.
+            val eng = engine ?: return@execute
+            syncScreenState(eng)
+            syncStatusFromEngine(eng)
+        }
+    }
+
     private fun syncStatusFromEngine(eng: Engine) {
         try {
             val raw = eng.getStatusJSON()
@@ -234,6 +253,7 @@ class TunnelForegroundService : Service() {
             if (destroyed || stopping) return@execute
             try {
                 val eng = ensureEngineStarted()
+                syncScreenState(eng)
                 syncStatusFromEngine(eng)
             } catch (t: Throwable) {
                 handleEngineError("Falha ao iniciar em espera", t)
@@ -246,6 +266,7 @@ class TunnelForegroundService : Service() {
             if (destroyed || stopping) return@execute
             try {
                 val eng = ensureEngineStarted()
+                syncScreenState(eng)
                 eng.wakeNow()
                 syncStatusFromEngine(eng)
             } catch (t: Throwable) {
@@ -272,6 +293,7 @@ class TunnelForegroundService : Service() {
             if (destroyed || stopping) return@execute
             try {
                 val eng = ensureEngineStarted()
+                syncScreenState(eng)
                 eng.sleepNow()
                 eng.wakeNow()
                 syncStatusFromEngine(eng)
@@ -298,6 +320,7 @@ class TunnelForegroundService : Service() {
             }
             try {
                 val eng = ensureEngineStarted()
+                syncScreenState(eng)
                 val raw = eng.fetchQuotasJSON()
                 if (raw.isBlank()) {
                     quotasFlow.update { it.copy(isLoading = false, errorMessage = null) }
@@ -570,6 +593,9 @@ class TunnelForegroundService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
         }
+        // ACTION_SCREEN_ON/OFF são protected broadcasts do sistema: no Android 14–16 eles são
+        // entregues a receivers registrados com RECEIVER_NOT_EXPORTED, que ao mesmo tempo impedem
+        // que apps de terceiros forjem esses broadcasts.
         ContextCompat.registerReceiver(
             this,
             screenReceiver,
@@ -603,6 +629,7 @@ class TunnelForegroundService : Service() {
         const val ACTION_RECONNECT = "dev.lgwacker.colabtunnel.action.RECONNECT"
         const val ACTION_RELOAD_CONFIG = "dev.lgwacker.colabtunnel.action.RELOAD_CONFIG"
         const val ACTION_REFRESH_QUOTAS = "dev.lgwacker.colabtunnel.action.REFRESH_QUOTAS"
+        const val ACTION_SYNC_SCREEN_STATE = "dev.lgwacker.colabtunnel.action.SYNC_SCREEN_STATE"
 
         private const val ENGINE_STATE_DIR_NAME = "engine-state"
         private const val QUOTAS_CACHE_FILE_NAME = "quotas_cache.json"
@@ -667,6 +694,16 @@ class TunnelForegroundService : Service() {
         fun refreshQuotas(context: Context) {
             if (_isRunningFlow.value) {
                 sendAction(context.applicationContext, ACTION_REFRESH_QUOTAS)
+            }
+        }
+
+        /**
+         * Sincroniza o estado de tela com o engine já em execução (chamado ao voltar ao app).
+         * Não inicia o serviço nem cria engine quando o serviço está parado.
+         */
+        fun syncScreenState(context: Context) {
+            if (_isRunningFlow.value) {
+                sendAction(context.applicationContext, ACTION_SYNC_SCREEN_STATE)
             }
         }
 

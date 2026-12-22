@@ -1547,14 +1547,26 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 		t.Fatalf("dial calls = %d, want 1", dial)
 	}
 
-	// Screen off with no bytes for >= idleTimeout -> clean sleep to STANDBY.
+	// Screen off starts a fresh idleTimeout grace period: it must not sleep
+	// immediately even though the fake clock was already past idleTimeout.
 	env.engine.NotifyScreenState(false)
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected || st.ScreenOn {
+		t.Fatalf("state right after screen off = %+v, want CONNECTED with screen_on=false", st)
+	}
+	if st := env.engine.GetStatus(); st.LastSleepUnix != 0 {
+		t.Fatalf("last_sleep_unix = %d before any sleep, want 0", st.LastSleepUnix)
+	}
+	clk.Advance(301 * time.Second)
 	st := waitForState(t, env.engine, StateStandby, 2*time.Second)
 	if st.ScreenOn {
 		t.Fatal("status.ScreenOn = true after NotifyScreenState(false)")
 	}
 	if st.ConnectedSinceUnix != 0 {
 		t.Fatalf("connected_since_unix = %d after idle sleep", st.ConnectedSinceUnix)
+	}
+	if st.LastSleepUnix == 0 {
+		t.Fatalf("last_sleep_unix = 0 after idle sleep, want > 0")
 	}
 	if dial, _, _, _ := env.counts(); dial != 1 {
 		t.Fatalf("idle sleep dialed SSH again: %d", dial)
@@ -1573,10 +1585,10 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 		t.Fatalf("dial calls after rewake = %d, want 2", dial)
 	}
 
-	// Real bytes keep advancing lastActivity so an active transfer is never
-	// interrupted while the screen is off.
+	// Real burst bytes (>= noise threshold) keep advancing lastActivity so an
+	// active transfer is never interrupted while the screen is off.
 	clk.Advance(200 * time.Second)
-	activityPayload := []byte("keep-working")
+	activityPayload := bytes.Repeat([]byte("k"), 1500) // tx+rx = 3000 >= 2048
 	if got := echoThrough(t, t3Addr, activityPayload); !bytes.Equal(got, activityPayload) {
 		t.Fatalf("activity echo mismatch")
 	}
@@ -1638,6 +1650,321 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	env.engine.UpdateIdleTimeoutSeconds(1)
 	clk.Advance(2 * time.Second)
 	waitForState(t, env.engine, StateStandby, 2*time.Second)
+}
+
+func TestSmartIdleNoiseFloor(t *testing.T) {
+	t.Run("a_tiny_periodic_frames_sleep_after_idle_timeout", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		wakeAt := clk.Now()
+		env.engine.NotifyScreenState(false)
+
+		// Periodic tiny WebSocket ping/pong frames every 10s (32 tx + 32 rx =
+		// 64 B). Each 30s noise window accumulates at most 3 frames = 192 B,
+		// well below the 2048 B threshold, so lastActivity must not advance,
+		// while UI byte counters still accumulate.
+		var wantBytes int64
+		for i := 0; i < 5; i++ {
+			clk.Advance(10 * time.Second)
+			env.engine.addBytes("t3", 32, 32)
+			wantBytes += 32
+			st := env.engine.GetStatus()
+			if st.State != StateConnected {
+				t.Fatalf("state after frame %d = %q, want CONNECTED", i+1, st.State)
+			}
+			if st.LastActivityUnix != wakeAt.Unix() {
+				t.Fatalf("last_activity_unix = %d after frame %d, want %d", st.LastActivityUnix, i+1, wakeAt.Unix())
+			}
+			ch := st.Channels["t3"]
+			if ch.TxBytes != wantBytes || ch.RxBytes != wantBytes {
+				t.Fatalf("t3 counters after frame %d = tx %d rx %d, want %d/%d", i+1, ch.TxBytes, ch.RxBytes, wantBytes, wantBytes)
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state at 50s idle = %q, want CONNECTED", st.State)
+		}
+		clk.Advance(61 * time.Second)
+		st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+		ch := st.Channels["t3"]
+		if ch.TxBytes != wantBytes || ch.RxBytes != wantBytes {
+			t.Fatalf("t3 counters after sleep = tx %d rx %d, want %d/%d", ch.TxBytes, ch.RxBytes, wantBytes, wantBytes)
+		}
+	})
+
+	t.Run("b_real_burst_keeps_connected", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		env.engine.NotifyScreenState(false)
+		burst := bytes.Repeat([]byte("b"), 1200) // tx+rx = 2400 >= 2048
+		var t3Bytes int64
+		sendBurst := func() {
+			t.Helper()
+			if got := echoThrough(t, t3Addr, burst); !bytes.Equal(got, burst) {
+				t.Fatalf("burst echo mismatch")
+			}
+			t3Bytes += int64(len(burst))
+			waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
+		}
+
+		clk.Advance(30 * time.Second)
+		sendBurst()
+		burstAt := clk.Now()
+		if st := env.engine.GetStatus(); st.LastActivityUnix != burstAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after burst, want %d", st.LastActivityUnix, burstAt.Unix())
+		}
+		// 40s after the burst (70s since connect > original 60s timeout): stays CONNECTED.
+		clk.Advance(40 * time.Second)
+		time.Sleep(100 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state 40s after burst = %q, want CONNECTED", st.State)
+		}
+		sendBurst()
+		burstAt = clk.Now()
+		if st := env.engine.GetStatus(); st.LastActivityUnix != burstAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after second burst, want %d", st.LastActivityUnix, burstAt.Unix())
+		}
+		clk.Advance(40 * time.Second)
+		time.Sleep(100 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state 40s after second burst = %q, want CONNECTED", st.State)
+		}
+		if st := env.engine.GetStatus(); st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d while continuously active, want 0", st.LastSleepUnix)
+		}
+		clk.Advance(21 * time.Second) // 61s since last burst
+		st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+	})
+
+	t.Run("c_tiny_socks5_traffic_keeps_connected", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+			env.cfg.ReverseSocksPort = 49381
+			env.opts.SocksOptions.LookupIP = func(_ context.Context, _, host string) ([]net.IP, error) {
+				if host == "example.com" {
+					return []net.IP{net.ParseIP("93.184.216.34")}, nil
+				}
+				return nil, fmt.Errorf("unexpected lookup %q", host)
+			}
+			env.opts.SocksOptions.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, env.echo.addr)
+			}
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+		env.engine.NotifyScreenState(false)
+
+		// Tiny reverse SOCKS5 payload (4 bytes each way), far below the 2048 B
+		// forward threshold, must keep the tunnel awake.
+		clk.Advance(30 * time.Second)
+		conn, err := net.DialTimeout("tcp", vmForwardAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial VM forward listener: %v", err)
+		}
+		if rep := socks5Connect(t, conn, 0x03, "example.com", 80); rep != 0x00 {
+			_ = conn.Close()
+			t.Fatalf("socks CONNECT rep = 0x%02x, want 0x00", rep)
+		}
+		tiny := []byte("ping")
+		if _, err := conn.Write(tiny); err != nil {
+			_ = conn.Close()
+			t.Fatalf("socks write: %v", err)
+		}
+		got := make([]byte, len(tiny))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			_ = conn.Close()
+			t.Fatalf("socks read echo: %v", err)
+		}
+		if !bytes.Equal(got, tiny) {
+			_ = conn.Close()
+			t.Fatalf("socks echo = %q, want %q", got, tiny)
+		}
+		_ = conn.Close()
+		waitForCondition(t, 3*time.Second, "socks5 tiny byte accounting", func() bool {
+			ch := env.engine.GetStatus().Channels["socks5"]
+			return ch.Active == 0 && ch.TxBytes >= int64(len(tiny)) && ch.RxBytes >= int64(len(tiny))
+		})
+		socksAt := clk.Now()
+		if st := env.engine.GetStatus(); st.LastActivityUnix != socksAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after tiny socks5 frame, want %d", st.LastActivityUnix, socksAt.Unix())
+		}
+
+		// Even a 1-byte socks5 frame must advance lastActivity immediately.
+		clk.Advance(20 * time.Second)
+		env.engine.addBytes("socks5", 1, 0)
+		socksAt = clk.Now()
+		if st := env.engine.GetStatus(); st.LastActivityUnix != socksAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after tiny socks5 addBytes, want %d", st.LastActivityUnix, socksAt.Unix())
+		}
+		// 40s later: 60s since the real connection but only 40s since the last
+		// socks5 byte -> still CONNECTED.
+		clk.Advance(40 * time.Second)
+		time.Sleep(100 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state after tiny socks5 traffic = %q, want CONNECTED", st.State)
+		}
+		clk.Advance(21 * time.Second) // 61s since last socks5 byte
+		st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+	})
+
+	t.Run("d_screen_off_resets_full_grace_period", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+		// Screen on for 3x idleTimeout with zero traffic: never sleeps.
+		clk.Advance(180 * time.Second)
+		time.Sleep(120 * time.Millisecond)
+		st := env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state with screen on after 3x timeout = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d with screen on, want 0", st.LastSleepUnix)
+		}
+
+		// Screen off starts a fresh full idleTimeout countdown.
+		env.engine.NotifyScreenState(false)
+		screenOffAt := clk.Now()
+		if st := env.engine.GetStatus(); st.LastActivityUnix != screenOffAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after screen off, want %d", st.LastActivityUnix, screenOffAt.Unix())
+		}
+		time.Sleep(120 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state right after screen off = %q, want CONNECTED", st.State)
+		}
+		clk.Advance(59 * time.Second)
+		time.Sleep(100 * time.Millisecond)
+		if st := env.engine.GetStatus(); st.State != StateConnected {
+			t.Fatalf("state 59s after screen off = %q, want CONNECTED", st.State)
+		}
+		clk.Advance(2 * time.Second) // 61s after screen off
+		st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+		if st.LastSleepUnix <= screenOffAt.Unix() {
+			t.Fatalf("last_sleep_unix = %d, want after screen-off %d", st.LastSleepUnix, screenOffAt.Unix())
+		}
+	})
+
+	t.Run("e_reconnect_preserves_last_sleep_and_sleepnow_records_it", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		env.engine.NotifyScreenState(false)
+		clk.Advance(61 * time.Second)
+		st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+		idleSleepAt := clk.Now()
+		if idleSleepAt.Unix() <= 0 || st.LastSleepUnix != idleSleepAt.Unix() {
+			t.Fatalf("last_sleep_unix = %d after idle sleep, want %d", st.LastSleepUnix, idleSleepAt.Unix())
+		}
+
+		// Reconnect after idle sleep preserves last_sleep_unix while updating
+		// connected_since_unix.
+		clk.Advance(120 * time.Second)
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after idle sleep: %v", err)
+		}
+		reconnectAt := clk.Now()
+		st = waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if st.ConnectedSinceUnix != reconnectAt.Unix() {
+			t.Fatalf("connected_since_unix = %d, want %d", st.ConnectedSinceUnix, reconnectAt.Unix())
+		}
+		if st.LastSleepUnix != idleSleepAt.Unix() {
+			t.Fatalf("last_sleep_unix = %d after reconnect, want preserved %d", st.LastSleepUnix, idleSleepAt.Unix())
+		}
+
+		// Manual SleepNow from CONNECTED records the new last sleep time.
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow from CONNECTED: %v", err)
+		}
+		st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+		manualSleepAt := clk.Now()
+		if manualSleepAt.Unix() <= idleSleepAt.Unix() {
+			t.Fatalf("manual sleep timestamp %d not after idle sleep %d", manualSleepAt.Unix(), idleSleepAt.Unix())
+		}
+		if st.LastSleepUnix != manualSleepAt.Unix() {
+			t.Fatalf("last_sleep_unix = %d after SleepNow, want %d", st.LastSleepUnix, manualSleepAt.Unix())
+		}
+
+		// SleepNow while already STANDBY must not overwrite last_sleep_unix.
+		clk.Advance(45 * time.Second)
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow in STANDBY: %v", err)
+		}
+		if st := env.engine.GetStatus(); st.State != StateStandby || st.LastSleepUnix != manualSleepAt.Unix() {
+			t.Fatalf("SleepNow in STANDBY changed status: %+v", st)
+		}
+
+		// SleepNow while STOPPED must not overwrite last_sleep_unix either.
+		clk.Advance(45 * time.Second)
+		if err := env.engine.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow after Stop: %v", err)
+		}
+		st = env.engine.GetStatus()
+		if st.State != StateStopped {
+			t.Fatalf("state after Stop = %q, want STOPPED", st.State)
+		}
+		if st.LastSleepUnix != manualSleepAt.Unix() {
+			t.Fatalf("last_sleep_unix = %d after stopped SleepNow, want %d", st.LastSleepUnix, manualSleepAt.Unix())
+		}
+	})
 }
 
 func TestTOFUHostKeyPinning(t *testing.T) {
@@ -2254,7 +2581,8 @@ func TestStatusJSONSchemaAndLifecycleUpdates(t *testing.T) {
 		"state": true, "detail": true, "session_name": true, "screen_on": true,
 		"idle_timeout_seconds": true, "idle_remaining_seconds": true,
 		"active_connections": true, "connected_since_unix": true,
-		"last_activity_unix": true, "channels": true, "last_error": true,
+		"last_activity_unix": true, "last_sleep_unix": true,
+		"channels": true, "last_error": true,
 	}
 	if len(decoded) != len(expectedKeys) {
 		t.Fatalf("status JSON keys = %v, want exactly %v", decoded, expectedKeys)

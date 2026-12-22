@@ -67,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,6 +99,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.lgwacker.colabtunnel.model.ChannelStatus
 import dev.lgwacker.colabtunnel.model.OAuthTokenResponse
 import dev.lgwacker.colabtunnel.model.QuotaStatus
@@ -109,7 +111,9 @@ import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.model.displayLabel
 import dev.lgwacker.colabtunnel.model.formatBytes
 import dev.lgwacker.colabtunnel.model.formatDownloadCounter
+import dev.lgwacker.colabtunnel.model.formatElapsedShort
 import dev.lgwacker.colabtunnel.model.formatIdleCountdown
+import dev.lgwacker.colabtunnel.model.formatLocalTimeHHMM
 import dev.lgwacker.colabtunnel.model.formatQuotaNumber
 import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
 import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
@@ -126,6 +130,7 @@ import dev.lgwacker.colabtunnel.ui.theme.tunnelStateColor
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -156,13 +161,19 @@ fun DashboardScreen(
     onRefreshUpdatePermission: () -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val context = LocalContext.current
     val currentOnRefreshUpdatePermission by rememberUpdatedState(onRefreshUpdatePermission)
+    val currentIsServiceRunning by rememberUpdatedState(isServiceRunning)
 
     DisposableEffect(lifecycleOwner) {
         val observer = object : LifecycleEventObserver {
             override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     currentOnRefreshUpdatePermission()
+                    if (currentIsServiceRunning) {
+                        // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
+                        TunnelForegroundService.syncScreenState(context)
+                    }
                 }
             }
         }
@@ -520,9 +531,23 @@ private fun StatusHeroCard(
     isServiceRunning: Boolean,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val accent = tunnelStateColor(status.state)
     val showingActiveState = status.state == TunnelState.CONNECTED || status.state == TunnelState.CONNECTING
     val runningOrActive = isServiceRunning || status.isRunning
+
+    // Ticker leve apenas em primeiro plano: repeatOnLifecycle(STARTED) cancela o loop ao ir para
+    // segundo plano ou apagar a tela, garantindo zero wakeups fora de uso.
+    var nowUnix by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+    LaunchedEffect(lifecycleOwner, status.state, status.connectedSinceUnix) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            nowUnix = System.currentTimeMillis() / 1000L
+            while (status.state == TunnelState.CONNECTED) {
+                delay(15_000L)
+                nowUnix = System.currentTimeMillis() / 1000L
+            }
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -544,15 +569,58 @@ private fun StatusHeroCard(
                 )
             }
             Spacer(Modifier.height(8.dp))
-            val subtitle = if (status.state == TunnelState.CONNECTED) {
-                val connectionsLabel = if (status.activeConnections == 1) {
-                    "1 ativa"
-                } else {
-                    "${status.activeConnections} ativas"
-                }
-                "Ocioso em ${formatIdleCountdown(status.idleTimeoutSeconds, status.idleRemainingSeconds)} • $connectionsLabel"
+            val lastSleepHHMM = if (status.lastSleepUnix > 0L) {
+                formatLocalTimeHHMM(status.lastSleepUnix)
             } else {
-                status.detail.ifBlank { status.state.shortDescription }
+                ""
+            }
+            val subtitle: String
+            val secondaryLine: String?
+            when (status.state) {
+                TunnelState.CONNECTED -> {
+                    val connectionsLabel = if (status.activeConnections == 1) {
+                        "1 ativa"
+                    } else {
+                        "${status.activeConnections} ativas"
+                    }
+                    val elapsed = formatElapsedShort(status.connectedSinceUnix, nowUnix)
+                    subtitle = when {
+                        elapsed == "agora" -> "Conectado agora • $connectionsLabel"
+                        elapsed.isNotEmpty() -> "Conectado há $elapsed • $connectionsLabel"
+                        else -> "Ocioso em ${
+                            formatIdleCountdown(status.idleTimeoutSeconds, status.idleRemainingSeconds)
+                        } • $connectionsLabel"
+                    }
+                    val idlePolicy = if (status.idleTimeoutSeconds > 0) {
+                        val timeoutLabel = if (
+                            status.idleTimeoutSeconds % 60 == 0 && status.idleTimeoutSeconds >= 60
+                        ) {
+                            "${status.idleTimeoutSeconds / 60}m"
+                        } else {
+                            formatIdleCountdown(status.idleTimeoutSeconds, status.idleTimeoutSeconds)
+                        }
+                        "Dorme após $timeoutLabel ocioso"
+                    } else {
+                        "Sono automático desativado"
+                    }
+                    secondaryLine = if (lastSleepHHMM.isNotEmpty()) {
+                        "$idlePolicy · último sono $lastSleepHHMM"
+                    } else {
+                        idlePolicy
+                    }
+                }
+                TunnelState.STANDBY -> {
+                    subtitle = if (lastSleepHHMM.isNotEmpty()) {
+                        "Dormiu às $lastSleepHHMM • acorda ao abrir o T3"
+                    } else {
+                        "Acorda automaticamente ao abrir o T3"
+                    }
+                    secondaryLine = null
+                }
+                else -> {
+                    subtitle = status.detail.ifBlank { status.state.shortDescription }
+                    secondaryLine = null
+                }
             }
             Text(
                 text = subtitle,
@@ -560,6 +628,17 @@ private fun StatusHeroCard(
                 fontSize = 13.sp,
                 color = TunnelColors.TextSecondary,
             )
+            if (secondaryLine != null) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = secondaryLine,
+                    style = TabularMonoStyle,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             if (status.lastError.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))

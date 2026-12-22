@@ -12,7 +12,9 @@ import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.model.displayLabel
 import dev.lgwacker.colabtunnel.model.formatBytes
 import dev.lgwacker.colabtunnel.model.formatDownloadCounter
+import dev.lgwacker.colabtunnel.model.formatElapsedShort
 import dev.lgwacker.colabtunnel.model.formatIdleCountdown
+import dev.lgwacker.colabtunnel.model.formatLocalTimeHHMM
 import dev.lgwacker.colabtunnel.model.formatQuotaNumber
 import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
 import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
@@ -26,6 +28,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 
 class TunnelModelsTest {
@@ -69,6 +72,7 @@ class TunnelModelsTest {
               "active_connections": 3,
               "connected_since_unix": 1766400000,
               "last_activity_unix": 1766400123,
+              "last_sleep_unix": 1766400456,
               "channels": {
                 "t3": {"port": 49378, "enabled": true, "active": 2, "tx_bytes": 2048, "rx_bytes": 4096},
                 "opencode": {"port": 49377, "enabled": true, "active": 1, "tx_bytes": 1023, "rx_bytes": 0},
@@ -88,6 +92,7 @@ class TunnelModelsTest {
         assertEquals(3, status.activeConnections)
         assertEquals(1766400000L, status.connectedSinceUnix)
         assertEquals(1766400123L, status.lastActivityUnix)
+        assertEquals(1766400456L, status.lastSleepUnix)
         assertEquals("", status.lastError)
         assertTrue(status.isActive)
         assertTrue(status.isRunning)
@@ -106,6 +111,7 @@ class TunnelModelsTest {
         assertTrue(status.screenOn)
         assertEquals(300, status.idleTimeoutSeconds)
         assertEquals(0, status.activeConnections)
+        assertEquals(0L, status.lastSleepUnix)
         assertTrue(status.isRunning)
         assertFalse(status.isActive)
 
@@ -116,6 +122,18 @@ class TunnelModelsTest {
         assertFalse(status.t3.enabled)
         assertFalse(status.opencode.enabled)
         assertFalse(status.socks5.enabled)
+    }
+
+    @Test
+    fun `last sleep timestamp defaults to zero and clamps negative values`() {
+        val omitted = TunnelStatus.fromJson("""{"state":"STANDBY"}""")
+        assertEquals(0L, omitted.lastSleepUnix)
+
+        val negative = TunnelStatus.fromJson("""{"state":"STANDBY","last_sleep_unix":-123}""")
+        assertEquals(0L, negative.lastSleepUnix)
+
+        val valid = TunnelStatus.fromJson("""{"state":"STANDBY","last_sleep_unix":1766400456}""")
+        assertEquals(1766400456L, valid.lastSleepUnix)
     }
 
     @Test
@@ -168,6 +186,76 @@ class TunnelModelsTest {
         assertEquals("2.5 MB", formatBytes(2_621_440L))
         assertEquals("1.00 GB", formatBytes(1024L * 1024L * 1024L))
         assertEquals("1.50 GB", formatBytes(1024L * 1024L * 1024L * 3L / 2L))
+    }
+
+    @Test
+    fun `format elapsed short covers invalid future and unit buckets`() {
+        val now = Instant.parse("2026-12-22T12:00:00Z").epochSecond
+
+        assertEquals("", formatElapsedShort(0L, now))
+        assertEquals("", formatElapsedShort(-10L, now))
+
+        // Future timestamps clamp to zero elapsed seconds.
+        assertEquals("agora", formatElapsedShort(now + 120L, now))
+        assertEquals("agora", formatElapsedShort(now, now))
+        assertEquals("agora", formatElapsedShort(now - 59L, now))
+
+        assertEquals("1m", formatElapsedShort(now - 60L, now))
+        assertEquals("4m", formatElapsedShort(now - 240L, now))
+        assertEquals("59m", formatElapsedShort(now - 3599L, now))
+        assertEquals("1h", formatElapsedShort(now - 3600L, now))
+        assertEquals("1h 12m", formatElapsedShort(now - (3600L + 12L * 60L), now))
+        assertEquals("2h", formatElapsedShort(now - 7200L, now))
+        assertEquals("23h 59m", formatElapsedShort(now - 86399L, now))
+        assertEquals("1d", formatElapsedShort(now - 86400L, now))
+        assertEquals("2d 3h", formatElapsedShort(now - (2L * 86400L + 3L * 3600L), now))
+        assertEquals("3d", formatElapsedShort(now - 3L * 86400L, now))
+    }
+
+    @Test
+    fun `format local time hhmm handles invalid utc sao paulo zeros and midnight`() {
+        val utc = ZoneId.of("UTC")
+        val saoPaulo = ZoneId.of("America/Sao_Paulo")
+
+        assertEquals("", formatLocalTimeHHMM(0L, utc))
+        assertEquals("", formatLocalTimeHHMM(-1L, saoPaulo))
+
+        val eveningUtc = Instant.parse("2026-07-15T19:52:00Z").epochSecond
+        assertEquals("19:52", formatLocalTimeHHMM(eveningUtc, utc))
+        assertEquals("16:52", formatLocalTimeHHMM(eveningUtc, saoPaulo))
+
+        val eveningInSaoPaulo = Instant.parse("2026-07-15T22:52:00Z").epochSecond
+        assertEquals("19:52", formatLocalTimeHHMM(eveningInSaoPaulo, saoPaulo))
+
+        val morningUtc = Instant.parse("2026-07-15T08:05:00Z").epochSecond
+        assertEquals("08:05", formatLocalTimeHHMM(morningUtc, utc))
+        assertEquals("05:05", formatLocalTimeHHMM(morningUtc, saoPaulo))
+
+        val morningInSaoPaulo = Instant.parse("2026-07-15T11:05:00Z").epochSecond
+        assertEquals("08:05", formatLocalTimeHHMM(morningInSaoPaulo, saoPaulo))
+
+        val midnightInSaoPaulo = Instant.parse("2026-07-16T03:00:00Z").epochSecond
+        assertEquals("00:00", formatLocalTimeHHMM(midnightInSaoPaulo, saoPaulo))
+        assertEquals("03:00", formatLocalTimeHHMM(midnightInSaoPaulo, utc))
+    }
+
+    @Test
+    fun `format local time hhmm is locale independent`() {
+        val previous = Locale.getDefault()
+        val utc = ZoneId.of("UTC")
+        val saoPaulo = ZoneId.of("America/Sao_Paulo")
+        val morning = Instant.parse("2026-07-15T08:05:00Z").epochSecond
+        val eveningInSaoPaulo = Instant.parse("2026-07-15T22:52:00Z").epochSecond
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("08:05", formatLocalTimeHHMM(morning, utc))
+            Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+            assertEquals("08:05", formatLocalTimeHHMM(morning, utc))
+            assertEquals("05:05", formatLocalTimeHHMM(morning, saoPaulo))
+            assertEquals("19:52", formatLocalTimeHHMM(eveningInSaoPaulo, saoPaulo))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test

@@ -46,7 +46,12 @@ const (
 	defaultIdleCheckInterval      = 5 * time.Second
 	defaultConflictFastRetryDelay = 8 * time.Second
 	defaultConnectTimeout         = 90 * time.Second
-	statusThrottleInterval        = 200 * time.Millisecond
+	defaultIdleNoiseWindow        = 30 * time.Second
+	// defaultIdleActivityThresholdBytes is the per-window byte threshold that
+	// distinguishes real traffic from tiny WebSocket keepalive frames while the
+	// screen is off.
+	defaultIdleActivityThresholdBytes = int64(2048)
+	statusThrottleInterval            = 200 * time.Millisecond
 )
 
 // ChannelStats is the per-channel status exposed to Android.
@@ -70,6 +75,7 @@ type Status struct {
 	ActiveConnections    int                     `json:"active_connections"`
 	ConnectedSinceUnix   int64                   `json:"connected_since_unix"`
 	LastActivityUnix     int64                   `json:"last_activity_unix"`
+	LastSleepUnix        int64                   `json:"last_sleep_unix"`
 	Channels             map[string]ChannelStats `json:"channels"`
 	LastError            string                  `json:"last_error"`
 }
@@ -85,22 +91,24 @@ type ControlPlaneClient interface {
 // Options configures an Engine. Zero values select production defaults, and
 // injectable hooks allow deterministic testing without Google/R2.
 type Options struct {
-	HTTPClient             *http.Client
-	WSDialer               *websocket.Dialer
-	ColabDomain            string
-	ControlPlane           ControlPlaneClient
-	DialSSHTransport       func(ctx context.Context, sess *r2crypt.SessionEntry, proxyToken string) (sshclient.Transport, error)
-	CleanupSSHD            func(ctx context.Context, runtimeURL, proxyToken, kernelID string) (string, error)
-	RefreshOAuth           func(ctx context.Context) (string, error)
-	ListAssignments        func(ctx context.Context, accessToken string) ([]colab.Assignment, error)
-	SocksOptions           socks5.Options
-	ListenAddr             string
-	KeepAliveInterval      time.Duration
-	KeepAliveMaxCount      int
-	IdleCheckInterval      time.Duration
-	ConflictFastRetryDelay time.Duration
-	Now                    func() time.Time
-	OnStatus               func(Status)
+	HTTPClient                 *http.Client
+	WSDialer                   *websocket.Dialer
+	ColabDomain                string
+	ControlPlane               ControlPlaneClient
+	DialSSHTransport           func(ctx context.Context, sess *r2crypt.SessionEntry, proxyToken string) (sshclient.Transport, error)
+	CleanupSSHD                func(ctx context.Context, runtimeURL, proxyToken, kernelID string) (string, error)
+	RefreshOAuth               func(ctx context.Context) (string, error)
+	ListAssignments            func(ctx context.Context, accessToken string) ([]colab.Assignment, error)
+	SocksOptions               socks5.Options
+	ListenAddr                 string
+	KeepAliveInterval          time.Duration
+	KeepAliveMaxCount          int
+	IdleCheckInterval          time.Duration
+	IdleNoiseWindow            time.Duration
+	IdleActivityThresholdBytes int64
+	ConflictFastRetryDelay     time.Duration
+	Now                        func() time.Time
+	OnStatus                   func(Status)
 }
 
 type channelState struct {
@@ -148,6 +156,9 @@ type Engine struct {
 	idleTimeoutSeconds int
 	connectedSince     time.Time
 	lastActivity       time.Time
+	lastSleep          time.Time
+	noiseWindowStart   time.Time
+	noiseWindowBytes   int64
 	lastError          string
 	statusThrottleAt   time.Time
 	channels           map[string]*channelState
@@ -234,6 +245,12 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	}
 	if opts.IdleCheckInterval <= 0 {
 		e.opts.IdleCheckInterval = defaultIdleCheckInterval
+	}
+	if opts.IdleNoiseWindow <= 0 {
+		e.opts.IdleNoiseWindow = defaultIdleNoiseWindow
+	}
+	if opts.IdleActivityThresholdBytes <= 0 {
+		e.opts.IdleActivityThresholdBytes = defaultIdleActivityThresholdBytes
 	}
 	if opts.ConflictFastRetryDelay <= 0 {
 		e.opts.ConflictFastRetryDelay = defaultConflictFastRetryDelay
@@ -1007,6 +1024,8 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 	e.lastError = ""
 	e.connectedSince = now
 	e.lastActivity = now
+	e.noiseWindowStart = time.Time{}
+	e.noiseWindowBytes = 0
 	e.statusThrottleAt = time.Time{}
 
 	e.wg.Add(2)
@@ -1063,6 +1082,7 @@ func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen u
 		ssh, socksLn, cancel := e.detachActiveLocked()
 		e.state = StateStandby
 		e.detail = "Em espera (ocioso)"
+		e.lastSleep = e.now()
 		e.lastError = ""
 		e.mu.Unlock()
 		if cancel != nil {
@@ -1167,10 +1187,14 @@ func (e *Engine) SleepNow() error {
 		e.connectCancel()
 		e.connectCancel = nil
 	}
+	wasActive := e.state == StateConnected || e.state == StateConnecting
 	ssh, socksLn, cancel := e.detachActiveLocked()
 	if e.started {
 		e.state = StateStandby
 		e.detail = "Em espera"
+		if wasActive {
+			e.lastSleep = e.now()
+		}
 	}
 	e.lastError = ""
 	e.mu.Unlock()
@@ -1232,7 +1256,16 @@ func (e *Engine) NotifyNetworkChanged() {
 func (e *Engine) NotifyScreenState(screenOn bool) {
 	e.mu.Lock()
 	changed := e.screenOn != screenOn
+	prev := e.screenOn
 	e.screenOn = screenOn
+	if changed {
+		e.noiseWindowStart = time.Time{}
+		e.noiseWindowBytes = 0
+		if prev && !screenOn {
+			// Start the full idle grace period cleanly from screen-off.
+			e.lastActivity = e.now()
+		}
+	}
 	e.mu.Unlock()
 	if changed {
 		e.emitStatus()
@@ -1431,6 +1464,9 @@ func (e *Engine) snapshotLocked() Status {
 	if !e.lastActivity.IsZero() {
 		st.LastActivityUnix = e.lastActivity.Unix()
 	}
+	if !e.lastSleep.IsZero() {
+		st.LastSleepUnix = e.lastSleep.Unix()
+	}
 	if e.idleTimeoutSeconds > 0 {
 		remaining := e.idleTimeoutSeconds
 		if e.state == StateConnected {
@@ -1459,18 +1495,41 @@ func (e *Engine) emitStatus() {
 }
 
 func (e *Engine) addBytes(channel string, tx, rx int64) {
-	if tx == 0 && rx == 0 {
-		return
-	}
+	total := tx + rx
 	now := e.now()
 	e.mu.Lock()
 	if ch, ok := e.channels[channel]; ok {
 		ch.tx += tx
 		ch.rx += rx
 	}
-	e.lastActivity = now
+	if total > 0 {
+		switch {
+		case channel == "socks5":
+			// Never interrupt reverse SOCKS5 egress with idle sleep.
+			e.lastActivity = now
+		case e.screenOn:
+			e.lastActivity = now
+			e.noiseWindowStart = time.Time{}
+			e.noiseWindowBytes = 0
+		default:
+			if e.noiseWindowStart.IsZero() ||
+				now.Sub(e.noiseWindowStart) >= e.opts.IdleNoiseWindow ||
+				now.Before(e.noiseWindowStart) {
+				e.noiseWindowStart = now
+				e.noiseWindowBytes = 0
+			}
+			e.noiseWindowBytes += total
+			if e.noiseWindowBytes >= e.opts.IdleActivityThresholdBytes {
+				e.lastActivity = now
+				e.noiseWindowStart = now
+				e.noiseWindowBytes = 0
+			}
+		}
+	}
 	e.mu.Unlock()
-	e.maybeEmitStatus(now)
+	if total > 0 {
+		e.maybeEmitStatus(now)
+	}
 }
 
 func (e *Engine) maybeEmitStatus(now time.Time) {
@@ -1493,7 +1552,7 @@ func (e *Engine) channelActive(channel string, delta int) {
 			ch.active = 0
 		}
 	}
-	if delta > 0 {
+	if delta > 0 && (e.screenOn || channel == "socks5") {
 		e.lastActivity = now
 	}
 	e.mu.Unlock()
