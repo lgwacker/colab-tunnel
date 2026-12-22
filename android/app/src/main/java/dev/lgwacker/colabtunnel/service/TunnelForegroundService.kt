@@ -27,6 +27,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.lgwacker.colabtunnel.MainActivity
 import dev.lgwacker.colabtunnel.R
+import dev.lgwacker.colabtunnel.model.QuotasSnapshot
+import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelPorts
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
@@ -37,6 +39,7 @@ import dev.lgwacker.colabtunnel.security.Vault
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -125,7 +128,8 @@ class TunnelForegroundService : Service() {
         if (!ensureForeground(statusFlow.value)) return START_NOT_STICKY
         when (val action = intent?.action) {
             ACTION_STOP -> submitStop()
-            ACTION_START_STANDBY, ACTION_WAKE, ACTION_SLEEP, ACTION_RELOAD_CONFIG, null, "" -> {
+            ACTION_REFRESH_QUOTAS -> submitRefreshQuotas()
+            ACTION_START_STANDBY, ACTION_WAKE, ACTION_SLEEP, ACTION_RECONNECT, ACTION_RELOAD_CONFIG, null, "" -> {
                 // Uma nova solicitação explícita do usuário cancela um agendamento de parada ainda pendente.
                 if (stopping) {
                     stopping = false
@@ -134,6 +138,7 @@ class TunnelForegroundService : Service() {
                 when (action) {
                     ACTION_WAKE -> submitWake()
                     ACTION_SLEEP -> submitSleep()
+                    ACTION_RECONNECT -> submitReconnect()
                     ACTION_RELOAD_CONFIG -> submitReloadConfig()
                     else -> submitStartStandby()
                 }
@@ -166,6 +171,7 @@ class TunnelForegroundService : Service() {
         engineExecutor.shutdown()
 
         _isRunningFlow.value = false
+        quotasFlow.update { it.copy(isLoading = false) }
         if (statusFlow.value.state != TunnelState.STOPPED) {
             statusFlow.value = TunnelStatus(state = TunnelState.STOPPED)
         }
@@ -185,6 +191,16 @@ class TunnelForegroundService : Service() {
         }
         val created = Mobile.newEngine(config, stateDir.absolutePath, statusListener)
         engine = created
+        // O cache de cotas vive no stateDir e é lido sem rede; mostra dados instantâneos ao reabrir.
+        val cachedQuotas = try {
+            created.getCachedQuotasJSON()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao ler cotas em cache do engine", t)
+            ""
+        }
+        if (cachedQuotas.isNotBlank()) {
+            applyCachedQuotas(cachedQuotas)
+        }
         try {
             created.notifyScreenState(powerManager.isInteractive)
             created.startStandby()
@@ -251,6 +267,70 @@ class TunnelForegroundService : Service() {
         }
     }
 
+    private fun submitReconnect() {
+        engineExecutor.execute {
+            if (destroyed || stopping) return@execute
+            try {
+                val eng = ensureEngineStarted()
+                eng.sleepNow()
+                eng.wakeNow()
+                syncStatusFromEngine(eng)
+            } catch (t: Throwable) {
+                handleEngineError("Falha ao reconectar", t)
+            }
+        }
+    }
+
+    private fun applyCachedQuotas(raw: String) {
+        if (raw.isBlank()) return
+        val snapshot = QuotasSnapshot.fromJson(raw) ?: return
+        quotasFlow.update { current ->
+            if (current.snapshot == null) current.copy(snapshot = snapshot) else current
+        }
+    }
+
+    private fun submitRefreshQuotas() {
+        quotasFlow.update { it.copy(isLoading = true, errorMessage = null) }
+        engineExecutor.execute {
+            if (destroyed || stopping) {
+                quotasFlow.update { it.copy(isLoading = false) }
+                return@execute
+            }
+            try {
+                val eng = ensureEngineStarted()
+                val raw = eng.fetchQuotasJSON()
+                if (raw.isBlank()) {
+                    quotasFlow.update { it.copy(isLoading = false, errorMessage = null) }
+                    return@execute
+                }
+                val snapshot = QuotasSnapshot.fromJson(raw)
+                if (snapshot == null) {
+                    quotasFlow.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = "Não foi possível interpretar as cotas recebidas.",
+                        )
+                    }
+                } else {
+                    quotasFlow.value = QuotasUiState(
+                        snapshot = snapshot,
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao buscar cotas atualizadas", t)
+                quotasFlow.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = t.message?.trim()?.takeIf { message -> message.isNotEmpty() }
+                            ?: "Não foi possível atualizar as cotas.",
+                    )
+                }
+            }
+        }
+    }
+
     private fun submitReloadConfig() {
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
@@ -275,6 +355,7 @@ class TunnelForegroundService : Service() {
     private fun submitStop() {
         stopping = true
         val token = stopGeneration.incrementAndGet()
+        quotasFlow.update { it.copy(isLoading = false) }
         engineExecutor.execute {
             val eng = engine
             engine = null
@@ -519,9 +600,16 @@ class TunnelForegroundService : Service() {
         const val ACTION_STOP = "dev.lgwacker.colabtunnel.action.STOP"
         const val ACTION_WAKE = "dev.lgwacker.colabtunnel.action.WAKE"
         const val ACTION_SLEEP = "dev.lgwacker.colabtunnel.action.SLEEP"
+        const val ACTION_RECONNECT = "dev.lgwacker.colabtunnel.action.RECONNECT"
         const val ACTION_RELOAD_CONFIG = "dev.lgwacker.colabtunnel.action.RELOAD_CONFIG"
+        const val ACTION_REFRESH_QUOTAS = "dev.lgwacker.colabtunnel.action.REFRESH_QUOTAS"
+
+        private const val ENGINE_STATE_DIR_NAME = "engine-state"
+        private const val QUOTAS_CACHE_FILE_NAME = "quotas_cache.json"
+        private const val MAX_QUOTAS_CACHE_BYTES = 1024L * 1024L
 
         val statusFlow: MutableStateFlow<TunnelStatus> = MutableStateFlow(TunnelStatus())
+        val quotasFlow: MutableStateFlow<QuotasUiState> = MutableStateFlow(QuotasUiState())
 
         private val _isRunningFlow = MutableStateFlow(false)
         val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
@@ -529,6 +617,27 @@ class TunnelForegroundService : Service() {
         private fun sendAction(context: Context, action: String) {
             val intent = Intent(context, TunnelForegroundService::class.java).setAction(action)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * Lê o cache de cotas persistido pelo engine no disco, sem tocar na rede nem
+         * iniciar o serviço. Seguro para chamar de IO antes de [startStandby].
+         */
+        fun loadCachedQuotasFromDisk(context: Context): QuotasSnapshot? {
+            return try {
+                val cacheFile = File(
+                    File(context.applicationContext.filesDir, ENGINE_STATE_DIR_NAME),
+                    QUOTAS_CACHE_FILE_NAME,
+                )
+                if (!cacheFile.isFile || cacheFile.length() > MAX_QUOTAS_CACHE_BYTES) {
+                    return null
+                }
+                val raw = cacheFile.readText()
+                if (raw.isBlank()) null else QuotasSnapshot.fromJson(raw)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao ler cache de cotas do disco", t)
+                null
+            }
         }
 
         fun startStandby(context: Context) {
@@ -545,6 +654,20 @@ class TunnelForegroundService : Service() {
 
         fun sleep(context: Context) {
             sendAction(context.applicationContext, ACTION_SLEEP)
+        }
+
+        fun reconnect(context: Context) {
+            sendAction(context.applicationContext, ACTION_RECONNECT)
+        }
+
+        /**
+         * Pede ao serviço em execução uma atualização de cotas (na thread do engine).
+         * Com o serviço parado, o chamador deve usar o caminho sob demanda da Activity.
+         */
+        fun refreshQuotas(context: Context) {
+            if (_isRunningFlow.value) {
+                sendAction(context.applicationContext, ACTION_REFRESH_QUOTAS)
+            }
         }
 
         fun stop(context: Context) {

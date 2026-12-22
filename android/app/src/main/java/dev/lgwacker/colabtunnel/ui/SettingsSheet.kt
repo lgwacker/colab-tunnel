@@ -17,7 +17,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -25,6 +26,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -47,9 +49,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.lgwacker.colabtunnel.BuildConfig
 import dev.lgwacker.colabtunnel.model.formatBytes
 import dev.lgwacker.colabtunnel.security.Vault
@@ -73,6 +77,7 @@ fun SettingsSheet(
     onDismiss: () -> Unit,
     onReimportBundle: () -> Unit,
     onVaultWiped: () -> Unit,
+    onOpenOAuthReauth: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -133,9 +138,10 @@ fun SettingsSheet(
     ModalBottomSheet(
         onDismissRequest = { if (!saving) onDismiss() },
         sheetState = sheetState,
-        containerColor = TunnelColors.Card,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = TunnelColors.Border) },
+        containerColor = TunnelColors.SurfaceCard,
+        contentColor = TunnelColors.TextPrimary,
+        tonalElevation = 0.dp,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = TunnelColors.BorderSubtle) },
     ) {
         Column(
             modifier = Modifier
@@ -147,31 +153,31 @@ fun SettingsSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Filled.Settings,
+                    imageVector = Icons.Outlined.Settings,
                     contentDescription = null,
-                    tint = TunnelColors.Emerald,
+                    tint = TunnelColors.TextSecondary,
                     modifier = Modifier.size(22.dp),
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = "Configurações",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TunnelColors.TextPrimary,
                 )
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Timeout de ociosidade",
-                    style = MaterialTheme.typography.titleSmall,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = TunnelColors.TextPrimary,
                 )
                 Text(
                     text = "Tempo sem atividade antes de dormir o túnel. 0 = nunca dormir.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextSecondary,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     IdleTimeoutChip(60, "1 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
@@ -184,7 +190,7 @@ fun SettingsSheet(
                 }
             }
 
-            HorizontalDivider(color = TunnelColors.Border)
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
 
             SettingsToggleRow(
                 title = "Encaminhar OpenCode (:49377)",
@@ -194,7 +200,7 @@ fun SettingsSheet(
                 onCheckedChange = { opencodeEnabled = it },
             )
 
-            HorizontalDivider(color = TunnelColors.Border)
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
 
             SettingsToggleRow(
                 title = "Proxy reverso SOCKS5 (:49379)",
@@ -207,15 +213,15 @@ fun SettingsSheet(
             errorMessage?.let { message ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    color = TunnelColors.RedDim.copy(alpha = 0.55f),
+                    color = TunnelColors.StatusCoralDim,
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, TunnelColors.Red.copy(alpha = 0.4f)),
+                    border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.35f)),
                 ) {
                     Text(
                         text = message,
                         modifier = Modifier.padding(12.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFECACA),
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextPrimary,
                     )
                 }
             }
@@ -225,37 +231,62 @@ fun SettingsSheet(
                 enabled = !loading && !saving,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
+                    .height(46.dp),
+                shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = TunnelColors.Emerald,
-                    contentColor = Color(0xFF03140E),
-                    disabledContainerColor = TunnelColors.EmeraldDim.copy(alpha = 0.4f),
-                    disabledContentColor = TunnelColors.Slate,
+                    containerColor = TunnelColors.TextPrimary,
+                    contentColor = TunnelColors.Background,
+                    disabledContainerColor = TunnelColors.SurfaceControl,
+                    disabledContentColor = TunnelColors.TextMuted,
                 ),
             ) {
                 if (saving) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = Color(0xFF03140E),
+                        color = TunnelColors.Background,
                     )
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(
                     text = if (saving) "Salvando..." else "Salvar e aplicar",
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
 
-            HorizontalDivider(color = TunnelColors.Border)
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
+
+            OutlinedButton(
+                onClick = onOpenOAuthReauth,
+                enabled = !saving,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = TunnelColors.TextPrimary,
+                    disabledContentColor = TunnelColors.TextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Reautenticar Google OAuth", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            }
 
             OutlinedButton(
                 onClick = onReimportBundle,
                 enabled = !saving,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, TunnelColors.Border),
+                border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = TunnelColors.TextPrimary,
+                    disabledContentColor = TunnelColors.TextMuted,
+                ),
             ) {
                 Icon(
                     imageVector = Icons.Filled.Refresh,
@@ -263,7 +294,7 @@ fun SettingsSheet(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("Reimportar bundle (.ctbundle)", fontWeight = FontWeight.Medium)
+                Text("Reimportar bundle (.ctbundle)", fontSize = 14.sp, fontWeight = FontWeight.Medium)
             }
 
             OutlinedButton(
@@ -271,8 +302,11 @@ fun SettingsSheet(
                 enabled = !saving,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, TunnelColors.Red.copy(alpha = 0.45f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = TunnelColors.Red),
+                border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.45f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = TunnelColors.StatusCoral,
+                    disabledContentColor = TunnelColors.TextMuted,
+                ),
             ) {
                 Icon(
                     imageVector = Icons.Filled.Delete,
@@ -280,22 +314,22 @@ fun SettingsSheet(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text("Apagar cofre e parar túnel", fontWeight = FontWeight.Medium)
+                Text("Apagar cofre e parar túnel", fontSize = 14.sp, fontWeight = FontWeight.Medium)
             }
 
-            HorizontalDivider(color = TunnelColors.Border)
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "Atualizações",
-                    style = MaterialTheme.typography.titleSmall,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = TunnelColors.TextPrimary,
                 )
                 Text(
                     text = "Versão atual: v${BuildConfig.VERSION_NAME}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextMuted,
                 )
                 UpdateStatusLine(updateState = updateState)
                 UpdateStatusDetail(updateState = updateState)
@@ -307,7 +341,11 @@ fun SettingsSheet(
                     enabled = !updateBusy && !saving,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, TunnelColors.Border),
+                    border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = TunnelColors.TextPrimary,
+                        disabledContentColor = TunnelColors.TextMuted,
+                    ),
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
@@ -315,7 +353,7 @@ fun SettingsSheet(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Verificar atualizações", fontWeight = FontWeight.Medium)
+                    Text("Verificar atualizações", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 }
 
                 when (updateState) {
@@ -327,15 +365,20 @@ fun SettingsSheet(
                                 onDismiss()
                             },
                             enabled = !saving,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp),
+                            shape = RoundedCornerShape(50),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = TunnelColors.Cyan,
-                                contentColor = Color(0xFF04222B),
+                                containerColor = TunnelColors.TextPrimary,
+                                contentColor = TunnelColors.Background,
+                                disabledContainerColor = TunnelColors.SurfaceControl,
+                                disabledContentColor = TunnelColors.TextMuted,
                             ),
                         ) {
                             Text(
                                 text = "Atualizar para ${release.tagName}",
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -349,15 +392,20 @@ fun SettingsSheet(
                                 onDismiss()
                             },
                             enabled = !saving,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp),
+                            shape = RoundedCornerShape(50),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = TunnelColors.Cyan,
-                                contentColor = Color(0xFF04222B),
+                                containerColor = TunnelColors.TextPrimary,
+                                contentColor = TunnelColors.Background,
+                                disabledContainerColor = TunnelColors.SurfaceControl,
+                                disabledContentColor = TunnelColors.TextMuted,
                             ),
                         ) {
                             Text(
                                 text = "Instalar ${release.tagName}",
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -371,15 +419,28 @@ fun SettingsSheet(
     if (confirmWipe) {
         AlertDialog(
             onDismissRequest = { if (!saving) confirmWipe = false },
-            containerColor = TunnelColors.Card,
-            titleContentColor = MaterialTheme.colorScheme.onSurface,
-            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            title = { Text("Apagar cofre seguro?") },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = TunnelColors.SurfaceCard,
+            tonalElevation = 0.dp,
+            titleContentColor = TunnelColors.TextPrimary,
+            textContentColor = TunnelColors.TextSecondary,
+            title = {
+                Text(
+                    text = "Apagar cofre seguro?",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TunnelColors.TextPrimary,
+                )
+            },
             text = {
-                Text("Isso remove a configuração cifrada, a chave do Android Keystore e para o túnel. Você precisará importar o arquivo .ctbundle novamente.")
+                Text(
+                    text = "Isso remove a configuração cifrada, a chave do Android Keystore e para o túnel. Você precisará importar o arquivo .ctbundle novamente.",
+                    fontSize = 13.sp,
+                    color = TunnelColors.TextSecondary,
+                )
             },
             confirmButton = {
-                Button(
+                OutlinedButton(
                     onClick = {
                         confirmWipe = false
                         saving = true
@@ -399,9 +460,10 @@ fun SettingsSheet(
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = TunnelColors.Red,
-                        contentColor = Color(0xFF2B0606),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = TunnelColors.StatusCoral,
                     ),
                 ) {
                     Text("Apagar", fontWeight = FontWeight.SemiBold)
@@ -412,7 +474,10 @@ fun SettingsSheet(
                     onClick = { confirmWipe = false },
                     enabled = !saving,
                 ) {
-                    Text("Cancelar", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = "Cancelar",
+                        color = TunnelColors.TextSecondary,
+                    )
                 }
             },
         )
@@ -427,11 +492,40 @@ private fun IdleTimeoutChip(
     enabled: Boolean,
     onSelect: (Int) -> Unit,
 ) {
+    val selected = seconds == selectedSeconds
     FilterChip(
-        selected = seconds == selectedSeconds,
+        selected = selected,
         onClick = { onSelect(seconds) },
-        label = { Text(label) },
+        label = {
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        },
         enabled = enabled,
+        shape = RoundedCornerShape(50),
+        colors = FilterChipDefaults.filterChipColors(
+            containerColor = TunnelColors.SurfaceCard,
+            labelColor = TunnelColors.TextSecondary,
+            selectedContainerColor = TunnelColors.SurfaceControl,
+            selectedLabelColor = TunnelColors.TextPrimary,
+            disabledContainerColor = TunnelColors.SurfaceCard,
+            disabledLabelColor = TunnelColors.TextMuted,
+            disabledSelectedContainerColor = TunnelColors.SurfaceControl,
+        ),
+        elevation = null,
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = enabled,
+            selected = selected,
+            borderColor = TunnelColors.BorderSubtle,
+            selectedBorderColor = TunnelColors.TextPrimary,
+            disabledBorderColor = TunnelColors.BorderSubtle,
+            disabledSelectedBorderColor = TunnelColors.BorderControl,
+            borderWidth = 1.dp,
+            selectedBorderWidth = 1.dp,
+        ),
     )
 }
 
@@ -442,36 +536,36 @@ private fun UpdateStatusLine(updateState: UpdateUiState) {
     when (updateState) {
         is UpdateUiState.Idle -> {
             text = "Verificação sob demanda via GitHub Releases (SHA-256)."
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = TunnelColors.TextSecondary
         }
         is UpdateUiState.Checking -> {
             text = "Verificando atualizações..."
-            color = TunnelColors.Cyan
+            color = TunnelColors.TextSecondary
         }
         is UpdateUiState.UpToDate -> {
             text = "Atualizado (v${BuildConfig.VERSION_NAME})"
-            color = TunnelColors.Emerald
+            color = TunnelColors.TextPrimary
         }
         is UpdateUiState.Available -> {
             text = "Nova versão ${updateState.release.tagName} disponível"
-            color = TunnelColors.Cyan
+            color = TunnelColors.TextPrimary
         }
         is UpdateUiState.Downloading -> {
             text = "Baixando ${updateState.release.tagName}..."
-            color = TunnelColors.Cyan
+            color = TunnelColors.TextSecondary
         }
         is UpdateUiState.ReadyToInstall -> {
             text = "${updateState.release.tagName} pronto para instalar (SHA-256 verificado)"
-            color = TunnelColors.Emerald
+            color = TunnelColors.TextPrimary
         }
         is UpdateUiState.Error -> {
             text = updateState.message
-            color = TunnelColors.Red
+            color = TunnelColors.StatusCoral
         }
     }
     Text(
         text = text,
-        style = MaterialTheme.typography.bodySmall,
+        fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
         color = color,
     )
@@ -484,15 +578,15 @@ private fun UpdateStatusDetail(updateState: UpdateUiState) {
             updateState.errorMessage?.let { message ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    color = TunnelColors.RedDim.copy(alpha = 0.55f),
+                    color = TunnelColors.StatusCoralDim,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, TunnelColors.Red.copy(alpha = 0.4f)),
+                    border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.35f)),
                 ) {
                     Text(
                         text = message,
                         modifier = Modifier.padding(10.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFECACA),
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextPrimary,
                     )
                 }
             }
@@ -509,16 +603,21 @@ private fun UpdateStatusDetail(updateState: UpdateUiState) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(4.dp),
-                    color = TunnelColors.Cyan,
-                    trackColor = TunnelColors.Border,
+                    color = TunnelColors.TextPrimary,
+                    trackColor = TunnelColors.QuotaTrack,
+                    strokeCap = StrokeCap.Round,
+                    gapSize = 0.dp,
+                    drawStopIndicator = {},
                 )
             } else {
                 LinearProgressIndicator(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(4.dp),
-                    color = TunnelColors.Cyan,
-                    trackColor = TunnelColors.Border,
+                    color = TunnelColors.TextPrimary,
+                    trackColor = TunnelColors.QuotaTrack,
+                    strokeCap = StrokeCap.Round,
+                    gapSize = 0.dp,
                 )
             }
             val progressLabel = if (updateState.totalBytes > 0L) {
@@ -528,16 +627,16 @@ private fun UpdateStatusDetail(updateState: UpdateUiState) {
             }
             Text(
                 text = progressLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 11.sp,
+                color = TunnelColors.TextMuted,
             )
         }
         is UpdateUiState.ReadyToInstall -> {
             updateState.infoMessage?.let { message ->
                 Text(
                     text = message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextSecondary,
                 )
             }
         }
@@ -565,14 +664,14 @@ private fun SettingsToggleRow(
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.bodyMedium,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = TunnelColors.TextPrimary,
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                color = TunnelColors.TextSecondary,
             )
         }
         Switch(
@@ -580,11 +679,18 @@ private fun SettingsToggleRow(
             onCheckedChange = onCheckedChange,
             enabled = enabled,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color(0xFF03140E),
-                checkedTrackColor = TunnelColors.Emerald,
-                uncheckedThumbColor = TunnelColors.Slate,
-                uncheckedTrackColor = TunnelColors.CardElevated,
-                uncheckedBorderColor = TunnelColors.Border,
+                checkedThumbColor = TunnelColors.Background,
+                checkedTrackColor = TunnelColors.TextPrimary,
+                checkedBorderColor = TunnelColors.TextPrimary,
+                uncheckedThumbColor = TunnelColors.TextSecondary,
+                uncheckedTrackColor = TunnelColors.SurfaceControl,
+                uncheckedBorderColor = TunnelColors.BorderControl,
+                disabledCheckedThumbColor = TunnelColors.Background,
+                disabledCheckedTrackColor = TunnelColors.TextMuted,
+                disabledCheckedBorderColor = TunnelColors.TextMuted,
+                disabledUncheckedThumbColor = TunnelColors.TextMuted,
+                disabledUncheckedTrackColor = TunnelColors.SurfaceControl,
+                disabledUncheckedBorderColor = TunnelColors.BorderSubtle,
             ),
         )
     }

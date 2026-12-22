@@ -670,3 +670,21 @@ func (cl *Client) GetLease(ctx context.Context, sessionName string) (*LeaseState
 	}
 	return &lease, nil
 }
+
+// ReadQuotas reads quotas.json from the encrypted control plane and returns
+// its raw decrypted payload after validating that it is a JSON object. A
+// missing object is reported as ErrNotFound.
+func (cl *Client) ReadQuotas(ctx context.Context) ([]byte, error) {
+	data, err := cl.GetFile(ctx, "quotas.json")
+	if err != nil {
+		return nil, err
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, fmt.Errorf("r2crypt: parse quotas.json: %w", err)
+	}
+	if obj == nil {
+		return nil, errors.New("r2crypt: quotas.json must be a JSON object")
+	}
+	return data, nil
+}

@@ -4,13 +4,19 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Nocturne Titanium tunnel mark: two concentric open-bottom arches (215° sweep) centered at (54,58). -->
     <path
-        android:fillColor="#34D399"
-        android:pathData="M54,26C39.64,26 28,37.64 28,52v30h9V52c0,-9.39 7.61,-17 17,-17s17,7.61 17,17v30h9V52c0,-14.36 -11.64,-26 -26,-26z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#F4F4F5"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M33.97,64.32 A21,21 0 1 1 74.03,64.32" />
     <path
-        android:fillColor="#0F766E"
-        android:pathData="M49,74h10v8h-10z" />
-    <path
-        android:fillColor="#FBBF24"
-        android:pathData="M54,45m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+        android:fillColor="#00000000"
+        android:strokeColor="#F4F4F5"
+        android:strokeWidth="5.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M43.03,61.46 A11.5,11.5 0 1 1 64.97,61.46" />
 </vector>

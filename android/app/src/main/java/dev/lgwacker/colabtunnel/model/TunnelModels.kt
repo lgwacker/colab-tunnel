@@ -1,7 +1,13 @@
 package dev.lgwacker.colabtunnel.model
 
 import org.json.JSONObject
+import java.time.Instant
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.round
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /** Tunnel lifecycle states emitted by the Go engine. */
 enum class TunnelState(val wireValue: String) {
@@ -211,3 +217,184 @@ fun formatIdleCountdown(idleTimeoutSeconds: Int, idleRemainingSeconds: Int): Str
         "${seconds}s"
     }
 }
+
+/** Quota severity buckets shared with the Go quota reporter (`ok` / `warn` / `crit`). */
+enum class QuotaStatus(val wireValue: String) {
+    OK("ok"),
+    WARN("warn"),
+    CRIT("crit");
+
+    companion object {
+        fun fromWire(value: String?): QuotaStatus {
+            val normalized = value?.trim()?.lowercase(Locale.US).orEmpty()
+            return entries.firstOrNull { it.wireValue == normalized } ?: OK
+        }
+    }
+}
+
+/** Single quota entry reported for a metered service. */
+data class ServiceQuota(
+    val key: String,
+    val label: String,
+    val used: Double,
+    val limit: Double,
+    val unit: String,
+    val usedPct: Double,
+    val projectedPct: Double,
+    val status: QuotaStatus,
+    val detail: String = "",
+    val updatedAt: String = "",
+)
+
+/** Parsed `quotas.json` v1 snapshot emitted by the Go engine. */
+data class QuotasSnapshot(
+    val version: Int = 1,
+    val updatedAt: String = "",
+    val month: String = "",
+    val services: List<ServiceQuota> = emptyList(),
+) {
+    companion object {
+        val CANONICAL_SERVICE_ORDER: List<String> = listOf("colab_cu", "cloudflare_r2", "github_actions")
+
+        fun fromJson(raw: String?): QuotasSnapshot? {
+            if (raw.isNullOrBlank()) return null
+            val root = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return null
+            }
+            val servicesJson = root.optJSONObject("services") ?: return null
+
+            val knownKeys = CANONICAL_SERVICE_ORDER.filter { servicesJson.optJSONObject(it) != null }
+            val extraKeys = servicesJson.keys().asSequence()
+                .filter { it !in CANONICAL_SERVICE_ORDER && servicesJson.optJSONObject(it) != null }
+                .sorted()
+                .toList()
+            val services = (knownKeys + extraKeys).map { key ->
+                parseService(key, servicesJson.getJSONObject(key))
+            }
+
+            return QuotasSnapshot(
+                version = root.optInt("version", 1),
+                updatedAt = root.optString("updated_at", ""),
+                month = root.optString("month", ""),
+                services = services,
+            )
+        }
+
+        private fun parseService(key: String, obj: JSONObject): ServiceQuota {
+            val used = obj.nonNegativeDoubleOrNull("used") ?: 0.0
+            val limit = obj.nonNegativeDoubleOrNull("limit") ?: 0.0
+            val usedPct = obj.nonNegativeDoubleOrNull("used_pct")
+                ?: if (limit > 0.0) {
+                    val computed = (used / limit) * 100.0
+                    if (computed.isFinite()) computed.coerceAtLeast(0.0) else 0.0
+                } else {
+                    0.0
+                }
+            val projectedPct = obj.nonNegativeDoubleOrNull("projected_pct") ?: 0.0
+
+            return ServiceQuota(
+                key = key,
+                label = obj.optString("label", "").ifBlank { key },
+                used = used,
+                limit = limit,
+                unit = obj.optString("unit", ""),
+                usedPct = usedPct,
+                projectedPct = projectedPct,
+                status = QuotaStatus.fromWire(obj.optString("status", "")),
+                detail = obj.optString("detail", ""),
+                updatedAt = obj.optString("updated_at", ""),
+            )
+        }
+
+        private fun JSONObject.nonNegativeDoubleOrNull(key: String): Double? {
+            if (!has(key) || isNull(key)) return null
+            val raw = opt(key) ?: return null
+            val parsed = when (raw) {
+                is Number -> raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()
+                else -> null
+            } ?: return null
+            return if (parsed.isFinite()) parsed.coerceAtLeast(0.0) else 0.0
+        }
+    }
+}
+
+/** UI state for the quota panel; [snapshot] stays null until the first valid payload arrives. */
+data class QuotasUiState(
+    val snapshot: QuotasSnapshot? = null,
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+/** Formats a quota number using locale-independent separators (`.` thousands, `.` decimals). */
+fun formatQuotaNumber(value: Double, unit: String): String {
+    val clamped = if (value.isFinite()) value.coerceAtLeast(0.0) else 0.0
+    val safe = if (clamped == 0.0) 0.0 else clamped
+    if (unit.equals("GB", ignoreCase = true)) {
+        return when {
+            safe < 10.0 && safe != floor(safe) -> String.format(Locale.US, "%.1f", safe)
+            safe == floor(safe) -> formatIntegerWithDots(safe.roundToLong())
+            else -> String.format(Locale.US, "%.1f", safe)
+        }
+    }
+    return if (abs(safe - round(safe)) < 0.05) {
+        formatIntegerWithDots(safe.roundToLong())
+    } else {
+        String.format(Locale.US, "%.1f", safe)
+    }
+}
+
+private fun formatIntegerWithDots(value: Long): String {
+    val digits = value.coerceAtLeast(0L).toString()
+    if (digits.length <= 3) return digits
+    val out = StringBuilder(digits.length + digits.length / 3)
+    val firstGroup = digits.length % 3
+    var index = 0
+    if (firstGroup > 0) {
+        out.append(digits, 0, firstGroup)
+        index = firstGroup
+    }
+    while (index < digits.length) {
+        if (out.isNotEmpty()) out.append('.')
+        out.append(digits, index, index + 3)
+        index += 3
+    }
+    return out.toString()
+}
+
+/** Short projection label rendered beside a quota bar. */
+fun formatQuotaProjectionLabel(quota: ServiceQuota): String {
+    val projected = if (quota.projectedPct.isFinite()) quota.projectedPct.coerceAtLeast(0.0) else 0.0
+    val pct = projected.roundToInt().coerceAtLeast(0)
+    return when (quota.status) {
+        QuotaStatus.OK -> "proj. ${pct}%"
+        QuotaStatus.WARN -> "proj. ${pct}% atenção"
+        QuotaStatus.CRIT -> "proj. ${pct}% crítico"
+    }
+}
+
+/** Portuguese relative timestamp for an ISO-8601 UTC instant (`agora`, `há 12m`, `há 3h`, `há 2d`). */
+fun formatRelativeTimestamp(isoUtc: String?, nowEpochMillis: Long = System.currentTimeMillis()): String {
+    val trimmed = isoUtc?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    val instant = try {
+        Instant.parse(trimmed)
+    } catch (_: Exception) {
+        return ""
+    }
+    val diffSeconds = ((nowEpochMillis - instant.toEpochMilli()) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSeconds < 60L -> "agora"
+        diffSeconds < 3600L -> "há ${diffSeconds / 60L}m"
+        diffSeconds < 86400L -> "há ${diffSeconds / 3600L}h"
+        else -> "há ${diffSeconds / 86400L}d"
+    }
+}
+
+/** Download counter shown on channel rows. */
+fun formatDownloadCounter(rxBytes: Long): String = "↓ ${formatBytes(rxBytes)}"
+
+/** Upload counter shown on channel rows. */
+fun formatUploadCounter(txBytes: Long): String = "↑ ${formatBytes(txBytes)}"

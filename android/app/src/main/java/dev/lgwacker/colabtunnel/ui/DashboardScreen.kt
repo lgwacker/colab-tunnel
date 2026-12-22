@@ -15,55 +15,54 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -77,13 +76,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -92,18 +100,28 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.lgwacker.colabtunnel.model.ChannelStatus
 import dev.lgwacker.colabtunnel.model.OAuthTokenResponse
+import dev.lgwacker.colabtunnel.model.QuotaStatus
+import dev.lgwacker.colabtunnel.model.QuotasUiState
+import dev.lgwacker.colabtunnel.model.ServiceQuota
 import dev.lgwacker.colabtunnel.model.TunnelPorts
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.model.displayLabel
 import dev.lgwacker.colabtunnel.model.formatBytes
+import dev.lgwacker.colabtunnel.model.formatDownloadCounter
 import dev.lgwacker.colabtunnel.model.formatIdleCountdown
+import dev.lgwacker.colabtunnel.model.formatQuotaNumber
+import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
+import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
+import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.OAuthCredentials
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
+import dev.lgwacker.colabtunnel.ui.theme.quotaProjectedBarColor
+import dev.lgwacker.colabtunnel.ui.theme.quotaStatusColor
 import dev.lgwacker.colabtunnel.ui.theme.tunnelStateColor
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
@@ -112,12 +130,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Números tabulares em fonte monoespaçada para leituras que mudam sem "pular" de largura. */
+private val TabularMonoStyle = TextStyle(
+    fontFamily = FontFamily.Monospace,
+    fontFeatureSettings = "tnum",
+)
+
 @Composable
 fun DashboardScreen(
     vault: Vault,
     status: TunnelStatus,
     isServiceRunning: Boolean,
+    quotasState: QuotasUiState,
+    onRefreshQuotas: () -> Unit,
     showOAuthDialog: Boolean,
     onShowOAuthDialogChange: (Boolean) -> Unit,
     showSettings: Boolean,
@@ -150,44 +175,11 @@ fun DashboardScreen(
             .fillMaxSize()
             .background(TunnelColors.Background),
         containerColor = TunnelColors.Background,
-        contentColor = MaterialTheme.colorScheme.onBackground,
+        contentColor = TunnelColors.TextPrimary,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "Colab Tunnel",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "sessão ${status.sessionName.ifBlank { "—" }}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = TunnelColors.Background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                ),
-                actions = {
-                    IconButton(onClick = { onShowOAuthDialogChange(true) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = "Reautenticar OAuth",
-                        )
-                    }
-                    IconButton(onClick = { onShowSettingsChange(true) }) {
-                        Icon(
-                            imageVector = Icons.Filled.Settings,
-                            contentDescription = "Configurações",
-                        )
-                    }
-                },
+            DashboardTopBar(
+                sessionName = status.sessionName,
+                onOpenSettings = { onShowSettingsChange(true) },
             )
         },
     ) { innerPadding ->
@@ -211,12 +203,13 @@ fun DashboardScreen(
                     onInstallReadyApk = onInstallReadyApk,
                 )
             }
-            StatusHeroCard(status = status)
-            ActionButtons(status = status, isServiceRunning = isServiceRunning)
-            SectionTitle("Canais")
-            ChannelCountersRow(status = status)
-            BatteryOptimizationCard()
-            AdbUsbCard()
+            StatusHeroCard(status = status, isServiceRunning = isServiceRunning)
+            ChannelsCard(status = status)
+            QuotasCard(quotasState = quotasState, onRefreshQuotas = onRefreshQuotas)
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                BatteryStatusPill()
+                AdbUsbSection()
+            }
         }
     }
 
@@ -236,6 +229,10 @@ fun DashboardScreen(
                 onShowSettingsChange(false)
                 onVaultWiped()
             },
+            onOpenOAuthReauth = {
+                onShowSettingsChange(false)
+                onShowOAuthDialogChange(true)
+            },
         )
     }
 
@@ -248,6 +245,97 @@ fun DashboardScreen(
     }
 }
 
+// ---------------------------------------------------------------------
+// Top bar + tunnel emblem
+// ---------------------------------------------------------------------
+
+@Composable
+private fun DashboardTopBar(
+    sessionName: String,
+    onOpenSettings: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(TunnelColors.Background)
+            .statusBarsPadding()
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TunnelMark(
+            modifier = Modifier.size(30.dp),
+            color = TunnelColors.TextPrimary,
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Colab Tunnel",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TunnelColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "sessão ${sessionName.ifBlank { "—" }}",
+                fontSize = 13.sp,
+                color = TunnelColors.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(onClick = onOpenSettings) {
+            Icon(
+                imageVector = Icons.Outlined.Settings,
+                contentDescription = "Configurações",
+                tint = TunnelColors.TextSecondary,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Marca do túnel: dois arcos concêntricos (~215°, abertos embaixo) em traço monoespaçado.
+ */
+@Composable
+internal fun TunnelMark(
+    modifier: Modifier = Modifier,
+    color: Color = TunnelColors.TextPrimary,
+    outerStrokeWidth: Dp = 2.6.dp,
+    innerStrokeWidth: Dp = 2.4.dp,
+) {
+    Canvas(modifier = modifier) {
+        val side = size.minDimension
+        val outerStroke = outerStrokeWidth.toPx()
+        val innerStroke = innerStrokeWidth.toPx()
+        val outerInset = outerStroke / 2f
+        drawArc(
+            color = color,
+            startAngle = 162.5f,
+            sweepAngle = 215f,
+            useCenter = false,
+            topLeft = Offset(outerInset, outerInset),
+            size = Size(side - outerInset * 2f, side - outerInset * 2f),
+            style = Stroke(width = outerStroke, cap = StrokeCap.Round),
+        )
+        val innerInset = side * (6.8f / 30f)
+        drawArc(
+            color = color,
+            startAngle = 162.5f,
+            sweepAngle = 215f,
+            useCenter = false,
+            topLeft = Offset(innerInset, innerInset),
+            size = Size(side - innerInset * 2f, side - innerInset * 2f),
+            style = Stroke(width = innerStroke, cap = StrokeCap.Round),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// Update banner (only renders while an update is actionable)
+// ---------------------------------------------------------------------
+
 @Composable
 private fun UpdateBannerCard(
     updateState: UpdateUiState,
@@ -259,13 +347,13 @@ private fun UpdateBannerCard(
             val release = updateState.release
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = TunnelColors.Card,
-                border = BorderStroke(1.dp, TunnelColors.Cyan.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(16.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
                 Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -274,53 +362,38 @@ private fun UpdateBannerCard(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Nova versão ${release.tagName} disponível",
-                                style = MaterialTheme.typography.titleSmall,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                color = TunnelColors.TextPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = "APK assinado • verificação SHA-256",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 12.sp,
+                                color = TunnelColors.TextSecondary,
                             )
                         }
                         Spacer(Modifier.width(10.dp))
                         Button(
                             onClick = { onStartUpdate(release) },
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = TunnelColors.Cyan,
-                                contentColor = Color(0xFF04222B),
+                                containerColor = TunnelColors.TextPrimary,
+                                contentColor = TunnelColors.Background,
                             ),
                         ) {
-                            Text("Atualizar", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(
+                                text = "Atualizar",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
                         }
                     }
                     updateState.errorMessage?.let { message ->
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            color = TunnelColors.RedDim.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(10.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.Top,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Warning,
-                                    contentDescription = null,
-                                    tint = TunnelColors.Red,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = message,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFFECACA),
-                                )
-                            }
-                        }
+                        CoralNotice(message = message)
                     }
                 }
             }
@@ -335,19 +408,19 @@ private fun UpdateBannerCard(
             }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = TunnelColors.Card,
-                border = BorderStroke(1.dp, TunnelColors.Cyan.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(16.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
                 Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = "Baixando ${release.tagName}...",
-                        style = MaterialTheme.typography.titleSmall,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TunnelColors.TextPrimary,
                     )
                     if (fraction != null) {
                         LinearProgressIndicator(
@@ -355,16 +428,21 @@ private fun UpdateBannerCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp),
-                            color = TunnelColors.Cyan,
-                            trackColor = TunnelColors.Border,
+                            color = TunnelColors.TextPrimary,
+                            trackColor = TunnelColors.QuotaTrack,
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
                         )
                     } else {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp),
-                            color = TunnelColors.Cyan,
-                            trackColor = TunnelColors.Border,
+                            color = TunnelColors.TextPrimary,
+                            trackColor = TunnelColors.QuotaTrack,
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
                         )
                     }
                     val progressLabel = if (updateState.totalBytes > 0L) {
@@ -374,8 +452,9 @@ private fun UpdateBannerCard(
                     }
                     Text(
                         text = progressLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TunnelColors.TextSecondary,
                     )
                 }
             }
@@ -385,38 +464,41 @@ private fun UpdateBannerCard(
             val release = updateState.release
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                color = TunnelColors.Card,
-                border = BorderStroke(1.dp, TunnelColors.Cyan.copy(alpha = 0.45f)),
+                shape = RoundedCornerShape(16.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
                 Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = "${release.tagName} verificado (SHA-256 OK)",
-                        style = MaterialTheme.typography.titleSmall,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TunnelColors.TextPrimary,
                     )
                     updateState.infoMessage?.let { message ->
                         Text(
                             text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp,
+                            color = TunnelColors.TextSecondary,
                         )
                     }
                     Button(
                         onClick = { onInstallReadyApk(release, updateState.apkFile) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
+                        shape = RoundedCornerShape(50),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = TunnelColors.Cyan,
-                            contentColor = Color(0xFF04222B),
+                            containerColor = TunnelColors.TextPrimary,
+                            contentColor = TunnelColors.Background,
                         ),
                     ) {
                         Text(
                             text = if (updateState.needsPermission) "Permitir e instalar" else "Instalar",
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -428,350 +510,506 @@ private fun UpdateBannerCard(
     }
 }
 
-@Composable
-private fun StatusHeroCard(status: TunnelStatus) {
-    val accent = tunnelStateColor(status.state)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = TunnelColors.Card,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.30f)),
-    ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusPill(state = status.state, accent = accent)
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = TunnelColors.CardElevated,
-                    border = BorderStroke(1.dp, TunnelColors.Border),
-                ) {
-                    Text(
-                        text = "sessão ${status.sessionName.ifBlank { "—" }}",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = status.state.shortDescription,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                if (status.detail.isNotBlank()) {
-                    Text(
-                        text = status.detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            if (status.lastError.isNotBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = TunnelColors.RedDim.copy(alpha = 0.5f),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Warning,
-                            contentDescription = null,
-                            tint = TunnelColors.Red,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = status.lastError,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFECACA),
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(color = TunnelColors.Border)
-
-            Row(modifier = Modifier.fillMaxWidth()) {
-                InfoStat(
-                    label = "Conexões ativas",
-                    value = status.activeConnections.toString(),
-                    modifier = Modifier.weight(1f),
-                )
-                InfoStat(
-                    label = if (status.idleTimeoutSeconds == 0) "Timeout" else "Ocioso em",
-                    value = formatIdleCountdown(
-                        status.idleTimeoutSeconds,
-                        status.idleRemainingSeconds,
-                    ),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
+// ---------------------------------------------------------------------
+// Hero status card
+// ---------------------------------------------------------------------
 
 @Composable
-private fun StatusPill(state: TunnelState, accent: Color) {
-    val transition = rememberInfiniteTransition(label = "statusPill")
-    val dotAlpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = if (state == TunnelState.CONNECTING) 0.25f else 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "statusDotAlpha",
-    )
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = accent.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .alpha(dotAlpha)
-                    .background(accent, CircleShape),
-            )
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = state.displayLabel,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = accent,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun InfoStat(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
+private fun StatusHeroCard(
+    status: TunnelStatus,
+    isServiceRunning: Boolean,
 ) {
-    Column(modifier = modifier) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun ActionButtons(status: TunnelStatus, isServiceRunning: Boolean) {
     val context = LocalContext.current
-    val state = status.state
-    val canConnect = state != TunnelState.CONNECTING && state != TunnelState.CONNECTED
-    val canSleep = state != TunnelState.STOPPED
-    val canStop = isServiceRunning || state != TunnelState.STOPPED
+    val accent = tunnelStateColor(status.state)
+    val showingActiveState = status.state == TunnelState.CONNECTED || status.state == TunnelState.CONNECTING
+    val runningOrActive = isServiceRunning || status.isRunning
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = { TunnelForegroundService.wake(context) },
-                enabled = canConnect,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TunnelColors.Emerald,
-                    contentColor = Color(0xFF03140E),
-                    disabledContainerColor = TunnelColors.EmeraldDim.copy(alpha = 0.35f),
-                    disabledContentColor = TunnelColors.Slate,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Bolt,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Conectar", fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-            Button(
-                onClick = { TunnelForegroundService.sleep(context) },
-                enabled = canSleep,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = TunnelColors.AmberDim,
-                    contentColor = TunnelColors.Amber,
-                    disabledContainerColor = TunnelColors.CardElevated,
-                    disabledContentColor = TunnelColors.Slate.copy(alpha = 0.5f),
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Bedtime,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Dormir", fontWeight = FontWeight.SemiBold, maxLines = 1)
-            }
-        }
-        OutlinedButton(
-            onClick = { TunnelForegroundService.stop(context) },
-            enabled = canStop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(
-                1.dp,
-                TunnelColors.Red.copy(alpha = if (canStop) 0.45f else 0.15f),
-            ),
-            colors = ButtonDefaults.outlinedButtonColors(
-                contentColor = TunnelColors.Red,
-                disabledContentColor = TunnelColors.Slate.copy(alpha = 0.45f),
-            ),
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.PowerSettingsNew,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text("Parar serviço", fontWeight = FontWeight.Medium)
-        }
-    }
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(
-        text = text,
-        modifier = Modifier.padding(top = 2.dp, start = 2.dp),
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}
-
-@Composable
-private fun ChannelCountersRow(status: TunnelStatus) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        ChannelCounterCard(
-            title = "T3",
-            channel = status.t3,
-            accent = TunnelColors.Emerald,
-            modifier = Modifier.weight(1f),
-        )
-        ChannelCounterCard(
-            title = "OpenCode",
-            channel = status.opencode,
-            accent = TunnelColors.Cyan,
-            modifier = Modifier.weight(1f),
-        )
-        ChannelCounterCard(
-            title = "SOCKS5",
-            channel = status.socks5,
-            accent = TunnelColors.Amber,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun ChannelCounterCard(
-    title: String,
-    channel: ChannelStatus,
-    accent: Color,
-    modifier: Modifier = Modifier,
-) {
-    val enabled = channel.enabled
-    val activeLabel = when {
-        !enabled -> "desativado"
-        channel.active == 1 -> "1 ativa"
-        else -> "${channel.active} ativas"
-    }
     Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
-        color = TunnelColors.Card,
-        border = BorderStroke(1.dp, TunnelColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = TunnelColors.SurfaceCard,
+        border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
+        Column(modifier = Modifier.padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(
-                            color = if (enabled) accent else TunnelColors.Slate.copy(alpha = 0.5f),
-                            shape = CircleShape,
-                        ),
-                )
-                Spacer(Modifier.width(5.dp))
+                StatusDot(state = status.state, color = accent)
+                Spacer(Modifier.width(10.dp))
                 Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    text = status.state.displayLabel,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TunnelColors.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            Spacer(Modifier.height(8.dp))
+            val subtitle = if (status.state == TunnelState.CONNECTED) {
+                val connectionsLabel = if (status.activeConnections == 1) {
+                    "1 ativa"
+                } else {
+                    "${status.activeConnections} ativas"
+                }
+                "Ocioso em ${formatIdleCountdown(status.idleTimeoutSeconds, status.idleRemainingSeconds)} • $connectionsLabel"
+            } else {
+                status.detail.ifBlank { status.state.shortDescription }
+            }
             Text(
-                text = ":${channel.port}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                text = subtitle,
+                style = TabularMonoStyle,
+                fontSize = 13.sp,
+                color = TunnelColors.TextSecondary,
             )
-            Text(
-                text = activeLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (enabled) accent else TunnelColors.Slate,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+
+            if (status.lastError.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                CoralNotice(message = status.lastError)
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HeroPillButton(
+                    icon = if (showingActiveState) Icons.Rounded.Bedtime else Icons.Rounded.Bolt,
+                    label = if (showingActiveState) "Dormir" else "Conectar",
+                    onClick = {
+                        if (showingActiveState) {
+                            TunnelForegroundService.sleep(context)
+                        } else {
+                            TunnelForegroundService.wake(context)
+                        }
+                    },
+                )
+                Spacer(Modifier.width(10.dp))
+                HeroPillButton(
+                    icon = Icons.Rounded.Refresh,
+                    label = "Reconectar",
+                    enabled = isServiceRunning || status.state != TunnelState.STOPPED,
+                    onClick = { TunnelForegroundService.reconnect(context) },
+                )
+                Spacer(Modifier.weight(1f))
+                PowerCircleButton(
+                    active = runningOrActive,
+                    onClick = {
+                        if (isServiceRunning || status.isRunning) {
+                            TunnelForegroundService.stop(context)
+                        } else {
+                            TunnelForegroundService.startStandby(context)
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusDot(state: TunnelState, color: Color) {
+    val dotAlpha = if (state == TunnelState.CONNECTING) {
+        val transition = rememberInfiniteTransition(label = "statusDot")
+        val animated by transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 700, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "statusDotAlpha",
+        )
+        animated
+    } else {
+        1f
+    }
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .alpha(dotAlpha)
+            .background(color, CircleShape),
+    )
+}
+
+@Composable
+private fun HeroPillButton(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
+    val contentColor = if (enabled) TunnelColors.TextPrimary else TunnelColors.TextMuted
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.height(40.dp),
+        shape = RoundedCornerShape(50),
+        color = TunnelColors.SurfaceControl,
+        border = BorderStroke(1.dp, TunnelColors.BorderControl),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(17.dp),
             )
+            Spacer(Modifier.width(6.dp))
             Text(
-                text = "TX ${formatBytes(channel.txBytes)}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = TunnelColors.Slate,
+                text = label,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = contentColor,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@Composable
+private fun PowerCircleButton(
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.size(40.dp),
+        shape = CircleShape,
+        color = TunnelColors.SurfaceControl,
+        border = BorderStroke(1.dp, TunnelColors.BorderControl),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Rounded.PowerSettingsNew,
+                contentDescription = if (active) "Parar serviço" else "Iniciar em espera",
+                tint = if (active) TunnelColors.TextPrimary else TunnelColors.TextMuted,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+/** Caixa inline de aviso/erro: fundo coral escuro, borda coral sutil e texto claro. */
+@Composable
+private fun CoralNotice(message: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = TunnelColors.StatusCoralDim,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Warning,
+                contentDescription = null,
+                tint = TunnelColors.StatusCoral,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = "RX ${formatBytes(channel.rxBytes)}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = TunnelColors.Slate,
+                text = message,
+                fontSize = 12.sp,
+                color = TunnelColors.TextPrimary,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Unified 3-column channels card
+// ---------------------------------------------------------------------
+
+@Composable
+private fun ChannelsCard(status: TunnelStatus) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = TunnelColors.SurfaceCard,
+        border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .padding(vertical = 14.dp, horizontal = 4.dp),
+        ) {
+            ChannelColumn(
+                title = "T3",
+                channel = status.t3,
+                idleLabel = "espera",
+                modifier = Modifier.weight(1f),
+            )
+            ChannelDivider()
+            ChannelColumn(
+                title = "OpenCode",
+                channel = status.opencode,
+                idleLabel = "espera",
+                modifier = Modifier.weight(1f),
+            )
+            ChannelDivider()
+            ChannelColumn(
+                title = "SOCKS5",
+                channel = status.socks5,
+                idleLabel = "LAN bloq.",
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChannelDivider() {
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .fillMaxHeight()
+            .padding(vertical = 4.dp)
+            .background(TunnelColors.BorderSubtle),
+    )
+}
+
+@Composable
+private fun ChannelColumn(
+    title: String,
+    channel: ChannelStatus,
+    idleLabel: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.padding(horizontal = 10.dp)) {
+        Text(
+            text = title,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = TunnelColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = ":${channel.port}",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = TunnelColors.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(7.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            when {
+                !channel.enabled -> {
+                    Text(
+                        text = "desativ.",
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextMuted,
+                        maxLines = 1,
+                    )
+                }
+                channel.active > 0 -> {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .background(TunnelColors.LiveEmerald, CircleShape),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "ativa",
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextSecondary,
+                        maxLines = 1,
+                    )
+                }
+                else -> {
+                    Text(
+                        text = idleLabel,
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextMuted,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            text = formatDownloadCounter(channel.rxBytes),
+            style = TabularMonoStyle,
+            fontSize = 11.sp,
+            color = TunnelColors.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = formatUploadCounter(channel.txBytes),
+            style = TabularMonoStyle,
+            fontSize = 11.sp,
+            color = TunnelColors.TextMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------
+// Monthly quotas card
+// ---------------------------------------------------------------------
+
+@Composable
+private fun QuotasCard(
+    quotasState: QuotasUiState,
+    onRefreshQuotas: () -> Unit,
+) {
+    val snapshot = quotasState.snapshot
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = TunnelColors.SurfaceCard,
+        border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
+    ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Cotas do mês",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TunnelColors.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = formatRelativeTimestamp(snapshot?.updatedAt),
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextMuted,
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    QuotaRefreshButton(
+                        isLoading = quotasState.isLoading,
+                        onClick = onRefreshQuotas,
+                    )
+                }
+            }
+
+            if (snapshot != null && snapshot.services.isNotEmpty()) {
+                Spacer(Modifier.height(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    snapshot.services.forEach { quota ->
+                        ServiceQuotaItem(quota = quota)
+                    }
+                }
+            } else {
+                Spacer(Modifier.height(8.dp))
+                QuotasEmptyState(
+                    isLoading = quotasState.isLoading,
+                    errorMessage = quotasState.errorMessage,
+                    onRefreshQuotas = onRefreshQuotas,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuotaRefreshButton(
+    isLoading: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .clickable(enabled = !isLoading, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 1.5.dp,
+                color = TunnelColors.TextSecondary,
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Refresh,
+                contentDescription = "Atualizar cotas",
+                tint = TunnelColors.TextMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ServiceQuotaItem(quota: ServiceQuota) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = quota.label,
+                fontSize = 14.sp,
+                color = TunnelColors.TextPrimary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    text = formatQuotaNumber(quota.used, quota.unit),
+                    style = TabularMonoStyle,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TunnelColors.TextPrimary,
+                    maxLines = 1,
+                )
+                Text(
+                    text = " / ${formatQuotaNumber(quota.limit, quota.unit)} ${quota.unit}",
+                    style = TabularMonoStyle,
+                    fontSize = 13.sp,
+                    color = TunnelColors.TextSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        QuotaBar(quota = quota)
+        Spacer(Modifier.height(5.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!quota.detail.isNullOrBlank()) {
+                Text(
+                    text = quota.detail,
+                    fontSize = 11.sp,
+                    color = TunnelColors.TextMuted,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = formatQuotaProjectionLabel(quota),
+                fontSize = 12.sp,
+                color = if (quota.status == QuotaStatus.OK) {
+                    TunnelColors.TextSecondary
+                } else {
+                    quotaStatusColor(quota.status)
+                },
                 maxLines = 1,
             )
         }
@@ -779,7 +1017,86 @@ private fun ChannelCounterCard(
 }
 
 @Composable
-private fun BatteryOptimizationCard() {
+private fun QuotaBar(quota: ServiceQuota) {
+    val projectedColor = quotaProjectedBarColor(quota.status)
+    val usedColor = quotaStatusColor(quota.status)
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp),
+    ) {
+        val width = size.width
+        val height = size.height
+        val radius = CornerRadius(height / 2f, height / 2f)
+        drawRoundRect(
+            color = TunnelColors.QuotaTrack,
+            topLeft = Offset.Zero,
+            size = Size(width, height),
+            cornerRadius = radius,
+        )
+        val projectedWidth = width * (quota.projectedPct / 100.0).toFloat().coerceIn(0f, 1f)
+        if (projectedWidth > 0f) {
+            drawRoundRect(
+                color = projectedColor,
+                topLeft = Offset.Zero,
+                size = Size(projectedWidth, height),
+                cornerRadius = radius,
+            )
+        }
+        val usedWidth = width * (quota.usedPct / 100.0).toFloat().coerceIn(0f, 1f)
+        if (usedWidth > 0f) {
+            drawRoundRect(
+                color = usedColor,
+                topLeft = Offset.Zero,
+                size = Size(usedWidth, height),
+                cornerRadius = radius,
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuotasEmptyState(
+    isLoading: Boolean,
+    errorMessage: String?,
+    onRefreshQuotas: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = "Aguardando coleta no GitHub Actions",
+            fontSize = 13.sp,
+            color = TunnelColors.TextMuted,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = onRefreshQuotas,
+                enabled = !isLoading,
+                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = if (isLoading) "Atualizando..." else "Atualizar",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (isLoading) TunnelColors.TextMuted else TunnelColors.TextPrimary,
+                )
+            }
+        }
+        if (!errorMessage.isNullOrBlank()) {
+            Text(
+                text = errorMessage,
+                fontSize = 12.sp,
+                color = TunnelColors.TextMuted,
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Minimal footer: battery pill + collapsible USB/ADB instructions
+// ---------------------------------------------------------------------
+
+@Composable
+private fun BatteryStatusPill() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var ignoring by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
@@ -796,152 +1113,110 @@ private fun BatteryOptimizationCard() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val statusColor = if (ignoring) TunnelColors.Emerald else TunnelColors.Amber
+    val borderColor = if (ignoring) {
+        TunnelColors.BorderSubtle
+    } else {
+        TunnelColors.StatusAmber.copy(alpha = 0.5f)
+    }
+    val textColor = if (ignoring) TunnelColors.TextPrimary.copy(alpha = 0.85f) else TunnelColors.StatusAmber
+
     Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = TunnelColors.Card,
-        border = BorderStroke(1.dp, if (ignoring) TunnelColors.Emerald.copy(alpha = 0.3f) else TunnelColors.Border),
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = !ignoring) { openAppDetailsSettings(context) },
+        shape = RoundedCornerShape(10.dp),
+        color = TunnelColors.SurfaceCard,
+        border = BorderStroke(1.dp, borderColor),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.BatteryAlert,
-                    contentDescription = null,
-                    tint = statusColor,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Bateria (Galaxy S23)",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = statusColor.copy(alpha = 0.14f),
-                ) {
-                    Text(
-                        text = if (ignoring) "Sem restrições" else "Otimizada",
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            Text(
-                text = if (ignoring) {
-                    "O Android não vai colocar o túnel para dormir. O serviço já está liberado para rodar em segundo plano."
+            Icon(
+                imageVector = if (ignoring) {
+                    Icons.Rounded.BatteryChargingFull
                 } else {
-                    "Para o túnel continuar em segundo plano, abra as configurações do app e escolha Bateria → Sem restrições."
+                    Icons.Rounded.BatteryAlert
                 },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                contentDescription = null,
+                tint = if (ignoring) TunnelColors.TextSecondary else TunnelColors.StatusAmber,
+                modifier = Modifier.size(15.dp),
             )
-            if (!ignoring) {
-                OutlinedButton(
-                    onClick = { openAppDetailsSettings(context) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, TunnelColors.Amber.copy(alpha = 0.4f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = TunnelColors.Amber),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("Abrir configurações do app", fontWeight = FontWeight.Medium)
-                }
-            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (ignoring) "Bateria sem restrições" else "Bateria otimizada · liberar",
+                fontSize = 13.sp,
+                color = textColor,
+                maxLines = 1,
+            )
         }
     }
 }
 
 @Composable
-private fun AdbUsbCard() {
+private fun AdbUsbSection() {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var expanded by rememberSaveable { mutableStateOf(false) }
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = TunnelColors.Card,
-        border = BorderStroke(1.dp, TunnelColors.Border),
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { expanded = !expanded }
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "PC via USB (adb forward)",
+                fontSize = 14.sp,
+                color = TunnelColors.TextSecondary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = if (expanded) {
+                    Icons.Filled.KeyboardArrowDown
+                } else {
+                    Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                },
+                contentDescription = if (expanded) "Recolher" else "Expandir",
+                tint = TunnelColors.TextSecondary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        if (expanded) {
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Terminal,
-                    contentDescription = null,
-                    tint = TunnelColors.Cyan,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "PC via USB (ADB)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "Encaminhar portas sem Wi-Fi",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Icon(
-                    imageVector = if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                    contentDescription = if (expanded) "Recolher" else "Expandir",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (expanded) {
-                HorizontalDivider(color = TunnelColors.Border)
                 Column(
-                    modifier = Modifier.padding(16.dp),
+                    modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = "Conecte o celular ao PC por USB, ative a depuração USB e rode os comandos abaixo no terminal do PC:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextSecondary,
                     )
-                    val t3Command = TunnelPorts.adbForwardCommands[0]
-                    val opencodeCommand = TunnelPorts.adbForwardCommands[1]
-                    AdbCommandRow(
-                        command = t3Command,
-                        onCopy = {
-                            clipboard.setText(AnnotatedString(t3Command))
-                            Toast.makeText(context, "Comando copiado", Toast.LENGTH_SHORT).show()
-                        },
-                    )
-                    AdbCommandRow(
-                        command = opencodeCommand,
-                        onCopy = {
-                            clipboard.setText(AnnotatedString(opencodeCommand))
-                            Toast.makeText(context, "Comando copiado", Toast.LENGTH_SHORT).show()
-                        },
-                    )
+                    TunnelPorts.adbForwardCommands.forEach { command ->
+                        AdbCommandRow(
+                            command = command,
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(command))
+                                Toast.makeText(context, "Comando copiado", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                    }
                     Text(
                         text = "Com o túnel conectado, abra http://127.0.0.1:49378 no navegador do PC.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp,
+                        color = TunnelColors.TextMuted,
                     )
                 }
             }
@@ -950,40 +1225,54 @@ private fun AdbUsbCard() {
 }
 
 @Composable
-private fun AdbCommandRow(command: String, onCopy: () -> Unit) {
+private fun AdbCommandRow(
+    command: String,
+    onCopy: () -> Unit,
+) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xFF05080B),
-        border = BorderStroke(1.dp, TunnelColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = TunnelColors.Background,
+        border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp),
+                .padding(start = 12.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = command,
                 modifier = Modifier
                     .weight(1f)
-                    .padding(vertical = 10.dp),
-                style = MaterialTheme.typography.bodySmall,
+                    .padding(vertical = 9.dp),
+                fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
-                color = TunnelColors.Cyan,
+                color = TunnelColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            IconButton(onClick = onCopy) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onCopy),
+                contentAlignment = Alignment.Center,
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.ContentCopy,
                     contentDescription = "Copiar comando",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
+                    tint = TunnelColors.TextSecondary,
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// OAuth re-authentication dialog (opened from Settings)
+// ---------------------------------------------------------------------
 
 @Composable
 private fun OAuthReauthDialog(
@@ -1061,12 +1350,37 @@ private fun OAuthReauthDialog(
         }
     }
 
+    val textFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = TunnelColors.TextPrimary,
+        unfocusedTextColor = TunnelColors.TextPrimary,
+        disabledTextColor = TunnelColors.TextMuted,
+        focusedContainerColor = TunnelColors.Background,
+        unfocusedContainerColor = TunnelColors.Background,
+        disabledContainerColor = TunnelColors.Background,
+        cursorColor = TunnelColors.TextPrimary,
+        focusedBorderColor = TunnelColors.TextPrimary,
+        unfocusedBorderColor = TunnelColors.BorderControl,
+        disabledBorderColor = TunnelColors.BorderSubtle,
+        focusedLabelColor = TunnelColors.TextSecondary,
+        unfocusedLabelColor = TunnelColors.TextMuted,
+        disabledLabelColor = TunnelColors.TextMuted,
+    )
+
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        containerColor = TunnelColors.Card,
-        titleContentColor = MaterialTheme.colorScheme.onSurface,
-        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        title = { Text("Reautenticar Google OAuth") },
+        shape = RoundedCornerShape(20.dp),
+        containerColor = TunnelColors.SurfaceCard,
+        tonalElevation = 0.dp,
+        titleContentColor = TunnelColors.TextPrimary,
+        textContentColor = TunnelColors.TextSecondary,
+        title = {
+            Text(
+                text = "Reautenticar Google OAuth",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TunnelColors.TextPrimary,
+            )
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1074,18 +1388,19 @@ private fun OAuthReauthDialog(
             ) {
                 Text(
                     text = "1. Abra o login do Google no Chrome e autorize sua conta.",
-                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextSecondary,
                 )
                 Button(
                     onClick = { openGoogleLogin() },
                     enabled = !loadingCredentials && credentials != null && !busy,
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = TunnelColors.Emerald,
-                        contentColor = Color(0xFF03140E),
-                        disabledContainerColor = TunnelColors.EmeraldDim.copy(alpha = 0.35f),
-                        disabledContentColor = TunnelColors.Slate,
+                        containerColor = TunnelColors.TextPrimary,
+                        contentColor = TunnelColors.Background,
+                        disabledContainerColor = TunnelColors.SurfaceControl,
+                        disabledContentColor = TunnelColors.TextMuted,
                     ),
                 ) {
                     Icon(
@@ -1094,11 +1409,16 @@ private fun OAuthReauthDialog(
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Abrir login Google", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Abrir login Google",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
                 Text(
                     text = "2. Copie o código exibido pelo Google e cole abaixo.",
-                    style = MaterialTheme.typography.bodySmall,
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextSecondary,
                 )
                 OutlinedTextField(
                     value = code,
@@ -1119,42 +1439,39 @@ private fun OAuthReauthDialog(
                                 }
                             },
                         ) {
-                            Text("Colar", color = TunnelColors.Emerald)
+                            Text(
+                                text = "Colar",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TunnelColors.TextPrimary,
+                            )
                         }
                     },
                     shape = RoundedCornerShape(12.dp),
+                    colors = textFieldColors,
                 )
                 Text(
                     text = "O refresh token é salvo cifrado no cofre e o túnel é recarregado automaticamente.",
-                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 11.sp,
+                    color = TunnelColors.TextMuted,
                 )
                 if (loadingCredentials) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = TunnelColors.Emerald,
+                            color = TunnelColors.TextSecondary,
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = "Lendo credenciais do cofre...",
-                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 12.sp,
+                            color = TunnelColors.TextMuted,
                         )
                     }
                 }
                 errorMessage?.let { message ->
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = TunnelColors.RedDim.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Text(
-                            text = message,
-                            modifier = Modifier.padding(10.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFECACA),
-                        )
-                    }
+                    CoralNotice(message = message)
                 }
             }
         },
@@ -1162,35 +1479,56 @@ private fun OAuthReauthDialog(
             Button(
                 onClick = { submitCode() },
                 enabled = !busy && !loadingCredentials && credentials != null && code.isNotBlank(),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = TunnelColors.Emerald,
-                    contentColor = Color(0xFF03140E),
-                    disabledContainerColor = TunnelColors.EmeraldDim.copy(alpha = 0.35f),
-                    disabledContentColor = TunnelColors.Slate,
+                    containerColor = TunnelColors.TextPrimary,
+                    contentColor = TunnelColors.Background,
+                    disabledContainerColor = TunnelColors.SurfaceControl,
+                    disabledContentColor = TunnelColors.TextMuted,
                 ),
             ) {
                 if (busy) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = Color(0xFF03140E),
+                        color = TunnelColors.Background,
                     )
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(
                     text = if (busy) "Validando..." else "Salvar token",
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
         },
         dismissButton = {
-            TextButton(onClick = { onDismiss() }, enabled = !busy) {
-                Text("Cancelar", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(
+                onClick = { onDismiss() },
+                enabled = !busy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TunnelColors.SurfaceControl,
+                    contentColor = TunnelColors.TextPrimary,
+                    disabledContainerColor = TunnelColors.SurfaceControl,
+                    disabledContentColor = TunnelColors.TextMuted,
+                ),
+            ) {
+                Text(
+                    text = "Cancelar",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                )
             }
         },
     )
 }
+
+// ---------------------------------------------------------------------
+// Platform helpers
+// ---------------------------------------------------------------------
 
 private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false

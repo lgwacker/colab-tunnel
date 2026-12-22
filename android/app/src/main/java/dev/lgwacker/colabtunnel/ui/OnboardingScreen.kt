@@ -31,7 +31,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -40,8 +39,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,8 +51,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -63,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
@@ -137,6 +135,22 @@ fun OnboardingScreen(
         }
     }
 
+    val textFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = TunnelColors.TextPrimary,
+        unfocusedTextColor = TunnelColors.TextPrimary,
+        disabledTextColor = TunnelColors.TextMuted,
+        focusedContainerColor = TunnelColors.Background,
+        unfocusedContainerColor = TunnelColors.Background,
+        disabledContainerColor = TunnelColors.Background,
+        cursorColor = TunnelColors.TextPrimary,
+        focusedBorderColor = TunnelColors.TextPrimary,
+        unfocusedBorderColor = TunnelColors.BorderControl,
+        disabledBorderColor = TunnelColors.BorderSubtle,
+        focusedLabelColor = TunnelColors.TextSecondary,
+        unfocusedLabelColor = TunnelColors.TextMuted,
+        disabledLabelColor = TunnelColors.TextMuted,
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -151,71 +165,83 @@ fun OnboardingScreen(
                 .padding(horizontal = 20.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(76.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(TunnelColors.EmeraldDim.copy(alpha = 0.55f)),
-                contentAlignment = Alignment.Center,
+            Surface(
+                modifier = Modifier.size(72.dp),
+                shape = RoundedCornerShape(20.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Shield,
-                    contentDescription = null,
-                    tint = TunnelColors.Emerald,
-                    modifier = Modifier.size(38.dp),
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    TunnelMark(
+                        modifier = Modifier.size(40.dp),
+                        color = TunnelColors.TextPrimary,
+                    )
+                }
             }
             Spacer(Modifier.height(18.dp))
             Text(
                 text = "Colab Tunnel",
                 style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground,
+                fontWeight = FontWeight.SemiBold,
+                color = TunnelColors.TextPrimary,
             )
             Spacer(Modifier.height(8.dp))
             Text(
                 text = "Seu túnel SSH sob demanda para a VM Colab, com o mínimo de bateria.",
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = TunnelColors.TextSecondary,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(24.dp))
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = TunnelColors.Card,
-                border = BorderStroke(1.dp, TunnelColors.Border),
+                shape = RoundedCornerShape(16.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
             ) {
                 Column(modifier = Modifier.padding(20.dp)) {
                     Text(
                         text = "1. Arquivo de configuração",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TunnelColors.TextPrimary,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
                         text = "Selecione o arquivo .ctbundle gerado para este dispositivo.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = TunnelColors.TextSecondary,
                     )
                     Spacer(Modifier.height(12.dp))
-                    OutlinedButton(
+                    Button(
                         onClick = { filePicker.launch(arrayOf("*/*")) },
                         enabled = !busy,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (busy) TunnelColors.BorderSubtle else TunnelColors.BorderControl,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = TunnelColors.SurfaceControl,
+                            contentColor = TunnelColors.TextPrimary,
+                            disabledContainerColor = TunnelColors.SurfaceControl,
+                            disabledContentColor = TunnelColors.TextMuted,
+                        ),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Lock,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(17.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = if (selectedUri == null) "Selecionar .ctbundle" else "Trocar arquivo",
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                         )
@@ -226,14 +252,14 @@ fun OnboardingScreen(
                             Icon(
                                 imageVector = Icons.Filled.CheckCircle,
                                 contentDescription = null,
-                                tint = TunnelColors.Emerald,
-                                modifier = Modifier.size(16.dp),
+                                tint = TunnelColors.TextPrimary,
+                                modifier = Modifier.size(15.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = name,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = TunnelColors.Emerald,
+                                color = TunnelColors.TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -245,7 +271,7 @@ fun OnboardingScreen(
                         text = "2. Senha do bundle",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TunnelColors.TextPrimary,
                     )
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
@@ -260,7 +286,11 @@ fun OnboardingScreen(
                         label = { Text("Senha") },
                         placeholder = { Text("Digite a senha secreta") },
                         leadingIcon = {
-                            Icon(imageVector = Icons.Filled.Lock, contentDescription = null)
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = TunnelColors.TextSecondary,
+                            )
                         },
                         trailingIcon = {
                             IconButton(onClick = { showPassphrase = !showPassphrase }) {
@@ -275,6 +305,7 @@ fun OnboardingScreen(
                                     } else {
                                         "Mostrar senha"
                                     },
+                                    tint = TunnelColors.TextSecondary,
                                 )
                             }
                         },
@@ -288,7 +319,8 @@ fun OnboardingScreen(
                             imeAction = ImeAction.Done,
                         ),
                         keyboardActions = KeyboardActions(onDone = { submit() }),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = textFieldColors,
                     )
                 }
             }
@@ -297,9 +329,9 @@ fun OnboardingScreen(
                 Spacer(Modifier.height(16.dp))
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    color = TunnelColors.RedDim.copy(alpha = 0.55f),
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, TunnelColors.Red.copy(alpha = 0.4f)),
+                    color = TunnelColors.StatusCoralDim,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, TunnelColors.StatusCoral.copy(alpha = 0.35f)),
                 ) {
                     Row(
                         modifier = Modifier.padding(14.dp),
@@ -308,14 +340,14 @@ fun OnboardingScreen(
                         Icon(
                             imageVector = Icons.Filled.Warning,
                             contentDescription = null,
-                            tint = TunnelColors.Red,
-                            modifier = Modifier.size(18.dp),
+                            tint = TunnelColors.StatusCoral,
+                            modifier = Modifier.size(17.dp),
                         )
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = message,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFECACA),
+                            color = TunnelColors.TextPrimary,
                         )
                     }
                 }
@@ -327,38 +359,46 @@ fun OnboardingScreen(
                 enabled = !busy && selectedUri != null && passphrase.isNotEmpty(),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp),
-                shape = RoundedCornerShape(16.dp),
+                    .height(50.dp),
+                shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = TunnelColors.Emerald,
-                    contentColor = Color(0xFF03140E),
-                    disabledContainerColor = TunnelColors.EmeraldDim.copy(alpha = 0.4f),
-                    disabledContentColor = TunnelColors.Slate,
+                    containerColor = TunnelColors.TextPrimary,
+                    contentColor = TunnelColors.Background,
+                    disabledContainerColor = TunnelColors.SurfaceControl,
+                    disabledContentColor = TunnelColors.TextMuted,
                 ),
             ) {
                 if (busy) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = Color(0xFF03140E),
+                        color = TunnelColors.Background,
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text("Descriptografando...", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Descriptografando...",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 } else {
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = null,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(19.dp),
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("Importar e ativar túnel", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Importar e ativar túnel",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))
             Text(
                 text = "O bundle é descriptografado localmente (PBKDF2 + ChaCha20-Poly1305) e guardado cifrado com AES-256-GCM no Android Keystore. Nada é enviado para servidores.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = TunnelColors.TextMuted,
                 textAlign = TextAlign.Center,
             )
         }

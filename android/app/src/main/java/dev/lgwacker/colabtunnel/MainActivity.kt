@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -32,8 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import dev.lgwacker.colabtunnel.model.QuotasSnapshot
+import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
+import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.ui.DashboardScreen
@@ -108,6 +110,7 @@ private fun ColabTunnelApp(
 ) {
     val status by TunnelForegroundService.statusFlow.collectAsState()
     val isServiceRunning by TunnelForegroundService.isRunningFlow.collectAsState()
+    val quotasState by TunnelForegroundService.quotasFlow.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.LOADING) }
     var onboardingError by remember { mutableStateOf<String?>(null) }
@@ -118,6 +121,68 @@ private fun ColabTunnelApp(
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     val updaterScope = rememberCoroutineScope()
     val updateCheckToken = remember { intArrayOf(0) }
+
+    val quotasScope = rememberCoroutineScope()
+    val quotasRefreshToken = remember { intArrayOf(0) }
+
+    fun refreshQuotas() {
+        if (TunnelForegroundService.isRunningFlow.value) {
+            TunnelForegroundService.refreshQuotas(appContext)
+            return
+        }
+        quotasRefreshToken[0] += 1
+        val token = quotasRefreshToken[0]
+        TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
+            isLoading = true,
+            errorMessage = null,
+        )
+        quotasScope.launch {
+            try {
+                // Serviço parado: engine temporário sem listeners nem SSH, só para buscar cotas no R2.
+                val snapshot = withContext(Dispatchers.IO) {
+                    val config = vault.loadConfigJson()
+                        ?: throw IllegalStateException("Configuração não encontrada no cofre seguro")
+                    val stateDir = File(appContext.filesDir, "engine-state").apply {
+                        if (!exists()) mkdirs()
+                    }
+                    val engine = Mobile.newEngine(config, stateDir.absolutePath, null)
+                    try {
+                        val raw = engine.fetchQuotasJSON()
+                        if (raw.isBlank()) {
+                            null
+                        } else {
+                            QuotasSnapshot.fromJson(raw)
+                                ?: throw IllegalStateException("Resposta de cotas inválida.")
+                        }
+                    } finally {
+                        try {
+                            engine.stop()
+                        } catch (_: Throwable) {
+                            // O engine temporário é descartado de qualquer forma.
+                        }
+                    }
+                }
+                if (quotasRefreshToken[0] != token) return@launch
+                TunnelForegroundService.quotasFlow.value = if (snapshot != null) {
+                    QuotasUiState(snapshot = snapshot, isLoading = false, errorMessage = null)
+                } else {
+                    TunnelForegroundService.quotasFlow.value.copy(
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (quotasRefreshToken[0] != token) return@launch
+                TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
+                    isLoading = false,
+                    errorMessage = e.message?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "Não foi possível atualizar as cotas.",
+                )
+            }
+        }
+    }
 
     fun launchInstall(release: ReleaseInfo, apkFile: File) {
         val result = try {
@@ -244,6 +309,16 @@ private fun ColabTunnelApp(
     LaunchedEffect(destination) {
         if (destination == AppDestination.DASHBOARD) {
             checkUpdates(force = false)
+            // 1) Cache em disco aparece instantaneamente; 2) uma única busca sob demanda (sem polling).
+            val cached = withContext(Dispatchers.IO) {
+                TunnelForegroundService.loadCachedQuotasFromDisk(appContext)
+            }
+            if (cached != null && TunnelForegroundService.quotasFlow.value.snapshot == null) {
+                TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
+                    snapshot = cached,
+                )
+            }
+            refreshQuotas()
         }
     }
 
@@ -305,6 +380,8 @@ private fun ColabTunnelApp(
             vault = vault,
             status = status,
             isServiceRunning = isServiceRunning,
+            quotasState = quotasState,
+            onRefreshQuotas = { refreshQuotas() },
             showOAuthDialog = showOAuthDialog,
             onShowOAuthDialogChange = { showOAuthDialog = it },
             showSettings = showSettings,
@@ -319,6 +396,7 @@ private fun ColabTunnelApp(
                 showOAuthDialog = false
                 showSettings = false
                 TunnelForegroundService.statusFlow.value = TunnelStatus()
+                TunnelForegroundService.quotasFlow.value = QuotasUiState()
                 destination = AppDestination.ONBOARDING
             },
             updateState = updateState,
@@ -339,6 +417,6 @@ private fun LoadingScreen() {
             .systemBarsPadding(),
         contentAlignment = Alignment.Center,
     ) {
-        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+        CircularProgressIndicator(color = TunnelColors.TextPrimary)
     }
 }

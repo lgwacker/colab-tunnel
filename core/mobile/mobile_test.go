@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
 	"github.com/lgwacker/colab-tunnel/core/internal/colab"
+	"github.com/lgwacker/colab-tunnel/core/internal/r2crypt"
 )
 
 // ---------------------------------------------------------------------------
@@ -37,15 +39,17 @@ var (
 	_ func(string) string                                   = BuildOAuthURL
 	_ func(string, string, string) (string, error)          = ExchangeOAuthCode
 
-	_ func(*Engine) error  = (*Engine).StartStandby
-	_ func(*Engine) error  = (*Engine).Stop
-	_ func(*Engine) error  = (*Engine).WakeNow
-	_ func(*Engine) error  = (*Engine).SleepNow
-	_ func(*Engine)        = (*Engine).NotifyNetworkChanged
-	_ func(*Engine, bool)  = (*Engine).NotifyScreenState
-	_ func(*Engine, int32) = (*Engine).UpdateIdleTimeoutSeconds
-	_ func(*Engine) string = (*Engine).GetStatusJSON
-	_ StatusListener       = (*recordingListener)(nil)
+	_ func(*Engine) error           = (*Engine).StartStandby
+	_ func(*Engine) error           = (*Engine).Stop
+	_ func(*Engine) error           = (*Engine).WakeNow
+	_ func(*Engine) error           = (*Engine).SleepNow
+	_ func(*Engine)                 = (*Engine).NotifyNetworkChanged
+	_ func(*Engine, bool)           = (*Engine).NotifyScreenState
+	_ func(*Engine, int32)          = (*Engine).UpdateIdleTimeoutSeconds
+	_ func(*Engine) string          = (*Engine).GetStatusJSON
+	_ func(*Engine) string          = (*Engine).GetCachedQuotasJSON
+	_ func(*Engine) (string, error) = (*Engine).FetchQuotasJSON
+	_ StatusListener                = (*recordingListener)(nil)
 )
 
 // ---------------------------------------------------------------------------
@@ -591,6 +595,222 @@ func TestDecryptBundleErrors(t *testing.T) {
 	}
 }
 
+func TestMobileQuotasCacheAndFetch(t *testing.T) {
+	payload := fixturePayload()
+	payload.R2Crypt = bundle.R2CryptConfig{
+		Bucket:             "colab-control",
+		Prefix:             "colab-control",
+		AccessKeyID:        "test-access",
+		SecretAccessKey:    "test-secret",
+		CryptPassword:      "quotas-crypt-password",
+		FilenameEncryption: "standard",
+	}
+	cipher, err := r2crypt.NewCipher(
+		payload.R2Crypt.CryptPassword,
+		payload.R2Crypt.CryptPassword2,
+		payload.R2Crypt.PasswordIsObscured,
+		payload.R2Crypt.FilenameEncryption,
+	)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+	encRel, err := cipher.EncryptFileName(path.Join(payload.R2Crypt.Prefix, "quotas.json"))
+	if err != nil {
+		t.Fatalf("EncryptFileName: %v", err)
+	}
+	wantPath := "/" + payload.R2Crypt.Bucket + "/" + encRel
+	encrypt := func(plain []byte) []byte {
+		t.Helper()
+		body, err := cipher.EncryptData(plain)
+		if err != nil {
+			t.Fatalf("EncryptData: %v", err)
+		}
+		return body
+	}
+	first := []byte(`{"work":{"used_seconds":120,"limit_seconds":10800},"jobs":[{"id":"j1"}]}`)
+	second := []byte(`{"work":{"used_seconds":300,"limit_seconds":10800},"note":"ok"}`)
+
+	var mu sync.Mutex
+	mode := "ok"
+	body := encrypt(first)
+	var paths []string
+	serverCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		serverCalls++
+		curMode := mode
+		curBody := body
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+
+		if r.Method != http.MethodGet {
+			t.Errorf("R2 method = %s, want GET", r.Method)
+		}
+		if r.URL.Path != wantPath {
+			t.Errorf("R2 path = %q, want %q", r.URL.Path, wantPath)
+		}
+		if r.Header.Get("Authorization") == "" {
+			t.Errorf("missing SigV4 Authorization header")
+		}
+		switch curMode {
+		case "notfound":
+			http.Error(w, "not found", http.StatusNotFound)
+		case "error":
+			http.Error(w, "upstream failed", http.StatusInternalServerError)
+		case "garbage":
+			_, _ = w.Write([]byte("not encrypted data"))
+		default:
+			_, _ = w.Write(curBody)
+		}
+	}))
+	defer srv.Close()
+
+	payload.R2Crypt.Endpoint = srv.URL
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	stateDir := t.TempDir()
+	eng, err := NewEngine(string(configJSON), stateDir, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Stop()
+
+	cachePath := filepath.Join(stateDir, "quotas_cache.json")
+	callCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return serverCalls
+	}
+
+	if got := eng.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("initial GetCachedQuotasJSON = %q, want empty", got)
+	}
+	if calls := callCount(); calls != 0 {
+		t.Fatalf("NewEngine/GetCachedQuotasJSON performed %d R2 requests, want 0", calls)
+	}
+
+	// Happy path: fetch, cache with 0600, read from cache without network.
+	got, err := eng.FetchQuotasJSON()
+	if err != nil {
+		t.Fatalf("FetchQuotasJSON: %v", err)
+	}
+	if got != string(first) {
+		t.Fatalf("FetchQuotasJSON = %q, want %q", got, first)
+	}
+	if calls := callCount(); calls != 1 {
+		t.Fatalf("R2 calls = %d, want 1", calls)
+	}
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read quotas cache: %v", err)
+	}
+	if !bytes.Equal(data, first) {
+		t.Fatalf("quotas cache = %q, want %q", data, first)
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("stat quotas cache: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("quotas cache permissions = %#o, want 0600", perm)
+	}
+	if got := eng.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("GetCachedQuotasJSON = %q, want %q", got, first)
+	}
+	if calls := callCount(); calls != 1 {
+		t.Fatalf("GetCachedQuotasJSON performed network I/O: calls=%d", calls)
+	}
+	mu.Lock()
+	recorded := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(recorded) != 1 || recorded[0] != "GET "+wantPath {
+		t.Fatalf("R2 requests = %v, want [GET %s]", recorded, wantPath)
+	}
+
+	// 404/ErrNotFound returns "", nil and preserves existing cache.
+	mu.Lock()
+	mode = "notfound"
+	mu.Unlock()
+	if got, err := eng.FetchQuotasJSON(); err != nil || got != "" {
+		t.Fatalf("FetchQuotasJSON(404) = %q, %v; want empty, nil", got, err)
+	}
+	if got := eng.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("cache after 404 = %q, want %q", got, first)
+	}
+	if data, err := os.ReadFile(cachePath); err != nil || !bytes.Equal(data, first) {
+		t.Fatalf("cache file after 404 = %q, %v; want %q", data, err, first)
+	}
+
+	// Server error returns error and preserves existing cache.
+	mu.Lock()
+	mode = "error"
+	mu.Unlock()
+	if got, err := eng.FetchQuotasJSON(); err == nil || got != "" {
+		t.Fatalf("FetchQuotasJSON(500) = %q, %v; want empty, error", got, err)
+	}
+	if got := eng.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("cache after 500 = %q, want %q", got, first)
+	}
+
+	// Tampered/unencrypted 200 response fails authentication and preserves cache.
+	mu.Lock()
+	mode = "garbage"
+	mu.Unlock()
+	if got, err := eng.FetchQuotasJSON(); err == nil || got != "" {
+		t.Fatalf("FetchQuotasJSON(garbage) = %q, %v; want empty, error", got, err)
+	}
+	if got := eng.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("cache after garbage = %q, want %q", got, first)
+	}
+
+	// Refresh updates the cache.
+	mu.Lock()
+	mode = "ok"
+	body = encrypt(second)
+	mu.Unlock()
+	got, err = eng.FetchQuotasJSON()
+	if err != nil || got != string(second) {
+		t.Fatalf("FetchQuotasJSON(refresh) = %q, %v; want %q, nil", got, err, second)
+	}
+	if got := eng.GetCachedQuotasJSON(); got != string(second) {
+		t.Fatalf("GetCachedQuotasJSON after refresh = %q, want %q", got, second)
+	}
+	if data, err := os.ReadFile(cachePath); err != nil || !bytes.Equal(data, second) {
+		t.Fatalf("cache file after refresh = %q, %v; want %q", data, err, second)
+	}
+
+	// Invalid cache returns "" without touching the network.
+	if err := os.WriteFile(cachePath, []byte("{not json"), 0o600); err != nil {
+		t.Fatalf("write invalid cache: %v", err)
+	}
+	before := callCount()
+	if got := eng.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("GetCachedQuotasJSON(invalid cache) = %q, want empty", got)
+	}
+	if after := callCount(); after != before {
+		t.Fatalf("invalid cache read hit R2: calls %d -> %d", before, after)
+	}
+
+	// Nil/zero-value receiver safety.
+	var nilEng *Engine
+	if got := nilEng.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("nil GetCachedQuotasJSON = %q, want empty", got)
+	}
+	if got, err := nilEng.FetchQuotasJSON(); err == nil || got != "" {
+		t.Fatalf("nil FetchQuotasJSON = %q, %v; want empty, error", got, err)
+	}
+	zero := &Engine{}
+	if got := zero.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("zero Engine GetCachedQuotasJSON = %q, want empty", got)
+	}
+	if got, err := zero.FetchQuotasJSON(); err == nil || got != "" {
+		t.Fatalf("zero Engine FetchQuotasJSON = %q, %v; want empty, error", got, err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Static gomobile bind compatibility validation
 // ---------------------------------------------------------------------------
@@ -624,6 +844,8 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 		"NotifyScreenState":        "func(*mobile.Engine, bool)",
 		"UpdateIdleTimeoutSeconds": "func(*mobile.Engine, int32)",
 		"GetStatusJSON":            "func(*mobile.Engine) string",
+		"GetCachedQuotasJSON":      "func(*mobile.Engine) string",
+		"FetchQuotasJSON":          "func(*mobile.Engine) (string, error)",
 	}
 	enginePtrType := reflect.TypeOf((*Engine)(nil))
 	for name, want := range expectedMethods {

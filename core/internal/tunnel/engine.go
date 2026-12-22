@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +79,7 @@ type ControlPlaneClient interface {
 	GetSession(ctx context.Context, sessionName string) (*r2crypt.SessionEntry, map[string]any, error)
 	GetControlState(ctx context.Context, sessionName string) (*r2crypt.ControlState, error)
 	GetLease(ctx context.Context, sessionName string) (*r2crypt.LeaseState, error)
+	ReadQuotas(ctx context.Context) ([]byte, error)
 }
 
 // Options configures an Engine. Zero values select production defaults, and
@@ -118,6 +121,7 @@ type forwardRuntime struct {
 // listener and the smart idle monitor.
 type Engine struct {
 	cfg        *bundle.Payload
+	stateDir   string
 	opts       Options
 	now        func() time.Time
 	listenHost string
@@ -134,6 +138,8 @@ type Engine struct {
 	tokenMu      sync.Mutex
 	cachedToken  string
 	cachedExpiry time.Time
+
+	quotasCacheMu sync.Mutex
 
 	mu                 sync.Mutex
 	state              string
@@ -203,6 +209,7 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 
 	e := &Engine{
 		cfg:                cfg,
+		stateDir:           stateDir,
 		opts:               opts,
 		now:                nowFn,
 		listenHost:         listenHost,
@@ -1317,6 +1324,84 @@ func (e *Engine) GetStatusJSON() string {
 		return string(encoded)
 	}
 	return string(data)
+}
+
+const quotasCacheFile = "quotas_cache.json"
+
+func isJSONObject(data []byte) bool {
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(data, &obj) == nil && obj != nil
+}
+
+// writeFileAtomic writes data to a temporary file in the destination directory
+// with 0600 permissions and renames it into place.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".quotas_cache-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	removeTmp = false
+	return nil
+}
+
+// GetCachedQuotasJSON returns the last cached quotas.json payload stored in
+// stateDir/quotas_cache.json. It never performs network I/O and returns ""
+// when the cache is missing, unreadable, or not a valid JSON object.
+func (e *Engine) GetCachedQuotasJSON() string {
+	if e == nil || strings.TrimSpace(e.stateDir) == "" {
+		return ""
+	}
+	e.quotasCacheMu.Lock()
+	defer e.quotasCacheMu.Unlock()
+	data, err := os.ReadFile(filepath.Join(e.stateDir, quotasCacheFile))
+	if err != nil || !isJSONObject(data) {
+		return ""
+	}
+	return string(data)
+}
+
+// FetchQuotasJSON fetches quotas.json on demand from the control plane,
+// atomically refreshes stateDir/quotas_cache.json, and returns the raw
+// decrypted payload. A missing quotas.json (ErrNotFound) returns "", nil;
+// any other error leaves the existing cache untouched.
+func (e *Engine) FetchQuotasJSON(ctx context.Context) (string, error) {
+	if e == nil || e.controlPlane == nil {
+		return "", errors.New("tunnel: control plane is not configured")
+	}
+	data, err := e.controlPlane.ReadQuotas(ctx)
+	if err != nil {
+		if errors.Is(err, r2crypt.ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if strings.TrimSpace(e.stateDir) != "" {
+		e.quotasCacheMu.Lock()
+		_ = writeFileAtomic(filepath.Join(e.stateDir, quotasCacheFile), data)
+		e.quotasCacheMu.Unlock()
+	}
+	return string(data), nil
 }
 
 func (e *Engine) snapshotLocked() Status {

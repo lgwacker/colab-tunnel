@@ -2,19 +2,31 @@ package dev.lgwacker.colabtunnel
 
 import dev.lgwacker.colabtunnel.model.ChannelStatus
 import dev.lgwacker.colabtunnel.model.OAuthTokenResponse
+import dev.lgwacker.colabtunnel.model.QuotaStatus
+import dev.lgwacker.colabtunnel.model.QuotasSnapshot
+import dev.lgwacker.colabtunnel.model.QuotasUiState
+import dev.lgwacker.colabtunnel.model.ServiceQuota
 import dev.lgwacker.colabtunnel.model.TunnelPorts
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.model.displayLabel
 import dev.lgwacker.colabtunnel.model.formatBytes
+import dev.lgwacker.colabtunnel.model.formatDownloadCounter
 import dev.lgwacker.colabtunnel.model.formatIdleCountdown
+import dev.lgwacker.colabtunnel.model.formatQuotaNumber
+import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
+import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
+import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
+import java.util.Locale
 
 class TunnelModelsTest {
 
@@ -207,4 +219,409 @@ class TunnelModelsTest {
         assertFalse(status.isActive)
         assertTrue(status.isRunning)
     }
+
+    // --- Quota status -------------------------------------------------------
+
+    @Test
+    fun `quota status parser handles every wire value case whitespace and fallbacks`() {
+        for (status in QuotaStatus.entries) {
+            assertEquals(status, QuotaStatus.fromWire(status.wireValue))
+        }
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire("  ok "))
+        assertEquals(QuotaStatus.WARN, QuotaStatus.fromWire("  warn "))
+        assertEquals(QuotaStatus.CRIT, QuotaStatus.fromWire("CRIT"))
+        assertEquals(QuotaStatus.WARN, QuotaStatus.fromWire("WaRn"))
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire(null))
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire(""))
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire("   "))
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire("unknown"))
+        assertEquals(QuotaStatus.OK, QuotaStatus.fromWire("danger"))
+    }
+
+    // --- QuotasSnapshot.fromJson --------------------------------------------
+
+    @Test
+    fun `parses full v1 quotas snapshot with canonical service order`() {
+        val raw = """
+            {
+              "version": 1,
+              "updated_at": "2026-12-22T12:00:00Z",
+              "month": "2026-12",
+              "services": {
+                "github_actions": {
+                  "label": "GitHub Actions",
+                  "used": 1420,
+                  "limit": 2000,
+                  "unit": "min",
+                  "used_pct": 71.0,
+                  "projected_pct": 84.5,
+                  "status": "ok",
+                  "detail": "minutos do mês",
+                  "updated_at": "2026-12-22T11:55:00Z"
+                },
+                "colab_cu": {
+                  "label": "Colab Compute Units",
+                  "used": 62,
+                  "limit": 200,
+                  "unit": "CU",
+                  "used_pct": 31.0,
+                  "projected_pct": 41.2,
+                  "status": "ok",
+                  "detail": "CUs consumidas",
+                  "updated_at": "2026-12-22T12:00:00Z"
+                },
+                "cloudflare_r2": {
+                  "label": "Cloudflare R2",
+                  "used": 2.1,
+                  "limit": 10,
+                  "unit": "GB",
+                  "used_pct": 21.0,
+                  "projected_pct": 63.4,
+                  "status": "warn",
+                  "detail": "armazenamento",
+                  "updated_at": "2026-12-22T11:50:00Z"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = QuotasSnapshot.fromJson(raw)
+        assertNotNull(snapshot)
+        snapshot!!
+        assertEquals(1, snapshot.version)
+        assertEquals("2026-12-22T12:00:00Z", snapshot.updatedAt)
+        assertEquals("2026-12", snapshot.month)
+        assertEquals(
+            listOf("colab_cu", "cloudflare_r2", "github_actions"),
+            snapshot.services.map { it.key },
+        )
+        assertEquals(QuotasSnapshot.CANONICAL_SERVICE_ORDER, snapshot.services.map { it.key })
+
+        val colab = snapshot.services[0]
+        assertEquals("Colab Compute Units", colab.label)
+        assertEquals(62.0, colab.used, 1e-9)
+        assertEquals(200.0, colab.limit, 1e-9)
+        assertEquals("CU", colab.unit)
+        assertEquals(31.0, colab.usedPct, 1e-9)
+        assertEquals(41.2, colab.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.OK, colab.status)
+        assertEquals("CUs consumidas", colab.detail)
+        assertEquals("2026-12-22T12:00:00Z", colab.updatedAt)
+
+        val r2 = snapshot.services[1]
+        assertEquals("Cloudflare R2", r2.label)
+        assertEquals(2.1, r2.used, 1e-9)
+        assertEquals(10.0, r2.limit, 1e-9)
+        assertEquals("GB", r2.unit)
+        assertEquals(21.0, r2.usedPct, 1e-9)
+        assertEquals(63.4, r2.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.WARN, r2.status)
+        assertEquals("armazenamento", r2.detail)
+        assertEquals("2026-12-22T11:50:00Z", r2.updatedAt)
+
+        val actions = snapshot.services[2]
+        assertEquals("GitHub Actions", actions.label)
+        assertEquals(1420.0, actions.used, 1e-9)
+        assertEquals(2000.0, actions.limit, 1e-9)
+        assertEquals("min", actions.unit)
+        assertEquals(71.0, actions.usedPct, 1e-9)
+        assertEquals(84.5, actions.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.OK, actions.status)
+        assertEquals("minutos do mês", actions.detail)
+        assertEquals("2026-12-22T11:55:00Z", actions.updatedAt)
+    }
+
+    @Test
+    fun `orders canonical services first then extra keys alphabetically`() {
+        val raw = """
+            {
+              "services": {
+                "zeta": {"label": "Zeta", "used": 1, "limit": 2, "unit": "x", "used_pct": 50, "projected_pct": 60, "status": "crit"},
+                "github_actions": {"label": "GH", "used": 1, "limit": 2, "unit": "min", "used_pct": 50, "projected_pct": 60, "status": "ok"},
+                "alpha": {"label": "Alpha", "used": 1, "limit": 2, "unit": "x", "used_pct": 50, "projected_pct": 60, "status": "warn"},
+                "cloudflare_r2": {"label": "R2", "used": 1, "limit": 2, "unit": "GB", "used_pct": 50, "projected_pct": 60, "status": "ok"},
+                "colab_cu": {"label": "CU", "used": 1, "limit": 2, "unit": "CU", "used_pct": 50, "projected_pct": 60, "status": "ok"},
+                "ignored_scalar": 42,
+                "ignored_null": null
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = QuotasSnapshot.fromJson(raw)
+        assertNotNull(snapshot)
+        assertEquals(
+            listOf("colab_cu", "cloudflare_r2", "github_actions", "alpha", "zeta"),
+            snapshot!!.services.map { it.key },
+        )
+        assertEquals(QuotaStatus.WARN, snapshot.services.first { it.key == "alpha" }.status)
+        assertEquals(QuotaStatus.CRIT, snapshot.services.first { it.key == "zeta" }.status)
+    }
+
+    @Test
+    fun `parses partial services with defaults and computed used_pct`() {
+        val raw = """
+            {
+              "services": {
+                "colab_cu": {"used": 25, "limit": 200, "unit": "CU"},
+                "cloudflare_r2": {"used": 5, "limit": 0, "unit": "GB", "projected_pct": 40},
+                "github_actions": {"used": 100, "limit": 200, "used_pct": 55.5, "status": "WARN", "detail": "quase lá"}
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = QuotasSnapshot.fromJson(raw)
+        assertNotNull(snapshot)
+        snapshot!!
+        assertEquals(1, snapshot.version)
+        assertEquals("", snapshot.updatedAt)
+        assertEquals("", snapshot.month)
+        assertEquals(listOf("colab_cu", "cloudflare_r2", "github_actions"), snapshot.services.map { it.key })
+
+        val colab = snapshot.services[0]
+        assertEquals("colab_cu", colab.label)
+        assertEquals(25.0, colab.used, 1e-9)
+        assertEquals(200.0, colab.limit, 1e-9)
+        assertEquals(12.5, colab.usedPct, 1e-9)
+        assertEquals(0.0, colab.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.OK, colab.status)
+        assertEquals("", colab.detail)
+        assertEquals("", colab.updatedAt)
+
+        val r2 = snapshot.services[1]
+        assertEquals("cloudflare_r2", r2.label)
+        assertEquals(0.0, r2.usedPct, 1e-9)
+        assertEquals(40.0, r2.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.OK, r2.status)
+
+        val actions = snapshot.services[2]
+        assertEquals("github_actions", actions.label)
+        assertEquals(55.5, actions.usedPct, 1e-9)
+        assertEquals(0.0, actions.projectedPct, 1e-9)
+        assertEquals(QuotaStatus.WARN, actions.status)
+        assertEquals("quase lá", actions.detail)
+        assertEquals("", actions.unit)
+    }
+
+    @Test
+    fun `computes fractional used_pct when missing`() {
+        val snapshot = QuotasSnapshot.fromJson(
+            """{"services": {"colab_cu": {"used": 1, "limit": 3, "unit": "CU"}}}""",
+        )
+        assertNotNull(snapshot)
+        assertEquals(100.0 / 3.0, snapshot!!.services.single().usedPct, 1e-9)
+    }
+
+    @Test
+    fun `accepts empty services object`() {
+        val snapshot = QuotasSnapshot.fromJson("""{"version": 2, "month": "2027-01", "services": {}}""")
+        assertNotNull(snapshot)
+        assertEquals(2, snapshot!!.version)
+        assertEquals("2027-01", snapshot.month)
+        assertTrue(snapshot.services.isEmpty())
+    }
+
+    @Test
+    fun `rejects blank malformed or missing services json`() {
+        val invalidPayloads = listOf(
+            null,
+            "",
+            "   ",
+            "{not valid json",
+            "[]",
+            "\"just a string\"",
+            "42",
+            "{}",
+            """{"version": 1}""",
+            """{"services": null}""",
+            """{"services": []}""",
+            """{"services": "oops"}""",
+            """{"services": 42}""",
+        )
+        for (payload in invalidPayloads) {
+            assertNull("Expected null for payload: $payload", QuotasSnapshot.fromJson(payload))
+        }
+    }
+
+    @Test
+    fun `clamps negative and non-finite quota values to zero`() {
+        val raw = """
+            {
+              "services": {
+                "colab_cu": {
+                  "label": "Colab",
+                  "used": -15,
+                  "limit": -200,
+                  "unit": "CU",
+                  "used_pct": -20,
+                  "projected_pct": -5,
+                  "status": "weird"
+                },
+                "cloudflare_r2": {
+                  "label": "R2",
+                  "used": "NaN",
+                  "limit": "Infinity",
+                  "unit": "GB",
+                  "used_pct": "NaN",
+                  "projected_pct": "-Infinity",
+                  "status": " WARN "
+                },
+                "github_actions": {
+                  "label": "GH",
+                  "used": 50,
+                  "limit": 0,
+                  "unit": "min",
+                  "used_pct": -1,
+                  "projected_pct": 1e999,
+                  "status": "CRIT"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val snapshot = QuotasSnapshot.fromJson(raw)
+        assertNotNull(snapshot)
+        snapshot!!
+        assertEquals(3, snapshot.services.size)
+
+        val colab = snapshot.services[0]
+        assertEquals(0.0, colab.used, 0.0)
+        assertEquals(0.0, colab.limit, 0.0)
+        assertEquals(0.0, colab.usedPct, 0.0)
+        assertEquals(0.0, colab.projectedPct, 0.0)
+        assertEquals(QuotaStatus.OK, colab.status)
+
+        val r2 = snapshot.services[1]
+        assertEquals(0.0, r2.used, 0.0)
+        assertEquals(0.0, r2.limit, 0.0)
+        assertEquals(0.0, r2.usedPct, 0.0)
+        assertEquals(0.0, r2.projectedPct, 0.0)
+        assertEquals(QuotaStatus.WARN, r2.status)
+
+        val actions = snapshot.services[2]
+        assertEquals(50.0, actions.used, 0.0)
+        assertEquals(0.0, actions.limit, 0.0)
+        assertEquals(0.0, actions.usedPct, 0.0)
+        assertEquals(0.0, actions.projectedPct, 0.0)
+        assertEquals(QuotaStatus.CRIT, actions.status)
+    }
+
+    // --- Formatting helpers --------------------------------------------------
+
+    @Test
+    fun `format quota number handles units decimals and thousands separators`() {
+        assertEquals("62", formatQuotaNumber(62.0, "min"))
+        assertEquals("200", formatQuotaNumber(200.0, "CU"))
+        assertEquals("2.1", formatQuotaNumber(2.1, "GB"))
+        assertEquals("2.1", formatQuotaNumber(2.1, "gb"))
+        assertEquals("10", formatQuotaNumber(10.0, "GB"))
+        assertEquals("1.420", formatQuotaNumber(1420.0, "CU"))
+        assertEquals("2.000", formatQuotaNumber(2000.0, "min"))
+        assertEquals("1.000", formatQuotaNumber(1000.0, "GB"))
+        assertEquals("0", formatQuotaNumber(0.0, "GB"))
+        assertEquals("0", formatQuotaNumber(0.0, "CU"))
+        assertEquals("0", formatQuotaNumber(-3.0, "CU"))
+        assertEquals("0", formatQuotaNumber(-2.1, "GB"))
+        assertEquals("0", formatQuotaNumber(Double.NaN, "GB"))
+        assertEquals("0", formatQuotaNumber(Double.POSITIVE_INFINITY, "CU"))
+        assertEquals("0", formatQuotaNumber(Double.NEGATIVE_INFINITY, "GB"))
+        assertEquals("12.5", formatQuotaNumber(12.5, "GB"))
+        assertEquals("12.5", formatQuotaNumber(12.5, "CU"))
+        assertEquals("62.5", formatQuotaNumber(62.5, "min"))
+        assertEquals("63", formatQuotaNumber(62.97, "min"))
+        assertEquals("1234.6", formatQuotaNumber(1234.6, "CU"))
+        assertEquals("1.235", formatQuotaNumber(1235.0, "CU"))
+    }
+
+    @Test
+    fun `format quota number is locale independent`() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("62.5", formatQuotaNumber(62.5, "min"))
+            assertEquals("1.420", formatQuotaNumber(1420.0, "CU"))
+            assertEquals("2.1", formatQuotaNumber(2.1, "GB"))
+            assertEquals("1.5 KB", formatBytes(1536L))
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun `format quota projection label covers ok warn crit`() {
+        assertEquals("proj. 41%", formatQuotaProjectionLabel(quota(QuotaStatus.OK, 41.2)))
+        assertEquals("proj. 85% atenção", formatQuotaProjectionLabel(quota(QuotaStatus.WARN, 84.6)))
+        assertEquals("proj. 96% crítico", formatQuotaProjectionLabel(quota(QuotaStatus.CRIT, 96.2)))
+        assertEquals("proj. 0%", formatQuotaProjectionLabel(quota(QuotaStatus.OK, -5.0)))
+        assertEquals("proj. 0% crítico", formatQuotaProjectionLabel(quota(QuotaStatus.CRIT, Double.NaN)))
+        assertEquals("proj. 100% atenção", formatQuotaProjectionLabel(quota(QuotaStatus.WARN, 99.6)))
+    }
+
+    @Test
+    fun `format relative timestamp covers buckets future clamp and invalid input`() {
+        val now = Instant.parse("2026-12-22T12:00:00Z").toEpochMilli()
+        fun at(offsetSeconds: Long): String =
+            Instant.ofEpochMilli(now - offsetSeconds * 1000L).toString()
+
+        assertEquals("agora", formatRelativeTimestamp("2026-12-22T12:00:00Z", now))
+        assertEquals("agora", formatRelativeTimestamp(at(59L), now))
+        assertEquals("há 1m", formatRelativeTimestamp(at(60L), now))
+        assertEquals("há 12m", formatRelativeTimestamp(at(12L * 60L), now))
+        assertEquals("há 59m", formatRelativeTimestamp(at(3599L), now))
+        assertEquals("há 1h", formatRelativeTimestamp(at(3600L), now))
+        assertEquals("há 3h", formatRelativeTimestamp(at(3L * 3600L), now))
+        assertEquals("há 23h", formatRelativeTimestamp(at(86399L), now))
+        assertEquals("há 1d", formatRelativeTimestamp(at(86400L), now))
+        assertEquals("há 2d", formatRelativeTimestamp(at(2L * 86400L), now))
+        assertEquals("agora", formatRelativeTimestamp(at(-60L), now))
+        assertEquals("há 12m", formatRelativeTimestamp("  2026-12-22T11:48:00Z  ", now))
+
+        assertEquals("", formatRelativeTimestamp(null, now))
+        assertEquals("", formatRelativeTimestamp("", now))
+        assertEquals("", formatRelativeTimestamp("   ", now))
+        assertEquals("", formatRelativeTimestamp("not-a-timestamp", now))
+        assertEquals("", formatRelativeTimestamp("2026-12-22", now))
+    }
+
+    @Test
+    fun `format download and upload counters`() {
+        assertEquals("↓ 0 B", formatDownloadCounter(0L))
+        assertEquals("↑ 0 B", formatUploadCounter(0L))
+        assertEquals("↓ 0 B", formatDownloadCounter(-10L))
+        assertEquals("↑ 0 B", formatUploadCounter(-10L))
+        assertEquals("↓ 1.2 MB", formatDownloadCounter(1_258_291L))
+        assertEquals("↑ 340.0 KB", formatUploadCounter(348_160L))
+        assertEquals("↓ 4.0 KB", formatDownloadCounter(4096L))
+        assertEquals("↑ 1.00 GB", formatUploadCounter(1024L * 1024L * 1024L))
+    }
+
+    @Test
+    fun `quotas ui state has safe defaults`() {
+        val initial = QuotasUiState()
+        assertNull(initial.snapshot)
+        assertFalse(initial.isLoading)
+        assertNull(initial.errorMessage)
+
+        val loading = QuotasUiState(isLoading = true)
+        assertNull(loading.snapshot)
+        assertTrue(loading.isLoading)
+        assertNull(loading.errorMessage)
+
+        val snapshot = QuotasSnapshot(month = "2026-12")
+        val loaded = QuotasUiState(snapshot = snapshot, isLoading = false, errorMessage = null)
+        assertEquals(snapshot, loaded.snapshot)
+
+        val failed = QuotasUiState(errorMessage = "falha ao ler cotas")
+        assertEquals("falha ao ler cotas", failed.errorMessage)
+    }
+
+    private fun quota(status: QuotaStatus, projectedPct: Double): ServiceQuota = ServiceQuota(
+        key = "colab_cu",
+        label = "Colab CU",
+        used = 62.0,
+        limit = 200.0,
+        unit = "CU",
+        usedPct = 31.0,
+        projectedPct = projectedPct,
+        status = status,
+    )
 }

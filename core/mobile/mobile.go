@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
 	"github.com/lgwacker/colab-tunnel/core/internal/colab"
@@ -137,6 +138,26 @@ func (e *Engine) GetStatusJSON() string {
 		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"channels":{},"last_error":""}`
 	}
 	return e.inner.GetStatusJSON()
+}
+
+// GetCachedQuotasJSON returns the cached quotas.json payload without network
+// I/O, or "" when no valid cache exists.
+func (e *Engine) GetCachedQuotasJSON() string {
+	if e == nil || e.inner == nil {
+		return ""
+	}
+	return e.inner.GetCachedQuotasJSON()
+}
+
+// FetchQuotasJSON fetches quotas.json on demand from the encrypted control
+// plane with a 15-second timeout and refreshes the on-disk cache.
+func (e *Engine) FetchQuotasJSON() (string, error) {
+	if e == nil || e.inner == nil {
+		return "", errors.New("engine não inicializada")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return e.inner.FetchQuotasJSON(ctx)
 }
 
 // DecryptBundle validates and decrypts a ColabTunnelBundleV1 envelope using

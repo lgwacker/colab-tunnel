@@ -1031,3 +1031,107 @@ func TestControlJSONReadersMissingFileAndInvalidJSON(t *testing.T) {
 		t.Fatalf("GetLease invalid JSON error = %v", err)
 	}
 }
+
+func TestReadQuotas(t *testing.T) {
+	cfg := Config{
+		Bucket:             "colab-control",
+		Prefix:             "colab-control",
+		AccessKeyID:        "access-key",
+		SecretAccessKey:    "secret-key",
+		CryptPassword:      "control-password",
+		FilenameEncryption: "standard",
+	}
+	cipher, err := NewCipher(cfg.CryptPassword, "", false, cfg.FilenameEncryption)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("valid_encrypted_quotas", func(t *testing.T) {
+		payload := []byte(`{"work":{"used_seconds":120,"limit_seconds":10800},"other":{"note":"raw"}}`)
+		routes := map[string]testRoute{
+			expectedObjectPath(t, cipher, cfg, "quotas.json"): {body: encryptBytes(t, cipher, payload)},
+		}
+		srv := startTestR2Server(t, cfg.AccessKeyID, cfg.SecretAccessKey, routes)
+		c := cfg
+		c.Endpoint = srv.URL
+		cl, err := NewClient(c, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cl.ReadQuotas(context.Background())
+		if err != nil {
+			t.Fatalf("ReadQuotas: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("ReadQuotas payload = %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("missing_file_is_ErrNotFound", func(t *testing.T) {
+		srv := startTestR2Server(t, cfg.AccessKeyID, cfg.SecretAccessKey, map[string]testRoute{})
+		c := cfg
+		c.Endpoint = srv.URL
+		cl, err := NewClient(c, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cl.ReadQuotas(context.Background())
+		if !errors.Is(err, ErrNotFound) || got != nil {
+			t.Fatalf("ReadQuotas missing file = %q, %v; want nil, ErrNotFound", got, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"malformed_json", []byte("{not json")},
+		{"json_array", []byte("[1,2,3]")},
+		{"json_null", []byte("null")},
+		{"json_string", []byte(`"hello"`)},
+		{"empty_payload", []byte{}},
+	} {
+		t.Run("invalid_json_"+tc.name, func(t *testing.T) {
+			routes := map[string]testRoute{
+				expectedObjectPath(t, cipher, cfg, "quotas.json"): {body: encryptBytes(t, cipher, tc.payload)},
+			}
+			srv := startTestR2Server(t, cfg.AccessKeyID, cfg.SecretAccessKey, routes)
+			c := cfg
+			c.Endpoint = srv.URL
+			cl, err := NewClient(c, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := cl.ReadQuotas(context.Background())
+			if err == nil || errors.Is(err, ErrNotFound) {
+				t.Fatalf("ReadQuotas invalid JSON (%s) = %q, %v; want descriptive error", tc.name, got, err)
+			}
+			if got != nil {
+				t.Fatalf("ReadQuotas invalid JSON (%s) returned data %q", tc.name, got)
+			}
+		})
+	}
+
+	t.Run("tampered_ciphertext_fails", func(t *testing.T) {
+		payload := []byte(`{"work":{"used_seconds":1}}`)
+		tampered := encryptBytes(t, cipher, payload)
+		tampered[len(tampered)-1] ^= 0x01
+		routes := map[string]testRoute{
+			expectedObjectPath(t, cipher, cfg, "quotas.json"): {body: tampered},
+		}
+		srv := startTestR2Server(t, cfg.AccessKeyID, cfg.SecretAccessKey, routes)
+		c := cfg
+		c.Endpoint = srv.URL
+		cl, err := NewClient(c, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cl.ReadQuotas(context.Background())
+		if err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("ReadQuotas tampered ciphertext = %q, %v; want decrypt error", got, err)
+		}
+		if got != nil {
+			t.Fatalf("ReadQuotas tampered ciphertext returned data %q", got)
+		}
+	})
+}

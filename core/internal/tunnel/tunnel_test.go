@@ -457,9 +457,12 @@ type mockControlPlane struct {
 	controlErr   error
 	lease        *r2crypt.LeaseState
 	leaseErr     error
+	quotas       []byte
+	quotasErr    error
 	sessionCalls int
 	controlCalls int
 	leaseCalls   int
+	quotasCalls  int
 }
 
 func cloneAnyMap(m map[string]any) map[string]any {
@@ -519,6 +522,19 @@ func (m *mockControlPlane) GetLease(_ context.Context, _ string) (*r2crypt.Lease
 	return &cp, nil
 }
 
+func (m *mockControlPlane) ReadQuotas(_ context.Context) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.quotasCalls++
+	if m.quotasErr != nil {
+		return nil, m.quotasErr
+	}
+	if m.quotas == nil {
+		return nil, r2crypt.ErrNotFound
+	}
+	return append([]byte(nil), m.quotas...), nil
+}
+
 func (m *mockControlPlane) setControl(c *r2crypt.ControlState) {
 	m.mu.Lock()
 	m.control = c
@@ -554,6 +570,29 @@ func (m *mockControlPlane) counts() (session, control, lease int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.sessionCalls, m.controlCalls, m.leaseCalls
+}
+
+func (m *mockControlPlane) setQuotas(data []byte) {
+	m.mu.Lock()
+	if data == nil {
+		m.quotas = nil
+	} else {
+		m.quotas = append([]byte(nil), data...)
+	}
+	m.quotasErr = nil
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) setQuotasErr(err error) {
+	m.mu.Lock()
+	m.quotasErr = err
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) quotasCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.quotasCalls
 }
 
 func defaultTestSession(runtimeURL, token string) (*r2crypt.SessionEntry, map[string]any) {
@@ -2344,4 +2383,148 @@ func TestDisabledAllForwardsStillStandbyAndWake(t *testing.T) {
 		t.Fatalf("WakeNow: %v", err)
 	}
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
+}
+
+func TestEngineQuotasCacheAndFetch(t *testing.T) {
+	env := newTestEnv(t, nil)
+	cachePath := filepath.Join(env.stateDir, "quotas_cache.json")
+
+	// Constructing the engine and entering STANDBY must not fetch quotas.
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if q := env.cp.quotasCount(); q != 0 {
+		t.Fatalf("quotas fetched without explicit request: calls=%d", q)
+	}
+	if got := env.engine.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("GetCachedQuotasJSON with missing cache = %q, want empty", got)
+	}
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache file exists before any fetch: stat err=%v", err)
+	}
+
+	// ErrNotFound (quotas.json not yet generated) returns "", nil and writes no cache.
+	got, err := env.engine.FetchQuotasJSON(context.Background())
+	if err != nil || got != "" {
+		t.Fatalf("FetchQuotasJSON(ErrNotFound) = %q, %v; want empty, nil", got, err)
+	}
+	if q := env.cp.quotasCount(); q != 1 {
+		t.Fatalf("quotas calls = %d, want 1", q)
+	}
+	if got := env.engine.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("GetCachedQuotasJSON after 404 = %q, want empty", got)
+	}
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache file created on ErrNotFound: stat err=%v", err)
+	}
+
+	// Successful fetch writes the cache atomically with 0600 permissions.
+	first := []byte(`{"work":{"used_seconds":120,"limit_seconds":10800},"other":{"jobs":4}}`)
+	env.cp.setQuotas(first)
+	got, err = env.engine.FetchQuotasJSON(context.Background())
+	if err != nil {
+		t.Fatalf("FetchQuotasJSON: %v", err)
+	}
+	if got != string(first) {
+		t.Fatalf("FetchQuotasJSON = %q, want %q", got, first)
+	}
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("read cache: %v", err)
+	}
+	if !bytes.Equal(data, first) {
+		t.Fatalf("cache content = %q, want %q", data, first)
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil {
+		t.Fatalf("stat cache: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("cache permissions = %#o, want 0600", perm)
+	}
+
+	// Reads come from cache and never touch the control plane.
+	before := env.cp.quotasCount()
+	if got := env.engine.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("GetCachedQuotasJSON = %q, want %q", got, first)
+	}
+	if after := env.cp.quotasCount(); after != before {
+		t.Fatalf("GetCachedQuotasJSON hit control plane: calls %d -> %d", before, after)
+	}
+
+	// A server error returns the error and preserves the previous cache.
+	env.cp.setQuotasErr(errors.New("r2 unavailable"))
+	if got, err := env.engine.FetchQuotasJSON(context.Background()); err == nil || got != "" {
+		t.Fatalf("FetchQuotasJSON(server error) = %q, %v; want empty, error", got, err)
+	}
+	if got := env.engine.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("cache after server error = %q, want %q", got, first)
+	}
+	data, err = os.ReadFile(cachePath)
+	if err != nil || !bytes.Equal(data, first) {
+		t.Fatalf("cache file after server error = %q, %v; want %q", data, err, first)
+	}
+
+	// Refreshing updates the cache with the new raw payload.
+	second := []byte(`{"work":{"used_seconds":300,"limit_seconds":10800},"jobs":[{"id":"j1"}]}`)
+	env.cp.setQuotas(second)
+	got, err = env.engine.FetchQuotasJSON(context.Background())
+	if err != nil || got != string(second) {
+		t.Fatalf("FetchQuotasJSON(refresh) = %q, %v; want %q, nil", got, err, second)
+	}
+	if got := env.engine.GetCachedQuotasJSON(); got != string(second) {
+		t.Fatalf("GetCachedQuotasJSON after refresh = %q, want %q", got, second)
+	}
+
+	// Invalid cache contents return "" without network I/O.
+	for _, bad := range []string{"", "{not json", "null", "[1,2]", `"text"`, `{"a":1} extra`} {
+		if err := os.WriteFile(cachePath, []byte(bad), 0o600); err != nil {
+			t.Fatalf("write invalid cache: %v", err)
+		}
+		before := env.cp.quotasCount()
+		if got := env.engine.GetCachedQuotasJSON(); got != "" {
+			t.Fatalf("GetCachedQuotasJSON(invalid cache %q) = %q, want empty", bad, got)
+		}
+		if after := env.cp.quotasCount(); after != before {
+			t.Fatalf("invalid cache read hit control plane: calls %d -> %d", before, after)
+		}
+	}
+	if err := os.Remove(cachePath); err != nil {
+		t.Fatalf("remove cache: %v", err)
+	}
+	if got := env.engine.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("GetCachedQuotasJSON after remove = %q, want empty", got)
+	}
+
+	// Concurrent cache reads and fetches are race-free.
+	env.cp.setQuotas(first)
+	if _, err := env.engine.FetchQuotasJSON(context.Background()); err != nil {
+		t.Fatalf("FetchQuotasJSON before concurrency: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = env.engine.GetCachedQuotasJSON()
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = env.engine.FetchQuotasJSON(context.Background())
+		}()
+	}
+	wg.Wait()
+	if got := env.engine.GetCachedQuotasJSON(); got != string(first) {
+		t.Fatalf("GetCachedQuotasJSON after concurrency = %q, want %q", got, first)
+	}
+
+	// Nil receiver safety.
+	var nilEngine *Engine
+	if got := nilEngine.GetCachedQuotasJSON(); got != "" {
+		t.Fatalf("nil GetCachedQuotasJSON = %q, want empty", got)
+	}
+	if _, err := nilEngine.FetchQuotasJSON(context.Background()); err == nil {
+		t.Fatal("nil FetchQuotasJSON succeeded, want error")
+	}
 }
