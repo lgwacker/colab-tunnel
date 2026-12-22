@@ -103,8 +103,9 @@ func (e *Engine) SleepNow() error {
 	return e.inner.SleepNow()
 }
 
-// NotifyNetworkChanged triggers a background reconnect when connected or
-// connecting; it is a no-op in STANDBY.
+// NotifyNetworkChanged triggers a background reconnect when connected,
+// connecting, or in ERROR; it is a strict no-op in STANDBY, VM_STOPPED,
+// VM_RECYCLING, and STOPPED.
 func (e *Engine) NotifyNetworkChanged() {
 	if e == nil || e.inner == nil {
 		return

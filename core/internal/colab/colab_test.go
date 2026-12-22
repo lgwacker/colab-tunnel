@@ -1180,21 +1180,57 @@ func TestStaleSSHDCleanupCodeMatchesReference(t *testing.T) {
 		"import subprocess\n" +
 		"import time\n" +
 		"\n" +
-		"ps = subprocess.run([\"ps\", \"-eo\", \"pid=,args=\"], capture_output=True, text=True).stdout\n" +
+		"def _stale_sshd_pids():\n" +
+		"    ps = subprocess.run([\"ps\", \"-eo\", \"pid=,args=\"], capture_output=True, text=True).stdout\n" +
+		"    pids = []\n" +
+		"    for line in ps.splitlines():\n" +
+		"        pid, _, args = line.strip().partition(\" \")\n" +
+		"        args = args.lstrip()\n" +
+		"        if not args.startswith(\"sshd: \") or \"[listener]\" in args:\n" +
+		"            continue\n" +
+		"        pids.append(pid)\n" +
+		"    return pids\n" +
+		"\n" +
 		"killed = []\n" +
-		"for line in ps.splitlines():\n" +
-		"    pid, _, args = line.strip().partition(\" \")\n" +
-		"    if not args.startswith(\"sshd: \") or \"[listener]\" in args:\n" +
-		"        continue\n" +
+		"for pid in _stale_sshd_pids():\n" +
 		"    try:\n" +
 		"        os.kill(int(pid), signal.SIGTERM)\n" +
 		"        killed.append(pid)\n" +
 		"    except (ProcessLookupError, PermissionError, ValueError):\n" +
 		"        pass\n" +
 		"time.sleep(1)\n" +
-		"print(\"killed=\" + \",\".join(killed))\n"
+		"force_killed = []\n" +
+		"for pid in _stale_sshd_pids():\n" +
+		"    try:\n" +
+		"        os.kill(int(pid), signal.SIGKILL)\n" +
+		"        force_killed.append(pid)\n" +
+		"    except (ProcessLookupError, PermissionError, ValueError):\n" +
+		"        pass\n" +
+		"print(\"killed=\" + \",\".join(killed) + \";sigkill=\" + \",\".join(force_killed))\n"
 	if StaleSSHDCleanupCode != want {
 		t.Fatalf("StaleSSHDCleanupCode does not match reference script:\n got: %q\nwant: %q", StaleSSHDCleanupCode, want)
+	}
+
+	for _, token := range []string{
+		"signal.SIGTERM",
+		"time.sleep(1)",
+		"signal.SIGKILL",
+		`args.startswith("sshd: ")`,
+		`"[listener]" in args`,
+		`ps = subprocess.run(["ps", "-eo", "pid=,args="]`,
+	} {
+		if !strings.Contains(StaleSSHDCleanupCode, token) {
+			t.Errorf("StaleSSHDCleanupCode missing %q", token)
+		}
+	}
+	if got := strings.Count(StaleSSHDCleanupCode, "_stale_sshd_pids()"); got != 3 {
+		t.Errorf("_stale_sshd_pids() occurrences = %d, want 3 (definition + two phase scans)", got)
+	}
+	termIdx := strings.Index(StaleSSHDCleanupCode, "signal.SIGTERM")
+	sleepIdx := strings.Index(StaleSSHDCleanupCode, "time.sleep(1)")
+	killIdx := strings.Index(StaleSSHDCleanupCode, "signal.SIGKILL")
+	if !(termIdx >= 0 && termIdx < sleepIdx && sleepIdx < killIdx) {
+		t.Errorf("expected SIGTERM, time.sleep(1), SIGKILL in order, got indexes %d/%d/%d", termIdx, sleepIdx, killIdx)
 	}
 }
 
@@ -1244,6 +1280,7 @@ func TestCleanupStaleSSHDExistingKernel(t *testing.T) {
 	var apiHeaders http.Header
 	var wsHeaders http.Header
 	var wsQuery url.Values
+	var gotSession string
 	executeCh := make(chan jupyterMessage, 1)
 	executeContentCh := make(chan jupyterExecuteContent, 1)
 
@@ -1319,6 +1356,7 @@ func TestCleanupStaleSSHDExistingKernel(t *testing.T) {
 		if msg.Header.MsgID == "" || msg.Header.Session == "" {
 			t.Errorf("msg_id/session must be non-empty, got %q/%q", msg.Header.MsgID, msg.Header.Session)
 		}
+		gotSession = msg.Header.Session
 		if msg.Header.MsgID == msg.Header.Session {
 			t.Error("msg_id and session should be distinct unique IDs")
 		}
@@ -1365,6 +1403,9 @@ func TestCleanupStaleSSHDExistingKernel(t *testing.T) {
 	}
 	if got := wsQuery.Get("colab-runtime-proxy-token"); got != proxyToken {
 		t.Errorf("channels colab-runtime-proxy-token = %q, want %q", got, proxyToken)
+	}
+	if got := wsQuery.Get("session_id"); got == "" || got != gotSession {
+		t.Errorf("channels session_id = %q, want non-empty and equal to execute_request header.session %q", got, gotSession)
 	}
 	wantRequests := []string{
 		"GET /api/kernels",
@@ -1548,6 +1589,262 @@ func TestCleanupStaleSSHDWithProvidedKernelID(t *testing.T) {
 	wantRequests := []string{"GET /api/kernels/" + kernelID + "/channels"}
 	if !slices.Equal(requests, wantRequests) {
 		t.Errorf("requests = %v, want %v", requests, wantRequests)
+	}
+}
+
+func TestCleanupStaleSSHDFallsBackWhenProvidedKernelNotFound(t *testing.T) {
+	tests := []struct {
+		name            string
+		existingKernels string
+		createResponse  string
+		freshKernelID   string
+		wantRequests    []string
+	}{
+		{
+			name:            "reuses existing kernel",
+			existingKernels: `[{"id":"fresh-existing"}]`,
+			freshKernelID:   "fresh-existing",
+			wantRequests: []string{
+				"GET /api/kernels/stale-kernel/channels",
+				"GET /api/kernels",
+				"GET /api/kernels/fresh-existing/channels",
+			},
+		},
+		{
+			name:            "creates kernel when none exist",
+			existingKernels: `[]`,
+			createResponse:  `{"id":"fresh-created"}`,
+			freshKernelID:   "fresh-created",
+			wantRequests: []string{
+				"GET /api/kernels/stale-kernel/channels",
+				"GET /api/kernels",
+				"POST /api/kernels",
+				"GET /api/kernels/fresh-created/channels",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const proxyToken = "proxy-token-fallback"
+			var mu sync.Mutex
+			var requests []string
+			var freshQuery url.Values
+			executeMsgCh := make(chan jupyterMessage, 1)
+
+			upgrader := websocket.Upgrader{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+
+				switch r.URL.Path {
+				case "/api/kernels":
+					switch r.Method {
+					case http.MethodGet:
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, tc.existingKernels)
+					case http.MethodPost:
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusCreated)
+						_, _ = io.WriteString(w, tc.createResponse)
+					default:
+						http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+					}
+				case "/api/kernels/stale-kernel/channels":
+					http.NotFound(w, r)
+				case "/api/kernels/" + tc.freshKernelID + "/channels":
+					mu.Lock()
+					freshQuery = r.URL.Query()
+					mu.Unlock()
+					ws, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer ws.Close()
+					_, data, err := ws.ReadMessage()
+					if err != nil {
+						return
+					}
+					var msg jupyterMessage
+					if err := json.Unmarshal(data, &msg); err != nil {
+						return
+					}
+					executeMsgCh <- msg
+					sendJupyterFrame(t, ws, msg.Header.MsgID, "stream", map[string]any{"name": "stdout", "text": "killed=9\n"})
+					sendJupyterFrame(t, ws, msg.Header.MsgID, "status", map[string]any{"execution_state": "idle"})
+					time.Sleep(50 * time.Millisecond)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			out, err := CleanupStaleSSHD(context.Background(), server.Client(), nil, server.URL, proxyToken, "stale-kernel")
+			if err != nil {
+				t.Fatalf("CleanupStaleSSHD: %v", err)
+			}
+			if out != "killed=9\n" {
+				t.Fatalf("stdout = %q, want %q", out, "killed=9\n")
+			}
+
+			var gotSession string
+			select {
+			case msg := <-executeMsgCh:
+				gotSession = msg.Header.Session
+				if gotSession == "" {
+					t.Error("execute_request header.session is empty")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not receive execute_request")
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if got := freshQuery.Get("session_id"); got == "" || got != gotSession {
+				t.Errorf("fallback channels session_id = %q, want non-empty and equal to header.session %q", got, gotSession)
+			}
+			if !slices.Equal(requests, tc.wantRequests) {
+				t.Errorf("requests = %v, want %v", requests, tc.wantRequests)
+			}
+		})
+	}
+}
+
+func TestCleanupStaleSSHDBoundedTimeoutAbortsHungWebSocket(t *testing.T) {
+	prev := cleanupTimeout
+	cleanupTimeout = 120 * time.Millisecond
+	defer func() { cleanupTimeout = prev }()
+
+	upgrader := websocket.Upgrader{}
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"kernel-hung"}]`)
+		case "/api/kernels/kernel-hung/channels":
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+			// Never send a response; the bounded cleanup timeout must abort.
+			<-release
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	start := time.Now()
+	out, err := CleanupStaleSSHD(context.Background(), server.Client(), nil, server.URL, "tok", "")
+	elapsed := time.Since(start)
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty", out)
+	}
+	if err == nil {
+		t.Fatal("expected bounded cleanup timeout error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded in error chain, got %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("CleanupStaleSSHD took %v to honor bounded cleanup timeout", elapsed)
+	}
+}
+
+func TestCleanupStaleSSHDKernelDeadAbortsPromptly(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"kernel-dying"}]`)
+		case "/api/kernels/kernel-dying/channels":
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg jupyterMessage
+			if err := json.Unmarshal(data, &msg); err != nil {
+				return
+			}
+			sendJupyterFrame(t, ws, "", "status", map[string]any{"execution_state": "dead"})
+			<-release
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	start := time.Now()
+	out, err := CleanupStaleSSHD(context.Background(), server.Client(), nil, server.URL, "tok", "")
+	elapsed := time.Since(start)
+	if out != "" {
+		t.Fatalf("stdout = %q, want empty", out)
+	}
+	if err == nil {
+		t.Fatal("expected kernel dead error, got nil")
+	}
+	if !strings.Contains(err.Error(), "dead") {
+		t.Fatalf("error = %v, want mention of dead kernel", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("CleanupStaleSSHD took %v to abort after kernel death", elapsed)
+	}
+}
+
+func TestCleanupStaleSSHDErrorBeforeIdleReturnsError(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"kernel-error"}]`)
+		case "/api/kernels/kernel-error/channels":
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg jupyterMessage
+			if err := json.Unmarshal(data, &msg); err != nil {
+				return
+			}
+			sendJupyterFrame(t, ws, msg.Header.MsgID, "stream", map[string]any{"name": "stdout", "text": "killed=1\n"})
+			sendJupyterFrame(t, ws, msg.Header.MsgID, "error", map[string]any{"ename": "RuntimeError", "evalue": "boom"})
+			sendJupyterFrame(t, ws, msg.Header.MsgID, "status", map[string]any{"execution_state": "idle"})
+			time.Sleep(50 * time.Millisecond)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	out, err := CleanupStaleSSHD(context.Background(), server.Client(), nil, server.URL, "tok", "")
+	if err == nil {
+		t.Fatal("expected execution error, got nil")
+	}
+	if !strings.Contains(err.Error(), "RuntimeError") || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v, want ename/evalue", err)
+	}
+	if out != "killed=1\n" {
+		t.Fatalf("stdout = %q, want %q", out, "killed=1\n")
 	}
 }
 

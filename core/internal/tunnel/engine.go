@@ -54,6 +54,15 @@ const (
 	statusThrottleInterval            = 200 * time.Millisecond
 )
 
+// defaultConflictRetryDelays is the production progression for automatic
+// HTTP 429 SSH session conflict recovery (~39s total).
+var defaultConflictRetryDelays = []time.Duration{
+	4 * time.Second,
+	8 * time.Second,
+	12 * time.Second,
+	15 * time.Second,
+}
+
 // ChannelStats is the per-channel status exposed to Android.
 type ChannelStats struct {
 	Port    int   `json:"port"`
@@ -107,6 +116,7 @@ type Options struct {
 	IdleNoiseWindow            time.Duration
 	IdleActivityThresholdBytes int64
 	ConflictFastRetryDelay     time.Duration
+	ConflictRetryDelays        []time.Duration
 	Now                        func() time.Time
 	OnStatus                   func(Status)
 }
@@ -254,6 +264,14 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	}
 	if opts.ConflictFastRetryDelay <= 0 {
 		e.opts.ConflictFastRetryDelay = defaultConflictFastRetryDelay
+	}
+	switch {
+	case len(opts.ConflictRetryDelays) > 0:
+		e.opts.ConflictRetryDelays = append([]time.Duration(nil), opts.ConflictRetryDelays...)
+	case opts.ConflictFastRetryDelay > 0:
+		e.opts.ConflictRetryDelays = []time.Duration{opts.ConflictFastRetryDelay}
+	default:
+		e.opts.ConflictRetryDelays = append([]time.Duration(nil), defaultConflictRetryDelays...)
 	}
 
 	if opts.ControlPlane != nil {
@@ -813,6 +831,26 @@ func (e *Engine) handleConnectFailure(gen uint64, err error) {
 	e.emitStatus()
 }
 
+func (e *Engine) closeIdleHTTP() {
+	if e == nil || e.opts.HTTPClient == nil {
+		return
+	}
+	e.opts.HTTPClient.CloseIdleConnections()
+}
+
+func (e *Engine) setConnectingDetail(gen uint64, detail string) {
+	e.mu.Lock()
+	if e.stopped || e.connectGen != gen {
+		e.mu.Unlock()
+		return
+	}
+	e.state = StateConnecting
+	e.detail = detail
+	e.lastError = ""
+	e.mu.Unlock()
+	e.emitStatus()
+}
+
 func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 	session := e.cfg.SessionName
 
@@ -939,19 +977,40 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 
 	client, err := connectSSH()
 	if err != nil && colab.IsConflict429(err) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		delays := e.opts.ConflictRetryDelays
+		total := len(delays)
+		var lastCleanupErr error
+		for i, delay := range delays {
+			attempt := i + 1
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			e.setConnectingDetail(gen, fmt.Sprintf("Limpando sessão antiga (%d/%d)...", attempt, total))
+			e.closeIdleHTTP()
+			if attempt == 1 || attempt == 3 {
+				if _, cleanupErr := e.cleanupSSHD(ctx, runtimeURL, proxyToken, kernelID); cleanupErr != nil {
+					lastCleanupErr = cleanupErr
+				} else {
+					lastCleanupErr = nil
+				}
+			}
+			if waitErr := sleepContext(ctx, delay); waitErr != nil {
+				return waitErr
+			}
+			e.closeIdleHTTP()
+			client, err = connectSSH()
+			if err == nil {
+				break
+			}
+			if !colab.IsConflict429(err) {
+				break
+			}
 		}
-		if _, cleanupErr := e.cleanupSSHD(ctx, runtimeURL, proxyToken, kernelID); cleanupErr != nil {
-			// Cleanup is best-effort; still wait and retry once as specified.
-			_ = cleanupErr
-		}
-		if waitErr := sleepContext(ctx, e.opts.ConflictFastRetryDelay); waitErr != nil {
-			return waitErr
-		}
-		client, err = connectSSH()
-		if err != nil {
-			return fmt.Errorf("SSH após limpeza de sessão 429: %w", err)
+		if err != nil && colab.IsConflict429(err) {
+			if lastCleanupErr != nil {
+				return fmt.Errorf("SSH após %d tentativas de limpeza de sessão 429 (cleanup falhou: %v): %w", total, lastCleanupErr, err)
+			}
+			return fmt.Errorf("SSH após %d tentativas de limpeza de sessão 429: %w", total, err)
 		}
 	}
 	if err != nil && sshclient.IsHostKeyMismatch(err) {
@@ -1198,6 +1257,7 @@ func (e *Engine) SleepNow() error {
 	}
 	e.lastError = ""
 	e.mu.Unlock()
+	e.closeIdleHTTP()
 	if cancel != nil {
 		cancel()
 	}
@@ -1212,11 +1272,19 @@ func (e *Engine) SleepNow() error {
 }
 
 // NotifyNetworkChanged recovers from Wi-Fi <-> cellular switches by closing any
-// active SSH connection and reconnecting in the background. In STANDBY it is a
-// strict no-op (zero wakeups).
+// active SSH connection and reconnecting in the background. It triggers an
+// automatic reconnect in CONNECTED, CONNECTING and ERROR states; in STANDBY,
+// VM_STOPPED, VM_RECYCLING and STOPPED it is a strict no-op (zero wakeups, zero
+// HTTP/SSH activity).
 func (e *Engine) NotifyNetworkChanged() {
 	e.mu.Lock()
-	if e.stopped || (e.state != StateConnected && e.state != StateConnecting) {
+	if e.stopped || !e.started {
+		e.mu.Unlock()
+		return
+	}
+	switch e.state {
+	case StateConnected, StateConnecting, StateError:
+	default:
 		e.mu.Unlock()
 		return
 	}
@@ -1233,6 +1301,7 @@ func (e *Engine) NotifyNetworkChanged() {
 	e.wg.Add(1)
 	e.mu.Unlock()
 
+	e.closeIdleHTTP()
 	e.emitStatus()
 	if cancel != nil {
 		cancel()

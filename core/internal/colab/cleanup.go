@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,27 +17,49 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// StaleSSHDCleanupCode is the exact safe Python script used by
-// colabctl/client/tunnel.py to terminate orphaned sshd children on the VM.
+// The cleanup timeout bounds CleanupStaleSSHD so a hung kernel WebSocket
+// cannot consume the caller's connect timeout.
+const defaultCleanupTimeout = 20 * time.Second
+
+// cleanupTimeout is a package-private override point for tests.
+var cleanupTimeout = defaultCleanupTimeout
+
+// StaleSSHDCleanupCode terminates orphaned sshd child processes on the VM
+// (SIGTERM, 1s grace period, then SIGKILL for any surviving children) while
+// strictly preserving the main sshd [listener] daemon.
 const StaleSSHDCleanupCode = `
 import os
 import signal
 import subprocess
 import time
 
-ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+def _stale_sshd_pids():
+    ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+    pids = []
+    for line in ps.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        args = args.lstrip()
+        if not args.startswith("sshd: ") or "[listener]" in args:
+            continue
+        pids.append(pid)
+    return pids
+
 killed = []
-for line in ps.splitlines():
-    pid, _, args = line.strip().partition(" ")
-    if not args.startswith("sshd: ") or "[listener]" in args:
-        continue
+for pid in _stale_sshd_pids():
     try:
         os.kill(int(pid), signal.SIGTERM)
         killed.append(pid)
     except (ProcessLookupError, PermissionError, ValueError):
         pass
 time.sleep(1)
-print("killed=" + ",".join(killed))
+force_killed = []
+for pid in _stale_sshd_pids():
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+        force_killed.append(pid)
+    except (ProcessLookupError, PermissionError, ValueError):
+        pass
+print("killed=" + ",".join(killed) + ";sigkill=" + ",".join(force_killed))
 `
 
 type kernelInfo struct {
@@ -88,6 +111,11 @@ type jupyterMessage struct {
 // It reuses an existing kernel when kernelID is empty, creating one only if
 // none exist, and never deletes or shuts down any kernel.
 func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *websocket.Dialer, runtimeURL, proxyToken, kernelID string) (string, error) {
+	if cleanupTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cleanupTimeout)
+		defer cancel()
+	}
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
@@ -107,23 +135,24 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 		return "", err
 	}
 
-	wsURL, err := buildKernelChannelsWSURL(baseURL, resolvedKernelID, proxyToken)
+	sessionID := randomID()
+	ws, err := dialKernelChannels(ctx, dialer, baseURL, resolvedKernelID, proxyToken, sessionID)
 	if err != nil {
-		return "", err
-	}
-
-	headers := http.Header{}
-	headers.Set(clientAgentHeader, ClientAgentValue)
-	headers.Set(runtimeProxyTokenHeader, proxyToken)
-
-	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
-	if err != nil {
-		return "", handshakeError(resp, err)
+		var ce *ColabError
+		if strings.TrimSpace(kernelID) != "" && errors.As(err, &ce) && ce.Kind == ErrKindNotFound {
+			fallbackKernelID, resolveErr := resolveKernelID(ctx, httpClient, baseURL, proxyToken, "")
+			if resolveErr != nil {
+				return "", resolveErr
+			}
+			ws, err = dialKernelChannels(ctx, dialer, baseURL, fallbackKernelID, proxyToken, sessionID)
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	defer ws.Close()
 
 	msgID := randomID()
-	sessionID := randomID()
 	reqMsg := jupyterExecuteRequest{
 		Header: jupyterHeader{
 			MsgID:    msgID,
@@ -169,6 +198,7 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 	}
 
 	var stdout strings.Builder
+	var execErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -188,12 +218,24 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 		if err := json.Unmarshal(data, &msg); err != nil {
 			continue
 		}
-		if msg.ParentHeader.MsgID != msgID {
-			continue
-		}
 		mt := msg.Header.MsgType
 		if mt == "" {
 			mt = msg.MsgType
+		}
+		// Kernel death/restart broadcasts are sent to every client without a
+		// parent_header, so inspect status before filtering by parent msg_id.
+		if mt == "status" {
+			var content struct {
+				ExecutionState string `json:"execution_state"`
+			}
+			if err := json.Unmarshal(msg.Content, &content); err == nil {
+				if content.ExecutionState == "dead" || content.ExecutionState == "restarting" {
+					return stdout.String(), fmt.Errorf("kernel %s before cleanup finished", content.ExecutionState)
+				}
+			}
+		}
+		if msg.ParentHeader.MsgID != msgID {
+			continue
 		}
 		switch mt {
 		case "stream":
@@ -207,6 +249,16 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 			if content.Name == "stdout" || content.Name == "" {
 				stdout.WriteString(content.Text)
 			}
+		case "error":
+			var content struct {
+				Ename  string `json:"ename"`
+				Evalue string `json:"evalue"`
+			}
+			if err := json.Unmarshal(msg.Content, &content); err == nil {
+				execErr = fmt.Errorf("cleanup execute_request failed: %s: %s", content.Ename, content.Evalue)
+			} else {
+				execErr = fmt.Errorf("cleanup execute_request failed: %w", err)
+			}
 		case "status":
 			var content struct {
 				ExecutionState string `json:"execution_state"`
@@ -215,7 +267,7 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 				continue
 			}
 			if content.ExecutionState == "idle" {
-				return stdout.String(), nil
+				return stdout.String(), execErr
 			}
 		case "execute_reply":
 			var content struct {
@@ -229,6 +281,22 @@ func CleanupStaleSSHD(ctx context.Context, httpClient *http.Client, dialer *webs
 			return stdout.String(), nil
 		}
 	}
+}
+
+func dialKernelChannels(ctx context.Context, dialer *websocket.Dialer, baseURL, kernelID, proxyToken, sessionID string) (*websocket.Conn, error) {
+	wsURL, err := buildKernelChannelsWSURL(baseURL, kernelID, proxyToken, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	headers := http.Header{}
+	headers.Set(clientAgentHeader, ClientAgentValue)
+	headers.Set(runtimeProxyTokenHeader, proxyToken)
+
+	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		return nil, handshakeError(resp, err)
+	}
+	return ws, nil
 }
 
 func resolveKernelID(ctx context.Context, httpClient *http.Client, baseURL, proxyToken, kernelID string) (string, error) {
@@ -320,7 +388,7 @@ func kernelAPIRequest(ctx context.Context, httpClient *http.Client, method, endp
 	return respBody, nil
 }
 
-func buildKernelChannelsWSURL(runtimeURL, kernelID, proxyToken string) (string, error) {
+func buildKernelChannelsWSURL(runtimeURL, kernelID, proxyToken, sessionID string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(runtimeURL))
 	if err != nil {
 		return "", fmt.Errorf("parse runtime URL %q: %w", runtimeURL, err)
@@ -345,6 +413,7 @@ func buildKernelChannelsWSURL(runtimeURL, kernelID, proxyToken string) (string, 
 
 	q := url.Values{}
 	q.Set("colab-runtime-proxy-token", proxyToken)
+	q.Set("session_id", sessionID)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }

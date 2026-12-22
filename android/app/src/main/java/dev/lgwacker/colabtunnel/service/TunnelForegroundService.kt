@@ -15,12 +15,12 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -44,7 +44,6 @@ import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground service hosting the Go tunnel [Engine].
@@ -61,9 +60,14 @@ class TunnelForegroundService : Service() {
         Thread(runnable, "colab-tunnel-engine").apply { isDaemon = false }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val lastNetworkNotifyAt = AtomicLong(0L)
     private val stopGeneration = AtomicInteger(0)
     private val wakeLockGuard = Any()
+    private val networkStateGuard = Any()
+
+    private var hasObservedInitialNetwork: Boolean = false
+    private var activeNetworkHandle: Long = NO_NETWORK_HANDLE
+    private var activeTransportSignature: Int = NO_TRANSPORT_SIGNATURE
+    private var pendingNetworkNotifyRunnable: Runnable? = null
 
     private val powerManager: PowerManager by lazy {
         getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -518,7 +522,7 @@ class TunnelForegroundService : Service() {
     private fun notificationText(status: TunnelStatus): String = when (status.state) {
         TunnelState.STOPPED -> "Parado"
         TunnelState.STANDBY -> "Em espera (toque ou abra o T3)"
-        TunnelState.CONNECTING -> "Conectando à VM Colab..."
+        TunnelState.CONNECTING -> status.detail.ifBlank { "Conectando à VM Colab..." }
         TunnelState.CONNECTED -> "Conectado · T3 :${TunnelPorts.T3}"
         TunnelState.VM_RECYCLING -> "VM reciclando (GitHub Actions)"
         TunnelState.VM_STOPPED -> "VM parada"
@@ -551,20 +555,121 @@ class TunnelForegroundService : Service() {
     // Network and screen listeners
     // ---------------------------------------------------------------------
 
+    private fun transportSignature(caps: NetworkCapabilities): Int {
+        var signature = 0
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+            signature = signature or TRANSPORT_WIFI_BIT
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+            signature = signature or TRANSPORT_CELLULAR_BIT
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            signature = signature or TRANSPORT_VPN_BIT
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+            signature = signature or TRANSPORT_ETHERNET_BIT
+        }
+        return signature
+    }
+
+    private fun scheduleNetworkChangedNotify() {
+        synchronized(networkStateGuard) {
+            pendingNetworkNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
+            val runnable = object : Runnable {
+                override fun run() {
+                    synchronized(networkStateGuard) {
+                        if (pendingNetworkNotifyRunnable === this) {
+                            pendingNetworkNotifyRunnable = null
+                        }
+                    }
+                    if (destroyed || stopping) return
+                    engineExecutor.execute {
+                        if (destroyed || stopping) return@execute
+                        val eng = engine ?: return@execute
+                        try {
+                            eng.notifyNetworkChanged()
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Falha ao notificar mudança de rede", t)
+                        }
+                    }
+                }
+            }
+            pendingNetworkNotifyRunnable = runnable
+            mainHandler.postDelayed(runnable, NETWORK_STABILIZE_DELAY_MS)
+        }
+    }
+
     private fun registerNetworkCallback() {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val now = SystemClock.elapsedRealtime()
-                val last = lastNetworkNotifyAt.get()
-                if (last != 0L && now - last < NETWORK_DEBOUNCE_MS) return
-                if (!lastNetworkNotifyAt.compareAndSet(last, now)) return
-                engineExecutor.execute {
-                    if (destroyed || stopping) return@execute
-                    val eng = engine ?: return@execute
-                    try {
-                        eng.notifyNetworkChanged()
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "Falha ao notificar mudança de rede", t)
+                val handle = network.networkHandle
+                val sig = try {
+                    connectivityManager.getNetworkCapabilities(network)
+                        ?.let(::transportSignature)
+                        ?: NO_TRANSPORT_SIGNATURE
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao ler capacidades de rede em onAvailable", t)
+                    NO_TRANSPORT_SIGNATURE
+                }
+                val shouldNotify = synchronized(networkStateGuard) {
+                    if (!hasObservedInitialNetwork) {
+                        hasObservedInitialNetwork = true
+                        activeNetworkHandle = handle
+                        activeTransportSignature = sig
+                        false
+                    } else if (handle != activeNetworkHandle) {
+                        activeNetworkHandle = handle
+                        activeTransportSignature = sig
+                        true
+                    } else {
+                        if (sig != NO_TRANSPORT_SIGNATURE) {
+                            activeTransportSignature = sig
+                        }
+                        false
+                    }
+                }
+                if (shouldNotify) {
+                    scheduleNetworkChangedNotify()
+                }
+            }
+
+            override fun onCapabilitiesChanged(
+                network: Network,
+                networkCapabilities: NetworkCapabilities,
+            ) {
+                val handle = network.networkHandle
+                val sig = transportSignature(networkCapabilities)
+                val shouldNotify = synchronized(networkStateGuard) {
+                    if (!hasObservedInitialNetwork) {
+                        hasObservedInitialNetwork = true
+                        activeNetworkHandle = handle
+                        activeTransportSignature = sig
+                        false
+                    } else if (handle != activeNetworkHandle) {
+                        activeNetworkHandle = handle
+                        activeTransportSignature = sig
+                        true
+                    } else if (activeTransportSignature == NO_TRANSPORT_SIGNATURE) {
+                        activeTransportSignature = sig
+                        false
+                    } else if (sig != activeTransportSignature) {
+                        activeTransportSignature = sig
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldNotify) {
+                    scheduleNetworkChangedNotify()
+                }
+            }
+
+            override fun onLost(network: Network) {
+                val handle = network.networkHandle
+                synchronized(networkStateGuard) {
+                    if (hasObservedInitialNetwork && handle == activeNetworkHandle) {
+                        activeNetworkHandle = NO_NETWORK_HANDLE
+                        activeTransportSignature = NO_TRANSPORT_SIGNATURE
                     }
                 }
             }
@@ -578,6 +683,17 @@ class TunnelForegroundService : Service() {
     }
 
     private fun unregisterNetworkCallback() {
+        val pending = synchronized(networkStateGuard) {
+            val pendingRunnable = pendingNetworkNotifyRunnable
+            pendingNetworkNotifyRunnable = null
+            hasObservedInitialNetwork = false
+            activeNetworkHandle = NO_NETWORK_HANDLE
+            activeTransportSignature = NO_TRANSPORT_SIGNATURE
+            pendingRunnable
+        }
+        if (pending != null) {
+            mainHandler.removeCallbacks(pending)
+        }
         val callback = networkCallback ?: return
         networkCallback = null
         try {
@@ -620,7 +736,13 @@ class TunnelForegroundService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "colab_tunnel_status"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "ColabTunnel:ActiveSSH"
-        private const val NETWORK_DEBOUNCE_MS = 750L
+        private const val NETWORK_STABILIZE_DELAY_MS = 1_000L
+        private const val NO_NETWORK_HANDLE = -1L
+        private const val NO_TRANSPORT_SIGNATURE = -1
+        private const val TRANSPORT_WIFI_BIT = 1 shl 0
+        private const val TRANSPORT_CELLULAR_BIT = 1 shl 1
+        private const val TRANSPORT_VPN_BIT = 1 shl 2
+        private const val TRANSPORT_ETHERNET_BIT = 1 shl 3
 
         const val ACTION_START_STANDBY = "dev.lgwacker.colabtunnel.action.START_STANDBY"
         const val ACTION_STOP = "dev.lgwacker.colabtunnel.action.STOP"

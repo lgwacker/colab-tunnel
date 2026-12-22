@@ -668,6 +668,7 @@ type testEnv struct {
 	cleanupURL     string
 	cleanupToken   string
 	cleanupKernel  string
+	cleanupErr     error
 	statuses       []Status
 	statusCh       chan Status
 }
@@ -832,7 +833,11 @@ func (env *testEnv) cleanupSSHD(_ context.Context, runtimeURL, proxyToken, kerne
 	env.cleanupURL = runtimeURL
 	env.cleanupToken = proxyToken
 	env.cleanupKernel = kernelID
+	cleanupErr := env.cleanupErr
 	env.mu.Unlock()
+	if cleanupErr != nil {
+		return "", cleanupErr
+	}
 	return "killed=4242", nil
 }
 
@@ -2854,5 +2859,306 @@ func TestEngineQuotasCacheAndFetch(t *testing.T) {
 	}
 	if _, err := nilEngine.FetchQuotasJSON(context.Background()); err == nil {
 		t.Fatal("nil FetchQuotasJSON succeeded, want error")
+	}
+}
+
+// closeIdleCounterTransport records CloseIdleConnections invocations made by
+// http.Client.CloseIdleConnections while delegating real requests to the
+// default transport.
+type closeIdleCounterTransport struct {
+	closeCalls atomic.Int32
+}
+
+func (t *closeIdleCounterTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (t *closeIdleCounterTransport) CloseIdleConnections() {
+	t.closeCalls.Add(1)
+}
+
+func TestNewEngineConflictRetryDelays(t *testing.T) {
+	t.Run("default_progression", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ConflictRetryDelays = nil
+			env.opts.ConflictFastRetryDelay = 0
+		})
+		got := env.engine.opts.ConflictRetryDelays
+		want := []time.Duration{4 * time.Second, 8 * time.Second, 12 * time.Second, 15 * time.Second}
+		if len(got) != len(want) {
+			t.Fatalf("ConflictRetryDelays = %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("ConflictRetryDelays[%d] = %v, want %v (full: %v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("fast_retry_delay_backward_compatibility", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ConflictRetryDelays = nil
+			env.opts.ConflictFastRetryDelay = 7 * time.Millisecond
+		})
+		got := env.engine.opts.ConflictRetryDelays
+		if len(got) != 1 || got[0] != 7*time.Millisecond {
+			t.Fatalf("ConflictRetryDelays = %v, want [7ms]", got)
+		}
+	})
+
+	t.Run("explicit_delays_take_precedence_and_are_copied", func(t *testing.T) {
+		input := []time.Duration{3 * time.Millisecond, 4 * time.Millisecond}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ConflictRetryDelays = input
+			env.opts.ConflictFastRetryDelay = 9 * time.Millisecond
+		})
+		input[0] = time.Hour
+		got := env.engine.opts.ConflictRetryDelays
+		if len(got) != 2 || got[0] != 3*time.Millisecond || got[1] != 4*time.Millisecond {
+			t.Fatalf("ConflictRetryDelays = %v, want [3ms 4ms]", got)
+		}
+	})
+}
+
+func TestConflict429ProgressiveRecovery(t *testing.T) {
+	t.Run("succeeds_on_fourth_dial_attempt", func(t *testing.T) {
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+			env.opts.ConflictRetryDelays = []time.Duration{
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+			}
+			env.dialFail = func(attempt int) error {
+				if attempt <= 3 {
+					return &colab.ColabError{
+						Kind:       colab.ErrKindConflict429,
+						StatusCode: http.StatusTooManyRequests,
+						Message:    "SSH session limit reached (HTTP 429)",
+						Limit:      1,
+					}
+				}
+				return nil
+			}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after progressive 429 recovery: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+		dial, _, _, cleanup := env.counts()
+		if dial != 4 {
+			t.Fatalf("dial calls = %d, want 4", dial)
+		}
+		if cleanup != 2 {
+			t.Fatalf("cleanup calls = %d, want 2 (attempts 1 and 3)", cleanup)
+		}
+		payload := []byte("works-after-progressive-429")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after progressive 429 recovery mismatch")
+		}
+
+		statuses := env.statusSnapshot()
+		for _, want := range []string{
+			"Limpando sessão antiga (1/4)...",
+			"Limpando sessão antiga (2/4)...",
+			"Limpando sessão antiga (3/4)...",
+		} {
+			found := false
+			for _, st := range statuses {
+				if st.State == StateConnecting && st.Detail == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("missing CONNECTING status with detail %q; statuses=%+v", want, statuses)
+			}
+		}
+		for _, st := range statuses {
+			if st.State == StateError {
+				t.Fatalf("unexpected ERROR status during progressive 429 recovery: %+v", st)
+			}
+		}
+		if rt.closeCalls.Load() == 0 {
+			t.Fatal("CloseIdleConnections was not called during progressive 429 recovery")
+		}
+	})
+
+	t.Run("all_retries_exhausted_with_cleanup_error", func(t *testing.T) {
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+			env.opts.ConflictRetryDelays = []time.Duration{
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+				5 * time.Millisecond,
+			}
+			env.cleanupErr = errors.New("kernel websocket timeout")
+			env.dialFail = func(_ int) error {
+				return &colab.ColabError{
+					Kind:       colab.ErrKindConflict429,
+					StatusCode: http.StatusTooManyRequests,
+					Message:    "SSH session limit reached (HTTP 429)",
+					Limit:      1,
+				}
+			}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		err := env.engine.WakeNow()
+		if err == nil {
+			t.Fatal("WakeNow succeeded despite persistent 429 and cleanup failure")
+		}
+		if !strings.Contains(err.Error(), "kernel websocket timeout") {
+			t.Fatalf("WakeNow error = %q, want cleanup failure text", err.Error())
+		}
+		if !strings.Contains(err.Error(), "429") {
+			t.Fatalf("WakeNow error = %q, want 429 text", err.Error())
+		}
+		if st := env.engine.GetStatus(); st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		dial, _, _, cleanup := env.counts()
+		if dial != 5 {
+			t.Fatalf("dial calls = %d, want 5 (initial + 4 retries)", dial)
+		}
+		if cleanup != 2 {
+			t.Fatalf("cleanup calls = %d, want 2 (attempts 1 and 3)", cleanup)
+		}
+		if rt.closeCalls.Load() == 0 {
+			t.Fatal("CloseIdleConnections was not called during exhausted 429 recovery")
+		}
+	})
+}
+
+func TestNotifyNetworkChangedFromError(t *testing.T) {
+	rt := &closeIdleCounterTransport{}
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.HTTPClient = &http.Client{Transport: rt}
+		env.dialFail = func(attempt int) error {
+			if attempt == 1 {
+				return errors.New("temporary dial failure")
+			}
+			return nil
+		}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err == nil {
+		t.Fatal("WakeNow succeeded with dial failure")
+	}
+	if st := env.engine.GetStatus(); st.State != StateError {
+		t.Fatalf("state after failed WakeNow = %q, want ERROR", st.State)
+	}
+	env.engine.NotifyNetworkChanged()
+	waitForCondition(t, 5*time.Second, "auto-reconnect from ERROR on network change", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 2 && env.engine.GetStatus().State == StateConnected
+	})
+	if rt.closeCalls.Load() == 0 {
+		t.Fatal("CloseIdleConnections was not called on network change from ERROR")
+	}
+	payload := []byte("connected-after-error-network-change")
+	if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo after reconnect from ERROR mismatch")
+	}
+}
+
+func TestNotifyNetworkChangedStrictNoOpInVMStates(t *testing.T) {
+	t.Run("vm_stopped", func(t *testing.T) {
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		})
+		env.cp.setControl(&r2crypt.ControlState{Status: "stopped", TS: 1700000000})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with control.json stopped")
+		}
+		if st := env.engine.GetStatus(); st.State != StateVMStopped {
+			t.Fatalf("state = %q, want VM_STOPPED", st.State)
+		}
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(120 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+			t.Fatalf("NotifyNetworkChanged in VM_STOPPED caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if st := env.engine.GetStatus(); st.State != StateVMStopped {
+			t.Fatalf("state after NotifyNetworkChanged in VM_STOPPED = %q, want VM_STOPPED", st.State)
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls = %d in VM_STOPPED, want 0", rt.closeCalls.Load())
+		}
+	})
+
+	t.Run("vm_recycling", func(t *testing.T) {
+		clk := newFakeClock()
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		}, clk)
+		env.cp.setLease(&r2crypt.LeaseState{
+			Owner:     "github-actions",
+			RunID:     "run-42",
+			Op:        "recycle",
+			ExpiresTS: float64(clk.Now().Unix() + 600),
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with active lease")
+		}
+		if st := env.engine.GetStatus(); st.State != StateVMRecycling {
+			t.Fatalf("state = %q, want VM_RECYCLING", st.State)
+		}
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(120 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+			t.Fatalf("NotifyNetworkChanged in VM_RECYCLING caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if st := env.engine.GetStatus(); st.State != StateVMRecycling {
+			t.Fatalf("state after NotifyNetworkChanged in VM_RECYCLING = %q, want VM_RECYCLING", st.State)
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls = %d in VM_RECYCLING, want 0", rt.closeCalls.Load())
+		}
+	})
+}
+
+func TestSleepNowClosesIdleHTTPConnections(t *testing.T) {
+	rt := &closeIdleCounterTransport{}
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.HTTPClient = &http.Client{Transport: rt}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	before := rt.closeCalls.Load()
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow: %v", err)
+	}
+	if st := env.engine.GetStatus(); st.State != StateStandby {
+		t.Fatalf("state after SleepNow = %q, want STANDBY", st.State)
+	}
+	if after := rt.closeCalls.Load(); after <= before {
+		t.Fatalf("CloseIdleConnections calls after SleepNow = %d, want > %d", after, before)
 	}
 }
