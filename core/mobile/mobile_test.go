@@ -1,0 +1,839 @@
+package mobile
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
+	"github.com/lgwacker/colab-tunnel/core/internal/colab"
+)
+
+// ---------------------------------------------------------------------------
+// Compile-time checks of the exact Shared Contract signatures.
+// ---------------------------------------------------------------------------
+
+var (
+	_ func(string, string, StatusListener) (*Engine, error) = NewEngine
+	_ func([]byte, string) (string, error)                  = DecryptBundle
+	_ func(string) string                                   = BuildOAuthURL
+	_ func(string, string, string) (string, error)          = ExchangeOAuthCode
+
+	_ func(*Engine) error  = (*Engine).StartStandby
+	_ func(*Engine) error  = (*Engine).Stop
+	_ func(*Engine) error  = (*Engine).WakeNow
+	_ func(*Engine) error  = (*Engine).SleepNow
+	_ func(*Engine)        = (*Engine).NotifyNetworkChanged
+	_ func(*Engine, bool)  = (*Engine).NotifyScreenState
+	_ func(*Engine, int32) = (*Engine).UpdateIdleTimeoutSeconds
+	_ func(*Engine) string = (*Engine).GetStatusJSON
+	_ StatusListener       = (*recordingListener)(nil)
+)
+
+// ---------------------------------------------------------------------------
+// Deterministic Python-generated fixture (android_bundle.encrypt_bundle,
+// PBKDF2-HMAC-SHA256 100000 iterations + ChaCha20-Poly1305, salt=00..0f,
+// nonce=00..0b). Regenerate with colabctl's android_bundle.py.
+// ---------------------------------------------------------------------------
+
+const (
+	fixturePassphrase = "correct horse battery staple"
+	fixtureB64        = "ewogICJhYWQiOiAiY29sYWItdHVubmVsLWJ1bmRsZS12MSIsCiAgImNpcGhlciI6ICJjaGFjaGEyMC1wb2x5MTMwNSIsCiAgImNpcGhlcnRleHRfYjY0IjogIjhtOFNrdml5aUxzemIzY2dIN1VKT1JKNE8rdjE5WUFQZVoxYWVMNjNVRTdpaXNyZVVpZGhIWTZoOUxJYkE0VFpBeFRyZ2N6V2V2SUs5VHJFSWVkN01kRlhPR1BJMFMwbTd0ZEU0NnlWbHlraGs0RHpOSjNyUndZb3RyQW56UlJjUEVVL0FMZUlqaHlnaTVGRzVEUS9RM3ZHZmVyTEVpNWZEOVNUcEc2M0g1QXZwM0pxdVhCSnNXSlVxVGNDcWxRZ1BlMUc0RTI0WTJpQ2grcStJZWN2ZDJnNjdPZHFpam0xMHdHcGg3R3g3Rk80ajdrby9mL1RhbG5MVWJNNVloSjQybXdFd2J4cjBIQ25HOExyUlpzdDR6SncwTXdtT0F5bDdGTFVGY0NyU3JQbThKVkhaTXFxMXAvQVo1dWdOa0RwUTNRZndJVzlhUm1zc0JreWlTTFZBN3FubE5ZNGpVVmZHV3JtZExlZ25LOUk3M3NDQVZsRE84eGFCWE95OHg1a0s0SEgvbFZFVkh5WFRPY3p4dngzdUt2YXlHQ20yMkRtdmJnajk0SldjWmVsRTk0akhEZjNUcE5TRkRocFRMNnJTQmc4VzR3ZnNCR1YrZ0Z0bjhaY3A2bFByQWFFY3dhbFhaa1lieGtEZXROcy9PcERBL2N3N0pqQThoUTFZOTA4THRWSnhZMGpuMlV4RkpIWHJjS0kycEExWnBaUGVnS3luYzI3a0tDSnBCMkZMTW95bTdoQ2R0QlRKU0dxSjJhWnVwQVBBZ2pKL2RDUGhIWmRWVXFZbG45UUpEUjZyYUREbGNTUit0b2dyTXorNmZwUExGSkdzUk14TW9qOTAzUFBNMzZIVUpXeWFMMjQ1bC9aZlZBWThNb2Y1R3BuMERkWFRPYk9qZUFoZFV0a01zM2tzblg4bi9Iek5HZVV5QThSUFVDRi9UNzB3a1B3ZytkWU5YUVVPeUFjM0RKdllYSUI2blB2LzR2aVBGZWcycjl3blpJYXNXQmpad29YMlMxeVE3citwN1FPZzFFYnlZaHMvSVpQWVpuZ0MxS2dZd2xYd0cxV0ZtVnptMlZTN09JdFJUS2d0OXp6d0tYQ3hZaFh3emQyOEg3VmZDOGdtM2xEa29NbjFML1RaQjJqTGJoNW9HMksrOWNjclZqQXI2UWpaRmZPTm8zQWxsVWtTcy9nc1JVL0tFZnBwMWZWOFNLMW1sLzlmVHVnMmhvcGprWk1nZU5rMVFxMVpaYUNHUkY3NnFZTThpWGQxdmNVRGZMZE1HOXF3TGQ0bE42K3ZGM0FKNzkxMXhMbUdNOFVwR1VPOFlOVmRkR0JGVEMwMmNQZVVmZkpGVjlNWkRrVExiYWxnVlF6LzJyem1qeDllQWlSY2RiVWs5OWsrL0RNYmxHT2Nrc2NEc0hEQkFpckd2aFU2eXRIbE1vdWhuWWJvYjBSR1hzYjlDaWx2RHgyeDlmczNaVFBsdnJ2T25pa0N3S1JZT09YZUZlR0xXT055eTA5Y1hTSldQaW1ibXZiUGU0UmNPMm0xQm5WUFI5OHVhbFF0NkY4K3BQZHRodmNRYm1MTkp0NEhkU3pScTBVQzB3MWpjVEpBT04zVGRPRDVza2pZcDJ3L1pVbXd1NTdQOGJzWW8yZmVOcUZ1TEVLNXM1enZIbm5NRGJJdDYxaXdtOHpuZGtJcjBxSEY1ZnU1b2cvYlhKTDRRZTlJWW50anlNdzVLTTZYRWN6Yys2cjdONE1qUUxiTXBjUW9sUGZsTWFzaWpzT3JjY2N1SnJsbEZCSHZPOGRaSEE2dDVVVTR5R1k5TktIQmZ4clI2ZFdEaVpja09Jb2d3MU4zZz09IiwKICAiaXRlcmF0aW9ucyI6IDEwMDAwMCwKICAia2RmIjogInBia2RmMi1obWFjLXNoYTI1NiIsCiAgIm5vbmNlX2I2NCI6ICJBQUVDQXdRRkJnY0lDUW9MIiwKICAic2FsdF9iNjQiOiAiQUFFQ0F3UUZCZ2NJQ1FvTERBME9Edz09IiwKICAidmVyc2lvbiI6IDEKfQo="
+)
+
+func fixturePayload() *bundle.Payload {
+	return &bundle.Payload{
+		Version:     bundle.BundleVersion,
+		SessionName: "work",
+		SSHPrivateKeyPEM: "-----BEGIN OPENSSH PRIVATE KEY-----\n" +
+			"b3BlbnNzaC1rZXktdjEAAAAAfixture\n" +
+			"-----END OPENSSH PRIVATE KEY-----\n",
+		SSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestFixtureKeyOnly test@colab-tunnel",
+		OAuth: bundle.OAuthConfig{
+			ClientID:     "1234-fixture.apps.googleusercontent.com",
+			ClientSecret: "fixture-secret",
+			RefreshToken: "1//fixture-refresh-token",
+			TokenURI:     "https://oauth2.googleapis.com/token",
+		},
+		R2Crypt: bundle.R2CryptConfig{
+			Endpoint:           "https://r2.example.invalid",
+			Bucket:             "colab-control",
+			BucketPrefix:       "prefix/",
+			Prefix:             "secrets/enc",
+			AccessKeyID:        "AKIAFIXTURE",
+			SecretAccessKey:    "secret-fixture",
+			CryptPassword:      "obscured-fixture-pw",
+			CryptPassword2:     "",
+			PasswordIsObscured: true,
+			FilenameEncryption: "standard",
+		},
+		Forwards: []bundle.ForwardRule{
+			{Name: "t3", Enabled: true, LocalPort: 49378, RemoteHost: "127.0.0.1", RemotePort: 49378},
+			{Name: "opencode", Enabled: true, LocalPort: 49377, RemoteHost: "127.0.0.1", RemotePort: 49377},
+		},
+		ReverseSocksPort:   49379,
+		IdleTimeoutSeconds: 300,
+	}
+}
+
+func decodeFixture(t *testing.T) []byte {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(fixtureB64)
+	if err != nil {
+		t.Fatalf("decode fixture base64: %v", err)
+	}
+	return raw
+}
+
+func TestCrossLanguagePythonEncryptGoDecrypt(t *testing.T) {
+	t.Run("deterministic_fixture_vector", func(t *testing.T) {
+		blob := decodeFixture(t)
+
+		// Python's decrypt_bundle sees the same payload (sanity check of the
+		// embedded fixture envelope structure).
+		var env map[string]any
+		if err := json.Unmarshal(blob, &env); err != nil {
+			t.Fatalf("fixture envelope is not JSON: %v", err)
+		}
+		if env["kdf"] != "pbkdf2-hmac-sha256" || env["cipher"] != "chacha20-poly1305" ||
+			env["aad"] != bundle.BundleAAD || env["iterations"].(float64) != 100000 {
+			t.Fatalf("unexpected fixture envelope metadata: %v", env)
+		}
+
+		gotJSON, err := DecryptBundle(blob, fixturePassphrase)
+		if err != nil {
+			t.Fatalf("DecryptBundle(fixture): %v", err)
+		}
+		var got bundle.Payload
+		if err := json.Unmarshal([]byte(gotJSON), &got); err != nil {
+			t.Fatalf("decrypted payload JSON invalid: %v", err)
+		}
+		want := fixturePayload()
+		if !reflect.DeepEqual(&got, want) {
+			t.Fatalf("decrypted fixture payload mismatch:\n got=%+v\nwant=%+v", got, *want)
+		}
+		if err := got.Validate(); err != nil {
+			t.Fatalf("decrypted fixture payload failed Validate: %v", err)
+		}
+
+		// Wrong passphrase must fail authentication.
+		if _, err := DecryptBundle(blob, "wrong passphrase"); err == nil {
+			t.Fatal("DecryptBundle accepted wrong passphrase")
+		}
+		// Tampered ciphertext must fail authentication.
+		ct, err := base64.StdEncoding.DecodeString(env["ciphertext_b64"].(string))
+		if err != nil {
+			t.Fatalf("decode fixture ciphertext: %v", err)
+		}
+		ct[len(ct)-1] ^= 0x01
+		env["ciphertext_b64"] = base64.StdEncoding.EncodeToString(ct)
+		tampered, err := json.Marshal(env)
+		if err != nil {
+			t.Fatalf("marshal tampered fixture: %v", err)
+		}
+		if _, err := DecryptBundle(tampered, fixturePassphrase); err == nil {
+			t.Fatal("DecryptBundle accepted tampered ciphertext")
+		}
+	})
+
+	t.Run("live_python_colabctl_android_bundle", func(t *testing.T) {
+		colabctlRoot := strings.TrimSpace(os.Getenv("COLABCTL_ROOT"))
+		if colabctlRoot == "" {
+			t.Skip("COLABCTL_ROOT not set; skipping live colabctl interoperability test")
+		}
+		scriptPath := filepath.Join(colabctlRoot, "colabctl", "client", "android_bundle.py")
+		if _, err := os.Stat(scriptPath); err != nil {
+			t.Skipf("colabctl android_bundle.py not available at %s: %v", scriptPath, err)
+		}
+		pythonExe, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skipf("python3 not found in PATH: %v", err)
+		}
+
+		payload := fixturePayload()
+		payload.SessionName = "live_py"
+		payload.ReverseSocksPort = 49379
+		payloadJSON, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		passphrase := "live python passphrase ção-2026"
+
+		script := `
+import base64, json, sys
+sys.path.insert(0, sys.argv[1])
+from colabctl.client.android_bundle import encrypt_bundle, decrypt_bundle
+mode = sys.argv[2]
+if mode == "encrypt":
+    payload = json.loads(sys.argv[3])
+    blob = encrypt_bundle(payload, sys.argv[4], iterations=100000)
+    sys.stdout.write(base64.b64encode(blob).decode("ascii"))
+elif mode == "decrypt":
+    blob = base64.b64decode(sys.argv[3])
+    payload = decrypt_bundle(blob, sys.argv[4])
+    sys.stdout.write(json.dumps(payload, sort_keys=True))
+else:
+    raise SystemExit("bad mode")
+`
+		runPython := func(args ...string) []byte {
+			t.Helper()
+			cmd := exec.Command(pythonExe, append([]string{"-c", script}, args...)...)
+			cmd.Dir = t.TempDir()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("python3 %v failed: %v\nstderr: %s", args[:1], err, stderr.String())
+			}
+			return stdout.Bytes()
+		}
+
+		// Python encrypts with colabctl's android_bundle.encrypt_bundle -> Go
+		// mobile.DecryptBundle must recover every field identically.
+		b64Out := runPython(colabctlRoot, "encrypt", string(payloadJSON), passphrase)
+		pythonBundle, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b64Out)))
+		if err != nil {
+			t.Fatalf("decode python encrypt output: %v (out=%q)", err, string(b64Out))
+		}
+		decryptedJSON, err := DecryptBundle(pythonBundle, passphrase)
+		if err != nil {
+			t.Fatalf("DecryptBundle(python encrypt): %v", err)
+		}
+		var got bundle.Payload
+		if err := json.Unmarshal([]byte(decryptedJSON), &got); err != nil {
+			t.Fatalf("unmarshal decrypted payload: %v", err)
+		}
+		if !reflect.DeepEqual(&got, payload) {
+			t.Fatalf("python->go payload mismatch:\n got=%+v\nwant=%+v", got, *payload)
+		}
+		if _, err := DecryptBundle(pythonBundle, passphrase+"x"); err == nil {
+			t.Fatal("DecryptBundle accepted wrong passphrase on live python bundle")
+		}
+
+		// Reverse direction: Go bundle.Encrypt -> colabctl android_bundle.decrypt_bundle.
+		goBundle, err := bundle.Encrypt(payload, passphrase)
+		if err != nil {
+			t.Fatalf("bundle.Encrypt: %v", err)
+		}
+		pyDecrypted := runPython(colabctlRoot, "decrypt", base64.StdEncoding.EncodeToString(goBundle), passphrase)
+		var pyGot bundle.Payload
+		if err := json.Unmarshal(pyDecrypted, &pyGot); err != nil {
+			t.Fatalf("unmarshal python decrypt output: %v (out=%s)", err, string(pyDecrypted))
+		}
+		if !reflect.DeepEqual(&pyGot, payload) {
+			t.Fatalf("go->python payload mismatch:\n got=%+v\nwant=%+v", pyGot, *payload)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Engine / OAuth / URL unit tests
+// ---------------------------------------------------------------------------
+
+type recordingListener struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *recordingListener) OnStatusChanged(statusJSON string) {
+	l.mu.Lock()
+	l.events = append(l.events, statusJSON)
+	l.mu.Unlock()
+}
+
+func (l *recordingListener) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.events))
+	copy(out, l.events)
+	return out
+}
+
+type wireChannel struct {
+	Port    int   `json:"port"`
+	Enabled bool  `json:"enabled"`
+	Active  int   `json:"active"`
+	TxBytes int64 `json:"tx_bytes"`
+	RxBytes int64 `json:"rx_bytes"`
+}
+
+type wireStatus struct {
+	State                string                 `json:"state"`
+	Detail               string                 `json:"detail"`
+	SessionName          string                 `json:"session_name"`
+	ScreenOn             bool                   `json:"screen_on"`
+	IdleTimeoutSeconds   int                    `json:"idle_timeout_seconds"`
+	IdleRemainingSeconds int                    `json:"idle_remaining_seconds"`
+	ActiveConnections    int                    `json:"active_connections"`
+	ConnectedSinceUnix   int64                  `json:"connected_since_unix"`
+	LastActivityUnix     int64                  `json:"last_activity_unix"`
+	Channels             map[string]wireChannel `json:"channels"`
+	LastError            string                 `json:"last_error"`
+}
+
+func decodeWireStatus(t *testing.T, raw string) wireStatus {
+	t.Helper()
+	var w wireStatus
+	if err := json.Unmarshal([]byte(raw), &w); err != nil {
+		t.Fatalf("invalid status JSON %q: %v", raw, err)
+	}
+	return w
+}
+
+func reserveFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close reserved listener: %v", err)
+	}
+	return port
+}
+
+func TestMobileEngineLifecycleAndStatusJSON(t *testing.T) {
+	payload := fixturePayload()
+	payload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	payload.ReverseSocksPort = 0
+	payload.IdleTimeoutSeconds = 300
+	payload.R2Crypt.PasswordIsObscured = false
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	// Invalid inputs must fail cleanly.
+	if _, err := NewEngine("", t.TempDir(), nil); err == nil {
+		t.Error("NewEngine accepted empty config")
+	}
+	if _, err := NewEngine("{not-json", t.TempDir(), nil); err == nil {
+		t.Error("NewEngine accepted malformed JSON")
+	}
+	if _, err := NewEngine("{}", t.TempDir(), nil); err == nil {
+		t.Error("NewEngine accepted empty payload object")
+	}
+	if _, err := NewEngine(string(configJSON), "", nil); err == nil {
+		t.Error("NewEngine accepted empty stateDir")
+	}
+
+	listener := &recordingListener{}
+	eng, err := NewEngine(string(configJSON), t.TempDir(), listener)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	// Initial STOPPED snapshot.
+	before := decodeWireStatus(t, eng.GetStatusJSON())
+	if before.State != "STOPPED" {
+		t.Fatalf("initial state = %q, want STOPPED", before.State)
+	}
+	if before.SessionName != "work" || !before.ScreenOn || before.IdleTimeoutSeconds != 300 {
+		t.Fatalf("initial status fields unexpected: %+v", before)
+	}
+	for _, name := range []string{"t3", "opencode", "socks5"} {
+		if _, ok := before.Channels[name]; !ok {
+			t.Fatalf("initial channels missing %q: %+v", name, before.Channels)
+		}
+	}
+	if before.Channels["socks5"].Enabled {
+		t.Fatalf("socks5 enabled without reverse_socks_port: %+v", before.Channels["socks5"])
+	}
+
+	// StartStandby binds the configured loopback ports with zero network I/O.
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("second StartStandby: %v", err)
+	}
+	standby := decodeWireStatus(t, eng.GetStatusJSON())
+	if standby.State != "STANDBY" {
+		t.Fatalf("state after StartStandby = %q, want STANDBY", standby.State)
+	}
+	if !standby.Channels["t3"].Enabled || standby.Channels["t3"].Port != payload.Forwards[0].LocalPort {
+		t.Fatalf("t3 channel = %+v, want port %d", standby.Channels["t3"], payload.Forwards[0].LocalPort)
+	}
+	if !standby.Channels["opencode"].Enabled || standby.Channels["opencode"].Port != payload.Forwards[1].LocalPort {
+		t.Fatalf("opencode channel = %+v, want port %d", standby.Channels["opencode"], payload.Forwards[1].LocalPort)
+	}
+	if standby.ActiveConnections != 0 || standby.ConnectedSinceUnix != 0 || standby.LastError != "" {
+		t.Fatalf("unexpected STANDBY runtime fields: %+v", standby)
+	}
+
+	// Screen state updates.
+	eng.NotifyScreenState(false)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.ScreenOn {
+		t.Fatal("screen_on remained true after NotifyScreenState(false)")
+	}
+	eng.NotifyScreenState(true)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); !got.ScreenOn {
+		t.Fatal("screen_on remained false after NotifyScreenState(true)")
+	}
+
+	// Idle timeout updates (clamped at 0).
+	eng.UpdateIdleTimeoutSeconds(123)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.IdleTimeoutSeconds != 123 || got.IdleRemainingSeconds != 123 {
+		t.Fatalf("idle timeout after UpdateIdleTimeoutSeconds(123): %+v", got)
+	}
+	eng.UpdateIdleTimeoutSeconds(-9)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.IdleTimeoutSeconds != 0 || got.IdleRemainingSeconds != 0 {
+		t.Fatalf("idle timeout after negative update: %+v", got)
+	}
+
+	// NotifyNetworkChanged and SleepNow in STANDBY are offline no-ops.
+	eng.NotifyNetworkChanged()
+	if err := eng.SleepNow(); err != nil {
+		t.Fatalf("SleepNow in STANDBY: %v", err)
+	}
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.State != "STANDBY" {
+		t.Fatalf("state after SleepNow/NotifyNetworkChanged = %q, want STANDBY", got.State)
+	}
+
+	// Listener received valid JSON snapshots reflecting the state changes.
+	events := listener.snapshot()
+	if len(events) == 0 {
+		t.Fatal("StatusListener received no events")
+	}
+	var sawStandby, sawScreenOff bool
+	for _, ev := range events {
+		var w wireStatus
+		if err := json.Unmarshal([]byte(ev), &w); err != nil {
+			t.Fatalf("listener received invalid JSON: %v", err)
+		}
+		if w.State == "STANDBY" {
+			sawStandby = true
+		}
+		if !w.ScreenOn {
+			sawScreenOff = true
+		}
+	}
+	if !sawStandby {
+		t.Fatalf("listener never saw STANDBY: %v", events)
+	}
+	if !sawScreenOff {
+		t.Fatalf("listener never saw screen_on=false: %v", events)
+	}
+
+	// Stop tears down listeners and is idempotent.
+	if err := eng.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.State != "STOPPED" {
+		t.Fatalf("state after Stop = %q, want STOPPED", got.State)
+	}
+	if err := eng.Stop(); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	if _, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", payload.Forwards[0].LocalPort), 300*time.Millisecond); err == nil {
+		t.Fatal("local listener still reachable after Stop")
+	}
+}
+
+func TestBuildOAuthURL(t *testing.T) {
+	const clientID = "1234-abc.apps.googleusercontent.com"
+	raw := BuildOAuthURL(clientID)
+	if raw != colab.BuildOAuthURL(clientID) {
+		t.Fatalf("BuildOAuthURL diverges from colab.BuildOAuthURL:\n%s\n%s", raw, colab.BuildOAuthURL(clientID))
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse OAuth URL: %v", err)
+	}
+	if u.Scheme != "https" || u.Host != "accounts.google.com" || u.Path != "/o/oauth2/auth" {
+		t.Fatalf("unexpected OAuth endpoint: %s", raw)
+	}
+	q := u.Query()
+	want := map[string]string{
+		"client_id":     clientID,
+		"redirect_uri":  colab.RemoteRedirectURI,
+		"response_type": "code",
+		"access_type":   "offline",
+		"prompt":        "consent",
+		"token_usage":   "remote",
+	}
+	for k, v := range want {
+		if got := q.Get(k); got != v {
+			t.Errorf("query %s = %q, want %q", k, got, v)
+		}
+	}
+	scope := q.Get("scope")
+	for _, needle := range []string{
+		"openid",
+		"https://www.googleapis.com/auth/userinfo.profile",
+		"https://www.googleapis.com/auth/userinfo.email",
+		"https://www.googleapis.com/auth/cloud-platform",
+		"https://www.googleapis.com/auth/colaboratory",
+		"https://www.googleapis.com/auth/drive.file",
+	} {
+		if !strings.Contains(scope, needle) {
+			t.Errorf("scope %q missing %q", scope, needle)
+		}
+	}
+}
+
+func TestExchangeOAuthCode(t *testing.T) {
+	origClient := exchangeHTTPClient
+	origURI := exchangeTokenURI
+	t.Cleanup(func() {
+		exchangeHTTPClient = origClient
+		exchangeTokenURI = origURI
+	})
+
+	var calls int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse form: %v", err)
+		}
+		if r.Form.Get("grant_type") != "authorization_code" ||
+			r.Form.Get("client_id") != "cid" ||
+			r.Form.Get("client_secret") != "csecret" ||
+			r.Form.Get("code") != "auth-code-123" ||
+			r.Form.Get("redirect_uri") != colab.RemoteRedirectURI {
+			t.Errorf("unexpected token form: %v", r.Form)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"access-xyz","refresh_token":"refresh-xyz","expires_in":3599,"token_type":"Bearer"}`))
+	}))
+	defer srv.Close()
+	exchangeHTTPClient = srv.Client()
+	exchangeTokenURI = srv.URL
+
+	out, err := ExchangeOAuthCode("cid", "csecret", "  auth-code-123  ")
+	if err != nil {
+		t.Fatalf("ExchangeOAuthCode: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("ExchangeOAuthCode returned invalid JSON: %v (%q)", err, out)
+	}
+	if decoded["access_token"] != "access-xyz" || decoded["refresh_token"] != "refresh-xyz" {
+		t.Fatalf("unexpected token payload: %v", decoded)
+	}
+	if decoded["expires_in"].(float64) != 3599 {
+		t.Fatalf("expires_in = %v, want 3599", decoded["expires_in"])
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("token endpoint calls = %d, want 1", gotCalls)
+	}
+
+	// Validation failures never hit the token endpoint or network.
+	if _, err := ExchangeOAuthCode("cid", "csecret", "   "); err == nil {
+		t.Error("ExchangeOAuthCode accepted empty code")
+	}
+	if _, err := ExchangeOAuthCode("  ", "csecret", "code"); err == nil {
+		t.Error("ExchangeOAuthCode accepted empty client_id")
+	}
+	mu.Lock()
+	gotCalls = calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("validation failures hit token endpoint; calls = %d", gotCalls)
+	}
+
+	// Token endpoint errors surface as errors.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer badSrv.Close()
+	exchangeHTTPClient = badSrv.Client()
+	exchangeTokenURI = badSrv.URL
+	if _, err := ExchangeOAuthCode("cid", "csecret", "bad-code"); err == nil {
+		t.Error("ExchangeOAuthCode succeeded on HTTP 400")
+	}
+}
+
+func TestDecryptBundleErrors(t *testing.T) {
+	blob := decodeFixture(t)
+	if _, err := DecryptBundle(blob, ""); err == nil {
+		t.Error("DecryptBundle accepted empty passphrase")
+	}
+	if _, err := DecryptBundle([]byte("not-json"), fixturePassphrase); err == nil {
+		t.Error("DecryptBundle accepted non-JSON bundle")
+	}
+	if _, err := DecryptBundle(nil, fixturePassphrase); err == nil {
+		t.Error("DecryptBundle accepted nil bundle")
+	}
+	if _, err := DecryptBundle(blob, "wrong"); err == nil {
+		t.Error("DecryptBundle accepted wrong passphrase")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Static gomobile bind compatibility validation
+// ---------------------------------------------------------------------------
+
+func TestGoMobileExportedAPIConstraints(t *testing.T) {
+	// 1. Exact contract signatures (String() catches int vs int32, etc.).
+	expectedFuncs := map[string]string{
+		"NewEngine":         "func(string, string, mobile.StatusListener) (*mobile.Engine, error)",
+		"DecryptBundle":     "func([]uint8, string) (string, error)",
+		"BuildOAuthURL":     "func(string) string",
+		"ExchangeOAuthCode": "func(string, string, string) (string, error)",
+	}
+	actualFuncs := map[string]any{
+		"NewEngine":         NewEngine,
+		"DecryptBundle":     DecryptBundle,
+		"BuildOAuthURL":     BuildOAuthURL,
+		"ExchangeOAuthCode": ExchangeOAuthCode,
+	}
+	for name, want := range expectedFuncs {
+		got := reflect.TypeOf(actualFuncs[name]).String()
+		if got != want {
+			t.Errorf("func %s signature = %q, want %q", name, got, want)
+		}
+	}
+	expectedMethods := map[string]string{
+		"StartStandby":             "func(*mobile.Engine) error",
+		"Stop":                     "func(*mobile.Engine) error",
+		"WakeNow":                  "func(*mobile.Engine) error",
+		"SleepNow":                 "func(*mobile.Engine) error",
+		"NotifyNetworkChanged":     "func(*mobile.Engine)",
+		"NotifyScreenState":        "func(*mobile.Engine, bool)",
+		"UpdateIdleTimeoutSeconds": "func(*mobile.Engine, int32)",
+		"GetStatusJSON":            "func(*mobile.Engine) string",
+	}
+	enginePtrType := reflect.TypeOf((*Engine)(nil))
+	for name, want := range expectedMethods {
+		m, ok := enginePtrType.MethodByName(name)
+		if !ok {
+			t.Errorf("Engine missing method %s", name)
+			continue
+		}
+		if got := m.Type.String(); got != want {
+			t.Errorf("Engine.%s signature = %q, want %q", name, got, want)
+		}
+	}
+
+	// 2. AST scan: ensure no unexpected exported declarations in non-test files.
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	dir := filepath.Dir(thisFile)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read package dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	parsedExportedFuncs := map[string]bool{}
+	parsedExportedMethods := map[string]bool{}
+	parsedExportedTypes := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if !d.Name.IsExported() {
+					continue
+				}
+				if d.Recv == nil {
+					parsedExportedFuncs[d.Name.Name] = true
+				} else {
+					recv := d.Recv.List[0].Type
+					if star, ok := recv.(*ast.StarExpr); ok {
+						recv = star.X
+					}
+					ident, ok := recv.(*ast.Ident)
+					if !ok || ident.Name != "Engine" {
+						t.Errorf("exported method %s on unexpected receiver: %T", d.Name.Name, recv)
+					}
+					parsedExportedMethods[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if s.Name.IsExported() {
+							parsedExportedTypes[s.Name.Name] = true
+						}
+					case *ast.ValueSpec:
+						for _, ident := range s.Names {
+							if ident.IsExported() {
+								t.Errorf("unexpected exported %s %s", d.Tok, ident.Name)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	checkExactSet := func(kind string, got map[string]bool, want map[string]string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Errorf("%s exported set = %v, want exactly %d entries", kind, got, len(want))
+		}
+		for name := range want {
+			if !got[name] {
+				t.Errorf("missing exported %s %s", kind, name)
+			}
+		}
+		for name := range got {
+			if _, ok := want[name]; !ok {
+				t.Errorf("unexpected exported %s %s (not gomobile contract)", kind, name)
+			}
+		}
+	}
+	checkExactSet("function", parsedExportedFuncs, expectedFuncs)
+	checkExactSet("method", parsedExportedMethods, expectedMethods)
+	checkExactSet("type", parsedExportedTypes, map[string]string{"Engine": "", "StatusListener": ""})
+
+	// 3. Reflection validation of gomobile-supported types.
+	errorType := reflect.TypeOf((*error)(nil)).Elem()
+	mobilePkgPath := reflect.TypeOf(Engine{}).PkgPath()
+	statusListenerType := reflect.TypeOf((*StatusListener)(nil)).Elem()
+
+	var validateType func(rt reflect.Type, allowError bool, context string) error
+	validateType = func(rt reflect.Type, allowError bool, context string) error {
+		if rt == errorType {
+			if allowError {
+				return nil
+			}
+			return fmt.Errorf("%s: error type not allowed here", context)
+		}
+		if rt.Kind() == reflect.Interface && rt.Name() == "StatusListener" && rt.PkgPath() == mobilePkgPath {
+			return nil
+		}
+		if rt.Kind() == reflect.Ptr {
+			if rt.Elem().Kind() != reflect.Struct || rt.Elem().Name() != "Engine" || rt.Elem().PkgPath() != mobilePkgPath {
+				return fmt.Errorf("%s: unsupported pointer type %s", context, rt)
+			}
+			return nil
+		}
+		if rt.PkgPath() != "" && rt.PkgPath() != mobilePkgPath {
+			return fmt.Errorf("%s: unsupported foreign named type %s", context, rt)
+		}
+		switch rt.Kind() {
+		case reflect.String, reflect.Bool, reflect.Int32, reflect.Int64, reflect.Float64:
+			return nil
+		case reflect.Slice:
+			if rt.Elem().Kind() != reflect.Uint8 {
+				return fmt.Errorf("%s: unsupported slice type %s (only []byte allowed)", context, rt)
+			}
+			return nil
+		default:
+			return fmt.Errorf("%s: unsupported type %s (kind %s)", context, rt, rt.Kind())
+		}
+	}
+	validateFunc := func(ft reflect.Type, isMethod bool, context string) error {
+		if ft.Kind() != reflect.Func {
+			return fmt.Errorf("%s: not a func", context)
+		}
+		if ft.IsVariadic() {
+			return fmt.Errorf("%s: variadic funcs are not supported by gomobile", context)
+		}
+		start := 0
+		if isMethod {
+			start = 1 // reflect method type includes the receiver.
+			if ft.In(0).Kind() != reflect.Ptr || ft.In(0).Elem().Name() != "Engine" {
+				return fmt.Errorf("%s: unexpected receiver type %s", context, ft.In(0))
+			}
+		}
+		for i := start; i < ft.NumIn(); i++ {
+			if err := validateType(ft.In(i), false, fmt.Sprintf("%s param %d", context, i-start)); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < ft.NumOut(); i++ {
+			out := ft.Out(i)
+			if out == errorType {
+				if i != ft.NumOut()-1 {
+					return fmt.Errorf("%s: error must be the final return value", context)
+				}
+				continue
+			}
+			if err := validateType(out, false, fmt.Sprintf("%s result %d", context, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	for name, fn := range actualFuncs {
+		if err := validateFunc(reflect.TypeOf(fn), false, "func "+name); err != nil {
+			t.Error(err)
+		}
+	}
+	engineType := reflect.TypeOf(Engine{})
+	for i := 0; i < engineType.NumField(); i++ {
+		field := engineType.Field(i)
+		if field.PkgPath != "" {
+			continue // unexported fields are invisible to gomobile
+		}
+		if err := validateType(field.Type, false, "Engine."+field.Name); err != nil {
+			t.Error(err)
+		}
+	}
+	for name := range expectedMethods {
+		m, ok := enginePtrType.MethodByName(name)
+		if !ok {
+			continue
+		}
+		if err := validateFunc(m.Type, true, "Engine."+name); err != nil {
+			t.Error(err)
+		}
+	}
+	// Exported interface must itself be gomobile-compatible.
+	if statusListenerType.Kind() != reflect.Interface {
+		t.Fatalf("StatusListener is %s, want interface", statusListenerType.Kind())
+	}
+	if statusListenerType.NumMethod() != 1 {
+		t.Fatalf("StatusListener has %d methods, want 1", statusListenerType.NumMethod())
+	}
+	method, ok := statusListenerType.MethodByName("OnStatusChanged")
+	if !ok {
+		t.Fatal("StatusListener missing OnStatusChanged")
+	}
+	if got := method.Type.String(); got != "func(string)" {
+		t.Fatalf("StatusListener.OnStatusChanged signature = %q, want func(string)", got)
+	}
+	if err := validateFunc(method.Type, false, "StatusListener.OnStatusChanged"); err != nil {
+		t.Error(err)
+	}
+	// Engine may not expose fields other than supported types (and currently none).
+	if engineType.NumField() != 1 {
+		t.Errorf("Engine has %d fields, expected 1 unexported inner field", engineType.NumField())
+	}
+	if err := errors.New("sanity"); err == nil {
+		t.Fatal("unreachable sanity check")
+	}
+}

@@ -1,0 +1,189 @@
+// Package mobile exposes the colab-tunnel engine and bundle/OAuth helpers to
+// Android via gomobile bind.
+//
+// Every exported symbol uses only gomobile-supported types: string, bool,
+// int32, int64, []byte, error, simple exported structs and simple exported
+// interfaces.
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
+	"github.com/lgwacker/colab-tunnel/core/internal/colab"
+	"github.com/lgwacker/colab-tunnel/core/internal/tunnel"
+)
+
+// StatusListener receives every status change as the same JSON payload as
+// Engine.GetStatusJSON.
+type StatusListener interface {
+	OnStatusChanged(statusJSON string)
+}
+
+// Engine is the Android-facing wrapper around tunnel.Engine.
+type Engine struct {
+	inner *tunnel.Engine
+}
+
+// Test seams for ExchangeOAuthCode; unexported so gomobile never exposes them.
+var (
+	exchangeHTTPClient = http.DefaultClient
+	exchangeTokenURI   = colab.DefaultTokenURI
+)
+
+// NewEngine parses the decrypted bundle payload JSON, creates the engine and
+// forwards status snapshots to listener. The engine starts in STOPPED.
+func NewEngine(configJSON string, stateDir string, listener StatusListener) (*Engine, error) {
+	if strings.TrimSpace(configJSON) == "" {
+		return nil, errors.New("configuração vazia")
+	}
+	if strings.TrimSpace(stateDir) == "" {
+		return nil, errors.New("diretório de estado vazio")
+	}
+	var payload bundle.Payload
+	if err := json.Unmarshal([]byte(configJSON), &payload); err != nil {
+		return nil, fmt.Errorf("configuração inválida: %w", err)
+	}
+	if err := payload.Validate(); err != nil {
+		return nil, err
+	}
+	opts := tunnel.Options{}
+	if listener != nil {
+		opts.OnStatus = func(status tunnel.Status) {
+			data, err := json.Marshal(status)
+			if err != nil {
+				return
+			}
+			listener.OnStatusChanged(string(data))
+		}
+	}
+	inner, err := tunnel.NewEngine(&payload, stateDir, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Engine{inner: inner}, nil
+}
+
+// StartStandby binds the local 127.0.0.1 listeners and enters STANDBY without
+// opening SSH.
+func (e *Engine) StartStandby() error {
+	if e == nil || e.inner == nil {
+		return errors.New("engine não inicializada")
+	}
+	return e.inner.StartStandby()
+}
+
+// Stop tears down listeners, SSH and goroutines.
+func (e *Engine) Stop() error {
+	if e == nil || e.inner == nil {
+		return nil
+	}
+	return e.inner.Stop()
+}
+
+// WakeNow forces an immediate connection attempt.
+func (e *Engine) WakeNow() error {
+	if e == nil || e.inner == nil {
+		return errors.New("engine não inicializada")
+	}
+	return e.inner.WakeNow()
+}
+
+// SleepNow cleanly closes SSH while keeping local listeners open.
+func (e *Engine) SleepNow() error {
+	if e == nil || e.inner == nil {
+		return nil
+	}
+	return e.inner.SleepNow()
+}
+
+// NotifyNetworkChanged triggers a background reconnect when connected or
+// connecting; it is a no-op in STANDBY.
+func (e *Engine) NotifyNetworkChanged() {
+	if e == nil || e.inner == nil {
+		return
+	}
+	e.inner.NotifyNetworkChanged()
+}
+
+// NotifyScreenState records whether the Android screen is on.
+func (e *Engine) NotifyScreenState(screenOn bool) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	e.inner.NotifyScreenState(screenOn)
+}
+
+// UpdateIdleTimeoutSeconds changes the idle timeout at runtime.
+func (e *Engine) UpdateIdleTimeoutSeconds(seconds int32) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	s := int(seconds)
+	if s < 0 {
+		s = 0
+	}
+	e.inner.UpdateIdleTimeoutSeconds(s)
+}
+
+// GetStatusJSON returns the current status snapshot as JSON.
+func (e *Engine) GetStatusJSON() string {
+	if e == nil || e.inner == nil {
+		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"channels":{},"last_error":""}`
+	}
+	return e.inner.GetStatusJSON()
+}
+
+// DecryptBundle validates and decrypts a ColabTunnelBundleV1 envelope using
+// the bundle passphrase, returning the plaintext payload JSON.
+func DecryptBundle(bundleBytes []byte, passphrase string) (string, error) {
+	payload, err := bundle.Decrypt(bundleBytes, passphrase)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("bundle: codificar payload: %w", err)
+	}
+	return string(data), nil
+}
+
+// BuildOAuthURL builds the Google OAuth2 authorization URL for the colab-cli
+// remote copy-paste flow.
+func BuildOAuthURL(clientID string) string {
+	return colab.BuildOAuthURL(clientID)
+}
+
+// ExchangeOAuthCode exchanges an OAuth authorization code for tokens and
+// returns the token response JSON (access_token, refresh_token, expires_in).
+func ExchangeOAuthCode(clientID string, clientSecret string, code string) (string, error) {
+	trimmedClient := strings.TrimSpace(clientID)
+	trimmedCode := strings.TrimSpace(code)
+	if trimmedClient == "" {
+		return "", errors.New("oauth: client_id é obrigatório")
+	}
+	if trimmedCode == "" {
+		return "", errors.New("oauth: código de autorização é obrigatório")
+	}
+	resp, err := colab.ExchangeAuthCode(
+		context.Background(),
+		exchangeHTTPClient,
+		exchangeTokenURI,
+		trimmedClient,
+		strings.TrimSpace(clientSecret),
+		trimmedCode,
+	)
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return "", fmt.Errorf("oauth: codificar resposta: %w", err)
+	}
+	return string(data), nil
+}

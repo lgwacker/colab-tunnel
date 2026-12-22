@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Colab Tunnel</string>
+    <string name="notification_channel_name">Túnel Colab</string>
+    <string name="notification_channel_description">Status do túnel SSH sob demanda para a VM Colab</string>
+</resources>

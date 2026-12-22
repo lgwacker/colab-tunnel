@@ -1,0 +1,235 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional semantic version (e.g. v0.1.0 or 0.1.0) for release builds'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test-go:
+    name: Test Go core
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Vet Go core
+        working-directory: core
+        run: go vet ./...
+
+      - name: Test Go core with race detector
+        working-directory: core
+        run: go test -race -v ./...
+
+  build-android:
+    name: Build Android APK
+    needs: test-go
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version metadata
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          RAW_VERSION=""
+          if [[ "$REF" == refs/tags/v* ]]; then
+            RAW_VERSION="$REF_NAME"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$INPUT_VERSION" ]]; then
+            RAW_VERSION="$INPUT_VERSION"
+          fi
+
+          if [[ -n "$RAW_VERSION" ]]; then
+            if [[ ! "$RAW_VERSION" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "::error::Invalid version '${RAW_VERSION}': expected vMAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH (e.g. v0.1.0)."
+              exit 1
+            fi
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            if (( 10#$MINOR >= 100 || 10#$PATCH >= 100 )); then
+              echo "::error::Invalid version '${RAW_VERSION}': MINOR and PATCH must be < 100 for a monotonic VERSION_CODE."
+              exit 1
+            fi
+            VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+            VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
+          else
+            VERSION_NAME="0.1.0"
+            VERSION_CODE="1"
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version_name=${VERSION_NAME} version_code=${VERSION_CODE}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Export Android SDK, NDK and Go bin paths
+        run: |
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          echo "ANDROID_HOME=${ANDROID_SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install gomobile and gobind
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+
+      - name: Build gomobile AAR
+        working-directory: core
+        run: |
+          # Keep core/go.mod clean in the repo: only this ephemeral CI checkout gains the bind module.
+          go get golang.org/x/mobile/bind@latest
+          gomobile init
+          mkdir -p ../android/app/libs
+          gomobile bind \
+            -javapkg=dev.lgwacker.colabtunnel \
+            -target=android/arm64,android/arm \
+            -androidapi 29 \
+            -o ../android/app/libs/colabtunnel.aar \
+            ./mobile
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Run Android unit tests and assemble debug APK
+        run: gradle -p android testDebugUnitTest assembleDebug
+
+      - name: Probe release signing secrets
+        id: signing
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assemble signed release APK
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/release.keystore"
+          chmod 600 "${{ runner.temp }}/release.keystore"
+          export ANDROID_KEYSTORE_PATH="${{ runner.temp }}/release.keystore"
+          gradle -p android -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE" assembleRelease
+
+          APK_DIR="android/app/build/outputs/apk/release"
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in ${APK_DIR}, found ${#APKS[@]}."
+            exit 1
+          fi
+
+          ASSET_NAME="colabtunnel-v${VERSION_NAME}-release.apk"
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp "${APKS[0]}" "release-assets/${ASSET_NAME}"
+          (cd release-assets && sha256sum "colabtunnel-v${VERSION_NAME}-release.apk" > SHA256SUMS.txt)
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -l release-assets
+
+      - name: Remove decoded release keystore
+        if: ${{ always() && steps.signing.outputs.enabled == 'true' }}
+        run: rm -f "${{ runner.temp }}/release.keystore"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: colabtunnel-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Upload release APK
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: colabtunnel-release-apk
+          path: |
+            release-assets/colabtunnel-v*-release.apk
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Verify signed release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          SIGNED_RELEASE: ${{ steps.signing.outputs.enabled }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          if [ "$SIGNED_RELEASE" != "true" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} requires Android release signing secrets (ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASS, ANDROID_KEY_ALIAS, ANDROID_KEY_PASS). Refusing to publish a GitHub Release without a signed APK and SHA256SUMS.txt."
+            exit 1
+          fi
+          APK="release-assets/colabtunnel-v${VERSION_NAME}-release.apk"
+          if [ ! -f "$APK" ] || [ ! -f "release-assets/SHA256SUMS.txt" ]; then
+            echo "::error::Missing release assets: expected ${APK} and release-assets/SHA256SUMS.txt."
+            exit 1
+          fi
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -l release-assets
+
+      - name: Attach release assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/colabtunnel-v*-release.apk
+            release-assets/SHA256SUMS.txt
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

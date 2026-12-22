@@ -1,0 +1,18 @@
+# Build outputs & caches (never commit)
+*.aar
+*.apk
+*.aab
+*.keystore
+*.jks
+*.ctbundle
+local.properties
+android/build/
+android/app/build/
+android/.gradle/
+android/.idea/
+android/*.iml
+android/app/libs/*.aar
+android/app/libs/*.jar
+core/bin/
+.DS_Store
+*.swp

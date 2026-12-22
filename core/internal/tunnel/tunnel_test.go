@@ -1,0 +1,2347 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
+	"github.com/lgwacker/colab-tunnel/core/internal/colab"
+	"github.com/lgwacker/colab-tunnel/core/internal/r2crypt"
+	"github.com/lgwacker/colab-tunnel/core/internal/sshclient"
+)
+
+// ---------------------------------------------------------------------------
+// Key / SSH server / echo test infrastructure
+// ---------------------------------------------------------------------------
+
+type testKeyPair struct {
+	signer     ssh.Signer
+	privatePEM string
+	publicKey  string
+}
+
+func newTestKeyPair(t *testing.T) testKeyPair {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		t.Fatalf("marshal private key: %v", err)
+	}
+	signer, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatalf("new signer: %v", err)
+	}
+	return testKeyPair{
+		signer:     signer,
+		privatePEM: string(pem.EncodeToMemory(block)),
+		publicKey:  strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))),
+	}
+}
+
+type forwardReqPayload struct {
+	Addr string
+	Port uint32
+}
+
+type directTCPIPPayload struct {
+	Host       string
+	Port       uint32
+	OriginHost string
+	OriginPort uint32
+}
+
+type forwardedTCPPayload struct {
+	Addr       string
+	Port       uint32
+	OriginAddr string
+	OriginPort uint32
+}
+
+type testSSHServer struct {
+	addr          string
+	ln            net.Listener
+	clientAuthKey ssh.PublicKey
+
+	mu              sync.Mutex
+	hostSigner      ssh.Signer
+	conns           map[ssh.Conn]struct{}
+	forwardLns      map[string]net.Listener
+	lastForwardAddr string
+	directCalls     int
+
+	wg        sync.WaitGroup
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func startTestSSHServer(t *testing.T, clientKey ssh.PublicKey) *testSSHServer {
+	t.Helper()
+	hostKP := newTestKeyPair(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen test ssh server: %v", err)
+	}
+	s := &testSSHServer{
+		addr:          ln.Addr().String(),
+		ln:            ln,
+		clientAuthKey: clientKey,
+		hostSigner:    hostKP.signer,
+		conns:         make(map[ssh.Conn]struct{}),
+		forwardLns:    make(map[string]net.Listener),
+		closed:        make(chan struct{}),
+	}
+	s.wg.Add(1)
+	go s.acceptLoop()
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *testSSHServer) HostPublicKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(s.hostSigner.PublicKey())))
+}
+
+func (s *testSSHServer) RotateHostKey(t *testing.T) {
+	t.Helper()
+	kp := newTestKeyPair(t)
+	s.mu.Lock()
+	s.hostSigner = kp.signer
+	s.mu.Unlock()
+}
+
+func (s *testSSHServer) ForwardAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastForwardAddr
+}
+
+func (s *testSSHServer) DirectCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.directCalls
+}
+
+func (s *testSSHServer) DropConnections() {
+	s.mu.Lock()
+	conns := make([]ssh.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *testSSHServer) Close() {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		_ = s.ln.Close()
+		s.mu.Lock()
+		conns := make([]ssh.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		lns := make([]net.Listener, 0, len(s.forwardLns))
+		for _, ln := range s.forwardLns {
+			lns = append(lns, ln)
+		}
+		s.forwardLns = make(map[string]net.Listener)
+		s.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+		s.wg.Wait()
+	})
+}
+
+func (s *testSSHServer) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		nc, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handleConn(nc)
+		}()
+	}
+}
+
+func (s *testSSHServer) handleConn(nc net.Conn) {
+	defer nc.Close()
+	s.mu.Lock()
+	hostSigner := s.hostSigner
+	s.mu.Unlock()
+
+	cfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
+			if s.clientAuthKey != nil && bytes.Equal(pub.Marshal(), s.clientAuthKey.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized public key")
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	sconn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.conns[sconn] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, sconn)
+		s.mu.Unlock()
+		_ = sconn.Close()
+	}()
+
+	chDone := make(chan struct{})
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer close(chDone)
+		s.handleChannels(chans)
+	}()
+	s.handleGlobalRequests(sconn, reqs)
+	_ = sconn.Close()
+	<-chDone
+}
+
+func (s *testSSHServer) handleChannels(chans <-chan ssh.NewChannel) {
+	for newCh := range chans {
+		switch newCh.ChannelType() {
+		case "direct-tcpip":
+			var p directTCPIPPayload
+			if err := ssh.Unmarshal(newCh.ExtraData(), &p); err != nil {
+				_ = newCh.Reject(ssh.ConnectionFailed, "bad direct-tcpip payload")
+				continue
+			}
+			s.mu.Lock()
+			s.directCalls++
+			s.mu.Unlock()
+			target := net.JoinHostPort(p.Host, strconv.Itoa(int(p.Port)))
+			up, err := net.DialTimeout("tcp", target, 5*time.Second)
+			if err != nil {
+				_ = newCh.Reject(ssh.ConnectionFailed, err.Error())
+				continue
+			}
+			ch, chReqs, err := newCh.Accept()
+			if err != nil {
+				_ = up.Close()
+				continue
+			}
+			go ssh.DiscardRequests(chReqs)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				relayTwo(up, ch)
+			}()
+		default:
+			_ = newCh.Reject(ssh.UnknownChannelType, "unsupported channel")
+		}
+	}
+}
+
+func (s *testSSHServer) handleGlobalRequests(sconn *ssh.ServerConn, reqs <-chan *ssh.Request) {
+	var mu sync.Mutex
+	var bound []net.Listener
+	defer func() {
+		mu.Lock()
+		for _, ln := range bound {
+			_ = ln.Close()
+		}
+		mu.Unlock()
+	}()
+	for req := range reqs {
+		switch req.Type {
+		case "tcpip-forward":
+			var p forwardReqPayload
+			if err := ssh.Unmarshal(req.Payload, &p); err != nil {
+				if req.WantReply {
+					_ = req.Reply(false, nil)
+				}
+				continue
+			}
+			// The harness binds an ephemeral loopback port and serves it as
+			// the VM-side listener; the client address/port stay the requested
+			// ones so x/crypto/ssh's forward table matches the forwarded-tcpip
+			// channel.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				if req.WantReply {
+					_ = req.Reply(false, nil)
+				}
+				continue
+			}
+			actualPort := uint32(ln.Addr().(*net.TCPAddr).Port)
+			key := net.JoinHostPort(p.Addr, strconv.Itoa(int(p.Port)))
+			s.mu.Lock()
+			s.forwardLns[key] = ln
+			s.lastForwardAddr = ln.Addr().String()
+			s.mu.Unlock()
+			mu.Lock()
+			bound = append(bound, ln)
+			mu.Unlock()
+			if req.WantReply {
+				if p.Port == 0 {
+					_ = req.Reply(true, ssh.Marshal(&struct{ Port uint32 }{actualPort}))
+				} else {
+					_ = req.Reply(true, nil)
+				}
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.forwardAcceptLoop(sconn, ln, p)
+			}()
+		case "cancel-tcpip-forward":
+			var p forwardReqPayload
+			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
+				key := net.JoinHostPort(p.Addr, strconv.Itoa(int(p.Port)))
+				s.mu.Lock()
+				ln := s.forwardLns[key]
+				delete(s.forwardLns, key)
+				s.mu.Unlock()
+				if ln != nil {
+					_ = ln.Close()
+				}
+			}
+			if req.WantReply {
+				_ = req.Reply(true, nil)
+			}
+		case "keepalive@openssh.com":
+			if req.WantReply {
+				_ = req.Reply(true, nil)
+			}
+		default:
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}
+}
+
+func (s *testSSHServer) forwardAcceptLoop(sconn *ssh.ServerConn, ln net.Listener, requested forwardReqPayload) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			defer c.Close()
+			originPort := uint32(1)
+			if tcpAddr, ok := c.RemoteAddr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+				originPort = uint32(tcpAddr.Port)
+			}
+			payload := forwardedTCPPayload{
+				Addr:       requested.Addr,
+				Port:       requested.Port,
+				OriginAddr: "127.0.0.1",
+				OriginPort: originPort,
+			}
+			ch, chReqs, err := sconn.OpenChannel("forwarded-tcpip", ssh.Marshal(&payload))
+			if err != nil {
+				return
+			}
+			go ssh.DiscardRequests(chReqs)
+			relayTwo(c, ch)
+		}()
+	}
+}
+
+func relayTwo(a, b io.ReadWriteCloser) {
+	done := make(chan struct{}, 2)
+	copyDir := func(dst, src io.ReadWriteCloser) {
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = dst.Close()
+		}
+		done <- struct{}{}
+	}
+	go copyDir(a, b)
+	go copyDir(b, a)
+	<-done
+	<-done
+	_ = a.Close()
+	_ = b.Close()
+}
+
+type echoServer struct {
+	addr      string
+	ln        net.Listener
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+}
+
+func startEchoServer(t *testing.T) *echoServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo server: %v", err)
+	}
+	e := &echoServer{addr: ln.Addr().String(), ln: ln}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			e.wg.Add(1)
+			go func() {
+				defer e.wg.Done()
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	t.Cleanup(e.Close)
+	return e
+}
+
+func (e *echoServer) Close() {
+	e.closeOnce.Do(func() {
+		_ = e.ln.Close()
+		e.wg.Wait()
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Mock control plane / fake clock / test environment
+// ---------------------------------------------------------------------------
+
+type mockControlPlane struct {
+	mu           sync.Mutex
+	session      *r2crypt.SessionEntry
+	raw          map[string]any
+	sessionErr   error
+	control      *r2crypt.ControlState
+	controlErr   error
+	lease        *r2crypt.LeaseState
+	leaseErr     error
+	sessionCalls int
+	controlCalls int
+	leaseCalls   int
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func (m *mockControlPlane) GetSession(_ context.Context, _ string) (*r2crypt.SessionEntry, map[string]any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sessionCalls++
+	if m.sessionErr != nil {
+		return nil, nil, m.sessionErr
+	}
+	if m.session == nil {
+		return nil, nil, r2crypt.ErrNotFound
+	}
+	cp := *m.session
+	return &cp, cloneAnyMap(m.raw), nil
+}
+
+func (m *mockControlPlane) GetControlState(_ context.Context, _ string) (*r2crypt.ControlState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.controlCalls++
+	if m.controlErr != nil {
+		return nil, m.controlErr
+	}
+	if m.control == nil {
+		return nil, r2crypt.ErrNotFound
+	}
+	cp := *m.control
+	return &cp, nil
+}
+
+func (m *mockControlPlane) GetLease(_ context.Context, _ string) (*r2crypt.LeaseState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.leaseCalls++
+	if m.leaseErr != nil {
+		return nil, m.leaseErr
+	}
+	if m.lease == nil {
+		return nil, r2crypt.ErrNotFound
+	}
+	cp := *m.lease
+	return &cp, nil
+}
+
+func (m *mockControlPlane) setControl(c *r2crypt.ControlState) {
+	m.mu.Lock()
+	m.control = c
+	m.controlErr = nil
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) setLease(l *r2crypt.LeaseState) {
+	m.mu.Lock()
+	m.lease = l
+	m.leaseErr = nil
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) setSession(s *r2crypt.SessionEntry, raw map[string]any) {
+	m.mu.Lock()
+	m.session = s
+	m.raw = raw
+	m.sessionErr = nil
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) updateRaw(key string, value any) {
+	m.mu.Lock()
+	if m.raw == nil {
+		m.raw = make(map[string]any)
+	}
+	m.raw[key] = value
+	m.mu.Unlock()
+}
+
+func (m *mockControlPlane) counts() (session, control, lease int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessionCalls, m.controlCalls, m.leaseCalls
+}
+
+func defaultTestSession(runtimeURL, token string) (*r2crypt.SessionEntry, map[string]any) {
+	sess := &r2crypt.SessionEntry{
+		Name:         "work",
+		URL:          runtimeURL,
+		Token:        token,
+		Endpoint:     "cpu-endpoint-1",
+		Variant:      "default",
+		Accelerator:  "NONE",
+		MachineShape: "cpu",
+		KernelID:     "kernel-1",
+	}
+	raw := map[string]any{
+		"name":             "work",
+		"url":              runtimeURL,
+		"token":            token,
+		"endpoint":         "cpu-endpoint-1",
+		"variant":          "default",
+		"accelerator":      "NONE",
+		"machine_shape":    "cpu",
+		"kernel_id":        "kernel-1",
+		"token_expires_at": 12345.0,
+	}
+	return sess, raw
+}
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{t: time.Unix(1700000000, 0)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type testEnv struct {
+	t      *testing.T
+	cfg    *bundle.Payload
+	opts   Options
+	keys   testKeyPair
+	sshSrv *testSSHServer
+	echo   *echoServer
+	cp     *mockControlPlane
+
+	stateDir string
+	engine   *Engine
+
+	mu             sync.Mutex
+	dialCalls      int
+	dialDelay      time.Duration
+	dialFail       func(attempt int) error
+	lastDialSess   *r2crypt.SessionEntry
+	lastDialToken  string
+	refreshCalls   int
+	refreshErr     error
+	listCalls      int
+	assignments    []colab.Assignment
+	assignmentsErr error
+	cleanupCalls   int
+	cleanupURL     string
+	cleanupToken   string
+	cleanupKernel  string
+	statuses       []Status
+	statusCh       chan Status
+}
+
+// newTestEnv builds a fully wired test environment. tweak(env) runs after the
+// default config/options are prepared and before NewEngine is called.
+func newTestEnv(t *testing.T, tweak func(env *testEnv), clocks ...*fakeClock) *testEnv {
+	t.Helper()
+	keys := newTestKeyPair(t)
+	echo := startEchoServer(t)
+	sshSrv := startTestSSHServer(t, keys.signer.PublicKey())
+	sess, raw := defaultTestSession("http://127.0.0.1:9", "session-token")
+	cp := &mockControlPlane{session: sess, raw: raw}
+
+	echoHost, echoPortStr, err := net.SplitHostPort(echo.addr)
+	if err != nil {
+		t.Fatalf("split echo addr: %v", err)
+	}
+	echoPort, err := strconv.Atoi(echoPortStr)
+	if err != nil {
+		t.Fatalf("parse echo port: %v", err)
+	}
+
+	cfg := &bundle.Payload{
+		Version:          1,
+		SessionName:      "work",
+		SSHPrivateKeyPEM: keys.privatePEM,
+		SSHPublicKey:     keys.publicKey,
+		OAuth: bundle.OAuthConfig{
+			ClientID:     "client-id",
+			ClientSecret: "client-secret",
+			RefreshToken: "refresh-token",
+			TokenURI:     "https://oauth2.example.invalid/token",
+		},
+		R2Crypt: bundle.R2CryptConfig{
+			Endpoint:           "https://r2.example.invalid",
+			Bucket:             "bucket",
+			Prefix:             "prefix",
+			AccessKeyID:        "ak",
+			SecretAccessKey:    "sk",
+			CryptPassword:      "cp",
+			FilenameEncryption: "standard",
+		},
+		Forwards: []bundle.ForwardRule{
+			{Name: "t3", Enabled: true, LocalPort: 0, RemoteHost: echoHost, RemotePort: echoPort},
+			{Name: "opencode", Enabled: true, LocalPort: 0, RemoteHost: echoHost, RemotePort: echoPort},
+		},
+		ReverseSocksPort:   0,
+		IdleTimeoutSeconds: 300,
+	}
+
+	env := &testEnv{
+		t:        t,
+		cfg:      cfg,
+		keys:     keys,
+		sshSrv:   sshSrv,
+		echo:     echo,
+		cp:       cp,
+		stateDir: t.TempDir(),
+		statusCh: make(chan Status, 1024),
+	}
+	env.opts = Options{
+		ControlPlane:           cp,
+		DialSSHTransport:       env.dialTransport,
+		CleanupSSHD:            env.cleanupSSHD,
+		RefreshOAuth:           env.refreshOAuth,
+		ListAssignments:        env.listAssignments,
+		ConflictFastRetryDelay: 5 * time.Millisecond,
+		IdleCheckInterval:      10 * time.Millisecond,
+		KeepAliveInterval:      time.Hour,
+		KeepAliveMaxCount:      2,
+		ListenAddr:             "127.0.0.1",
+		OnStatus:               env.recordStatus,
+	}
+	if len(clocks) > 0 && clocks[0] != nil {
+		clk := clocks[0]
+		env.opts.Now = clk.Now
+	}
+	if tweak != nil {
+		tweak(env)
+	}
+	eng, err := NewEngine(env.cfg, env.stateDir, env.opts)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	env.engine = eng
+	t.Cleanup(func() {
+		_ = eng.Stop()
+	})
+	return env
+}
+
+func (env *testEnv) dialTransport(ctx context.Context, sess *r2crypt.SessionEntry, proxyToken string) (sshclient.Transport, error) {
+	env.mu.Lock()
+	env.dialCalls++
+	attempt := env.dialCalls
+	delay := env.dialDelay
+	failFn := env.dialFail
+	if sess != nil {
+		cp := *sess
+		env.lastDialSess = &cp
+	}
+	env.lastDialToken = proxyToken
+	env.mu.Unlock()
+
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if failFn != nil {
+		if err := failFn(attempt); err != nil {
+			return nil, err
+		}
+	}
+	addr := env.sshSrv.addr
+	return sshclient.TransportFunc{
+		Name: "test-ssh",
+		Fn: func(dialCtx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "tcp", addr)
+		},
+	}, nil
+}
+
+func (env *testEnv) refreshOAuth(_ context.Context) (string, error) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	env.refreshCalls++
+	if env.refreshErr != nil {
+		return "", env.refreshErr
+	}
+	return "test-access-token", nil
+}
+
+func (env *testEnv) listAssignments(_ context.Context, _ string) ([]colab.Assignment, error) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	env.listCalls++
+	if env.assignmentsErr != nil {
+		return nil, env.assignmentsErr
+	}
+	if env.assignments != nil {
+		out := make([]colab.Assignment, len(env.assignments))
+		copy(out, env.assignments)
+		return out, nil
+	}
+	return []colab.Assignment{{
+		Endpoint:    "cpu-endpoint-1",
+		Accelerator: "NONE",
+		Variant:     0,
+	}}, nil
+}
+
+func (env *testEnv) cleanupSSHD(_ context.Context, runtimeURL, proxyToken, kernelID string) (string, error) {
+	env.mu.Lock()
+	env.cleanupCalls++
+	env.cleanupURL = runtimeURL
+	env.cleanupToken = proxyToken
+	env.cleanupKernel = kernelID
+	env.mu.Unlock()
+	return "killed=4242", nil
+}
+
+func (env *testEnv) recordStatus(st Status) {
+	env.mu.Lock()
+	env.statuses = append(env.statuses, st)
+	env.mu.Unlock()
+	select {
+	case env.statusCh <- st:
+	default:
+	}
+}
+
+func (env *testEnv) counts() (dial, refresh, list, cleanup int) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	return env.dialCalls, env.refreshCalls, env.listCalls, env.cleanupCalls
+}
+
+func (env *testEnv) setDialDelay(d time.Duration) {
+	env.mu.Lock()
+	env.dialDelay = d
+	env.mu.Unlock()
+}
+
+func (env *testEnv) lastDial() (*r2crypt.SessionEntry, string) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	if env.lastDialSess == nil {
+		return nil, env.lastDialToken
+	}
+	cp := *env.lastDialSess
+	return &cp, env.lastDialToken
+}
+
+func (env *testEnv) cleanupDetails() (int, string, string, string) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	return env.cleanupCalls, env.cleanupURL, env.cleanupToken, env.cleanupKernel
+}
+
+func (env *testEnv) statusSnapshot() []Status {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	out := make([]Status, len(env.statuses))
+	copy(out, env.statuses)
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Wait / network helpers
+// ---------------------------------------------------------------------------
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func waitForState(t *testing.T, e *Engine, want string, timeout time.Duration) Status {
+	t.Helper()
+	var last Status
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		last = e.GetStatus()
+		if last.State == want {
+			return last
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for state %s; last state=%+v", want, last)
+	return last
+}
+
+func waitForTxRx(t *testing.T, e *Engine, channel string, minTx, minRx int64) {
+	t.Helper()
+	waitForCondition(t, 3*time.Second, "channel byte accounting", func() bool {
+		ch := e.GetStatus().Channels[channel]
+		return ch.TxBytes >= minTx && ch.RxBytes >= minRx
+	})
+}
+
+func localAddr(port int) string {
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
+
+func echoThrough(t *testing.T, addr string, payload []byte) []byte {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("write %s: %v", addr, err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read echo from %s: %v", addr, err)
+	}
+	return got
+}
+
+func waitForwardAddr(t *testing.T, srv *testSSHServer) string {
+	t.Helper()
+	var addr string
+	waitForCondition(t, 3*time.Second, "SSH tcpip-forward listener", func() bool {
+		addr = srv.ForwardAddr()
+		return addr != ""
+	})
+	return addr
+}
+
+// socks5Connect performs the SOCKS5 greeting + CONNECT request and returns the
+// reply code after consuming the bound address.
+func socks5Connect(t *testing.T, conn net.Conn, atyp byte, host string, port uint16) byte {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("socks greeting write: %v", err)
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(conn, method); err != nil {
+		t.Fatalf("socks greeting read: %v", err)
+	}
+	if method[0] != 0x05 || method[1] != 0x00 {
+		t.Fatalf("unexpected method selection: %v", method)
+	}
+	req := []byte{0x05, 0x01, 0x00, atyp}
+	switch atyp {
+	case 0x01:
+		ip4 := net.ParseIP(host).To4()
+		if ip4 == nil {
+			t.Fatalf("bad ipv4 %q", host)
+		}
+		req = append(req, ip4...)
+	case 0x03:
+		if len(host) == 0 || len(host) > 255 {
+			t.Fatalf("bad domain %q", host)
+		}
+		req = append(req, byte(len(host)))
+		req = append(req, host...)
+	default:
+		t.Fatalf("unsupported atyp %d", atyp)
+	}
+	req = append(req, byte(port>>8), byte(port))
+	if _, err := conn.Write(req); err != nil {
+		t.Fatalf("socks connect write: %v", err)
+	}
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(conn, hdr); err != nil {
+		t.Fatalf("socks reply header read: %v", err)
+	}
+	if hdr[0] != 0x05 {
+		t.Fatalf("unexpected socks reply version %d", hdr[0])
+	}
+	switch hdr[3] {
+	case 0x01:
+		buf := make([]byte, 4+2)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("socks reply ipv4 read: %v", err)
+		}
+	case 0x04:
+		buf := make([]byte, 16+2)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("socks reply ipv6 read: %v", err)
+		}
+	case 0x03:
+		lb := make([]byte, 1)
+		if _, err := io.ReadFull(conn, lb); err != nil {
+			t.Fatalf("socks reply domain len: %v", err)
+		}
+		buf := make([]byte, int(lb[0])+2)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("socks reply domain read: %v", err)
+		}
+	default:
+		t.Fatalf("unexpected socks reply atyp %d", hdr[3])
+	}
+	return hdr[1]
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+func TestStandbyBindsLoopbackWithoutSSH(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.Forwards = append(env.cfg.Forwards, bundle.ForwardRule{
+			Name: "disabled", Enabled: false, LocalPort: 49390, RemoteHost: "127.0.0.1", RemotePort: 22,
+		})
+	})
+
+	if got := env.engine.GetStatus(); got.State != StateStopped {
+		t.Fatalf("initial state = %q, want %q", got.State, StateStopped)
+	}
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	st := env.engine.GetStatus()
+	if st.State != StateStandby {
+		t.Fatalf("state after StartStandby = %q, want %q", st.State, StateStandby)
+	}
+	if !st.ScreenOn || st.IdleTimeoutSeconds != 300 || st.SessionName != "work" {
+		t.Fatalf("unexpected status defaults: %+v", st)
+	}
+	if st.Channels["t3"].Port <= 0 || !st.Channels["t3"].Enabled {
+		t.Fatalf("t3 channel not bound: %+v", st.Channels["t3"])
+	}
+	if st.Channels["opencode"].Port <= 0 || !st.Channels["opencode"].Enabled {
+		t.Fatalf("opencode channel not bound: %+v", st.Channels["opencode"])
+	}
+	if st.Channels["disabled"].Enabled || st.Channels["disabled"].Port != 49390 {
+		t.Fatalf("disabled channel unexpected: %+v", st.Channels["disabled"])
+	}
+	if st.Channels["socks5"].Enabled {
+		t.Fatalf("socks5 should be disabled with reverse_socks_port=0: %+v", st.Channels["socks5"])
+	}
+
+	// Verify actual listeners are strictly loopback and match reported ports.
+	env.engine.mu.Lock()
+	for i := range env.engine.forwards {
+		fr := &env.engine.forwards[i]
+		if !fr.rule.Enabled {
+			if fr.ln != nil {
+				t.Fatalf("disabled forward %s has a listener", fr.rule.Name)
+			}
+			continue
+		}
+		if fr.ln == nil {
+			t.Fatalf("enabled forward %s has no listener", fr.rule.Name)
+		}
+		tcpAddr, ok := fr.ln.Addr().(*net.TCPAddr)
+		if !ok || !tcpAddr.IP.IsLoopback() || tcpAddr.IP.String() != "127.0.0.1" {
+			t.Fatalf("forward %s bound to non-loopback addr %v", fr.rule.Name, fr.ln.Addr())
+		}
+		if st.Channels[fr.rule.Name].Port != tcpAddr.Port {
+			t.Fatalf("forward %s status port=%d, actual=%d", fr.rule.Name, st.Channels[fr.rule.Name].Port, tcpAddr.Port)
+		}
+	}
+	env.engine.mu.Unlock()
+
+	// No timers/polling/SSH while in STANDBY.
+	time.Sleep(150 * time.Millisecond)
+	dial, refresh, list, cleanup := env.counts()
+	if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+		t.Fatalf("STANDBY performed network activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+	}
+	sc, cc, lc := env.cp.counts()
+	if sc != 0 || cc != 0 || lc != 0 {
+		t.Fatalf("STANDBY hit control plane: session=%d control=%d lease=%d", sc, cc, lc)
+	}
+	if got := env.engine.GetStatus().State; got != StateStandby {
+		t.Fatalf("state drifted in STANDBY: %q", got)
+	}
+
+	// StartStandby is idempotent.
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("second StartStandby: %v", err)
+	}
+}
+
+func TestListenAddrStrictlyLoopback(t *testing.T) {
+	keys := newTestKeyPair(t)
+	sess, raw := defaultTestSession("http://127.0.0.1:9", "token")
+	_ = sess
+	cfg := &bundle.Payload{
+		Version:          1,
+		SessionName:      "work",
+		SSHPrivateKeyPEM: keys.privatePEM,
+		SSHPublicKey:     keys.publicKey,
+		OAuth:            bundle.OAuthConfig{ClientID: "c", RefreshToken: "r"},
+		R2Crypt:          bundle.R2CryptConfig{Endpoint: "https://e.invalid", Bucket: "b", AccessKeyID: "a", SecretAccessKey: "s", CryptPassword: "p"},
+		Forwards:         []bundle.ForwardRule{{Name: "t3", Enabled: true, LocalPort: 49378, RemoteHost: "127.0.0.1", RemotePort: 22}},
+	}
+	cp := &mockControlPlane{session: sess, raw: raw}
+	bad := []string{"0.0.0.0", "0.0.0.0:0", "192.168.0.10", "::", "127.0.0.1:49378", ":49378", "example.com"}
+	for _, addr := range bad {
+		if _, err := NewEngine(cfg, t.TempDir(), Options{ControlPlane: cp, ListenAddr: addr}); err == nil {
+			t.Errorf("ListenAddr %q accepted, want error", addr)
+		}
+	}
+	for _, addr := range []string{"", "127.0.0.1", "localhost", "::1", "127.0.0.1:0", ":0"} {
+		if _, err := NewEngine(cfg, t.TempDir(), Options{ControlPlane: cp, ListenAddr: addr}); err != nil {
+			t.Errorf("ListenAddr %q rejected: %v", addr, err)
+		}
+	}
+	if _, err := NewEngine(nil, t.TempDir(), Options{}); err == nil {
+		t.Error("nil config accepted")
+	}
+	if _, err := NewEngine(cfg, "", Options{ControlPlane: cp}); err == nil {
+		t.Error("empty stateDir accepted")
+	}
+}
+
+func TestSocketActivationSingleflightAndByteAccounting(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.dialDelay = 120 * time.Millisecond
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	st := env.engine.GetStatus()
+	t3Port := st.Channels["t3"].Port
+	opencodePort := st.Channels["opencode"].Port
+
+	const clients = 6
+	payloads := make([][]byte, clients)
+	for i := range payloads {
+		payloads[i] = []byte(fmt.Sprintf("client-%d:%s", i, strings.Repeat("x", 100+i)))
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", localAddr(t3Port), 2*time.Second)
+			if err != nil {
+				errCh <- fmt.Errorf("dial: %w", err)
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			if _, err := conn.Write(payloads[i]); err != nil {
+				errCh <- fmt.Errorf("write: %w", err)
+				return
+			}
+			got := make([]byte, len(payloads[i]))
+			if _, err := io.ReadFull(conn, got); err != nil {
+				errCh <- fmt.Errorf("read: %w", err)
+				return
+			}
+			if !bytes.Equal(got, payloads[i]) {
+				errCh <- fmt.Errorf("echo mismatch: got %q want %q", got, payloads[i])
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent client failed: %v", err)
+	}
+
+	dial, refresh, list, _ := env.counts()
+	if dial != 1 {
+		t.Fatalf("SSH dial calls = %d, want 1 (singleflight)", dial)
+	}
+	if refresh != 1 || list != 1 {
+		t.Fatalf("oauth/assignments calls = %d/%d, want 1/1", refresh, list)
+	}
+
+	var total int64
+	for _, p := range payloads {
+		total += int64(len(p))
+	}
+	waitForCondition(t, 5*time.Second, "t3 channel accounting", func() bool {
+		s := env.engine.GetStatus()
+		ch := s.Channels["t3"]
+		return s.State == StateConnected && ch.Active == 0 && ch.TxBytes == total && ch.RxBytes == total && s.ActiveConnections == 0
+	})
+	final := env.engine.GetStatus()
+	if final.ConnectedSinceUnix == 0 || final.LastActivityUnix == 0 {
+		t.Fatalf("connected_since/last_activity not set: %+v", final)
+	}
+	if final.Channels["opencode"].TxBytes != 0 || final.Channels["opencode"].RxBytes != 0 {
+		t.Fatalf("opencode should have zero bytes before use: %+v", final.Channels["opencode"])
+	}
+
+	// Using the second local listener reuses the live SSH connection.
+	opencodePayload := []byte("opencode-channel-payload")
+	if got := echoThrough(t, localAddr(opencodePort), opencodePayload); !bytes.Equal(got, opencodePayload) {
+		t.Fatalf("opencode echo mismatch")
+	}
+	waitForCondition(t, 5*time.Second, "opencode channel accounting", func() bool {
+		ch := env.engine.GetStatus().Channels["opencode"]
+		n := int64(len(opencodePayload))
+		return ch.Active == 0 && ch.TxBytes == n && ch.RxBytes == n
+	})
+	if dial, _, _, _ := env.counts(); dial != 1 {
+		t.Fatalf("SSH dial calls = %d after opencode reuse, want 1", dial)
+	}
+}
+
+func TestControlPlaneVMStoppedAndRecycling(t *testing.T) {
+	t.Run("control_stopped_blocks_connect", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		env.cp.setControl(&r2crypt.ControlState{Status: "stopped", TS: 1700000000})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with control.json stopped")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped {
+			t.Fatalf("state = %q, want %q", st.State, StateVMStopped)
+		}
+		if st.Detail != "VM parada intencionalmente (control.json)" {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		if st.LastError != "" {
+			t.Fatalf("last_error = %q, want empty", st.LastError)
+		}
+		dial, refresh, list, _ := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 {
+			t.Fatalf("blocked connect performed network work: dial=%d refresh=%d list=%d", dial, refresh, list)
+		}
+		_, cc, lc := env.cp.counts()
+		if cc != 1 || lc != 0 {
+			t.Fatalf("control/lease calls = %d/%d, want 1/0 (step A short-circuits)", cc, lc)
+		}
+
+		// Socket activation into VM_STOPPED also must not dial SSH.
+		t3Port := st.Channels["t3"].Port
+		conn, err := net.DialTimeout("tcp", localAddr(t3Port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial local listener: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err == nil {
+			t.Fatal("expected local connection closed while VM_STOPPED")
+		}
+		_ = conn.Close()
+		if dial, _, _, _ := env.counts(); dial != 0 {
+			t.Fatalf("VM_STOPPED dialed SSH: %d", dial)
+		}
+		waitForState(t, env.engine, StateVMStopped, time.Second)
+
+		// After control.json is cleared the next wake connects normally.
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: 1700000001})
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after running: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls = %d, want 1", dial)
+		}
+	})
+
+	t.Run("active_lease_blocks_connect", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		env.cp.setLease(&r2crypt.LeaseState{
+			Owner:     "github-actions",
+			RunID:     "run-42",
+			Op:        "recycle",
+			ExpiresTS: float64(clk.Now().Unix() + 600),
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with active lease")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMRecycling {
+			t.Fatalf("state = %q, want %q", st.State, StateVMRecycling)
+		}
+		if st.Detail != "VM em reciclagem por github-actions" {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		dial, refresh, list, _ := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 {
+			t.Fatalf("recycling connect performed network work: dial=%d refresh=%d list=%d", dial, refresh, list)
+		}
+
+		// expires_ts == now is NOT active (strictly greater required).
+		env.cp.setLease(&r2crypt.LeaseState{Owner: "github-actions", ExpiresTS: float64(clk.Now().Unix())})
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow with expires_ts == now: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls = %d, want 1", dial)
+		}
+	})
+}
+
+func TestAssignmentsEnforceCPUOnly(t *testing.T) {
+	t.Run("only_gpu_assignment_fails_closed", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{{
+				Endpoint:    "cpu-endpoint-1",
+				Accelerator: "T4",
+				Variant:     1,
+			}}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with GPU assignment")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		if !strings.Contains(strings.ToLower(st.LastError), "cpu-only") {
+			t.Fatalf("last_error = %q, want CPU-only policy error", st.LastError)
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1", dial, refresh, list)
+		}
+	})
+
+	t.Run("no_assignments_fails_closed", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with no CPU assignment")
+		}
+		if st := env.engine.GetStatus(); st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		if dial, _, _, _ := env.counts(); dial != 0 {
+			t.Fatalf("dial calls = %d, want 0", dial)
+		}
+	})
+
+	t.Run("preferred_endpoint_is_gpu_while_other_cpu_exists", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{
+				{Endpoint: "cpu-endpoint-1", Accelerator: "A100", Variant: 1},
+				{Endpoint: "cpu-endpoint-2", Accelerator: "NONE", Variant: 0},
+			}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded for GPU preferred endpoint")
+		}
+		if st := env.engine.GetStatus(); st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		if dial, _, _, _ := env.counts(); dial != 0 {
+			t.Fatalf("dial calls = %d, want 0", dial)
+		}
+	})
+}
+
+func TestFreshRuntimeProxyInfoIsUsed(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.assignments = []colab.Assignment{{
+			Endpoint:    "cpu-endpoint-1",
+			Accelerator: "NONE",
+			Variant:     0,
+			RuntimeProxyInfo: colab.RuntimeProxyInfo{
+				Token: "fresh-proxy-token",
+				URL:   "http://fresh-runtime.example:8080",
+			},
+		}}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	sess, token := env.lastDial()
+	if sess == nil {
+		t.Fatal("dial transport never received a session")
+	}
+	if sess.URL != "http://fresh-runtime.example:8080" {
+		t.Fatalf("runtime URL = %q, want fresh RuntimeProxyInfo URL", sess.URL)
+	}
+	if token != "fresh-proxy-token" || sess.Token != "fresh-proxy-token" {
+		t.Fatalf("token = %q / %q, want fresh-proxy-token", token, sess.Token)
+	}
+}
+
+func TestReverseSOCKS5OverSSH(t *testing.T) {
+	clk := newFakeClock()
+	var dialMu sync.Mutex
+	var dialedTargets []string
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.ReverseSocksPort = 49379
+		env.opts.Now = clk.Now
+		env.opts.SocksOptions.LookupIP = func(_ context.Context, _, host string) ([]net.IP, error) {
+			switch host {
+			case "example.com":
+				return []net.IP{net.ParseIP("93.184.216.34")}, nil
+			case "internal.example":
+				return []net.IP{net.ParseIP("10.0.0.5")}, nil
+			default:
+				return nil, fmt.Errorf("unexpected lookup %q", host)
+			}
+		}
+		env.opts.SocksOptions.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialMu.Lock()
+			dialedTargets = append(dialedTargets, addr)
+			dialMu.Unlock()
+			var d net.Dialer
+			return d.DialContext(ctx, network, env.echo.addr)
+		}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+
+	st := env.engine.GetStatus()
+	if !st.Channels["socks5"].Enabled || st.Channels["socks5"].Port != 49379 {
+		t.Fatalf("socks5 channel status = %+v", st.Channels["socks5"])
+	}
+
+	// Public domain target -> allowed and relayed through SSH -R.
+	conn, err := net.DialTimeout("tcp", vmForwardAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial VM forward listener: %v", err)
+	}
+	rep := socks5Connect(t, conn, 0x03, "example.com", 80)
+	if rep != 0x00 {
+		t.Fatalf("public SOCKS CONNECT rep = 0x%02x, want 0x00", rep)
+	}
+	payload := []byte("hello through reverse socks")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("socks write: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("socks read echo: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("socks echo = %q, want %q", got, payload)
+	}
+	_ = conn.Close()
+
+	waitForCondition(t, 5*time.Second, "socks5 byte accounting", func() bool {
+		ch := env.engine.GetStatus().Channels["socks5"]
+		n := int64(len(payload))
+		return ch.Active == 0 && ch.TxBytes == n && ch.RxBytes == n
+	})
+	dialMu.Lock()
+	if len(dialedTargets) != 1 || dialedTargets[0] != "93.184.216.34:80" {
+		t.Fatalf("socks dial targets = %v, want [93.184.216.34:80]", dialedTargets)
+	}
+	dialMu.Unlock()
+	if st := env.engine.GetStatus(); st.LastActivityUnix != clk.Now().Unix() {
+		t.Fatalf("last_activity_unix = %d, want %d after socks bytes", st.LastActivityUnix, clk.Now().Unix())
+	}
+
+	// Private IPv4 target -> rejected with 0x02.
+	blockedConn, err := net.DialTimeout("tcp", vmForwardAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial VM forward listener (blocked): %v", err)
+	}
+	if rep := socks5Connect(t, blockedConn, 0x01, "127.0.0.1", 80); rep != 0x02 {
+		t.Fatalf("private IPv4 SOCKS rep = 0x%02x, want 0x02", rep)
+	}
+	_ = blockedConn.Close()
+
+	// Domain resolving to a private IP -> rejected with 0x02.
+	blockedDomainConn, err := net.DialTimeout("tcp", vmForwardAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial VM forward listener (blocked domain): %v", err)
+	}
+	if rep := socks5Connect(t, blockedDomainConn, 0x03, "internal.example", 443); rep != 0x02 {
+		t.Fatalf("private domain SOCKS rep = 0x%02x, want 0x02", rep)
+	}
+	_ = blockedDomainConn.Close()
+
+	dialMu.Lock()
+	if len(dialedTargets) != 1 {
+		t.Fatalf("blocked targets reached dialer: %v", dialedTargets)
+	}
+	dialMu.Unlock()
+}
+
+func TestSmartIdleSleepAndRewake(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.IdleTimeoutSeconds = 300
+	}, clk)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	// Screen on: stays connected past idle timeout.
+	clk.Advance(600 * time.Second)
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state with screen on after timeout = %q, want CONNECTED", st.State)
+	}
+	if st := env.engine.GetStatus(); st.IdleRemainingSeconds != 0 {
+		t.Fatalf("idle_remaining_seconds = %d, want 0 when elapsed > timeout", st.IdleRemainingSeconds)
+	}
+	if dial, _, _, _ := env.counts(); dial != 1 {
+		t.Fatalf("dial calls = %d, want 1", dial)
+	}
+
+	// Screen off with no bytes for >= idleTimeout -> clean sleep to STANDBY.
+	env.engine.NotifyScreenState(false)
+	st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+	if st.ScreenOn {
+		t.Fatal("status.ScreenOn = true after NotifyScreenState(false)")
+	}
+	if st.ConnectedSinceUnix != 0 {
+		t.Fatalf("connected_since_unix = %d after idle sleep", st.ConnectedSinceUnix)
+	}
+	if dial, _, _, _ := env.counts(); dial != 1 {
+		t.Fatalf("idle sleep dialed SSH again: %d", dial)
+	}
+
+	// Local listeners stay open; next TCP request re-wakes SSH transparently.
+	var t3Bytes int64
+	reWakePayload := []byte("rewake-after-idle-sleep")
+	if got := echoThrough(t, t3Addr, reWakePayload); !bytes.Equal(got, reWakePayload) {
+		t.Fatalf("rewake echo mismatch: %q", got)
+	}
+	t3Bytes += int64(len(reWakePayload))
+	waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	if dial, _, _, _ := env.counts(); dial != 2 {
+		t.Fatalf("dial calls after rewake = %d, want 2", dial)
+	}
+
+	// Real bytes keep advancing lastActivity so an active transfer is never
+	// interrupted while the screen is off.
+	clk.Advance(200 * time.Second)
+	activityPayload := []byte("keep-working")
+	if got := echoThrough(t, t3Addr, activityPayload); !bytes.Equal(got, activityPayload) {
+		t.Fatalf("activity echo mismatch")
+	}
+	t3Bytes += int64(len(activityPayload))
+	waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
+	clk.Advance(200 * time.Second) // 200s since last byte (< 300s), 400s since connect
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state after recent bytes = %q, want CONNECTED", st.State)
+	}
+	clk.Advance(101 * time.Second) // 301s since last byte
+	waitForState(t, env.engine, StateStandby, 2*time.Second)
+
+	// An open idle TCP socket with zero bytes must not prevent idle sleep.
+	clk.Advance(10 * time.Second)
+	idleConn, err := net.DialTimeout("tcp", t3Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial during rewake: %v", err)
+	}
+	// Immediately closing would not test an open socket; send one byte and read
+	// echo so the connection is established, then keep the socket open.
+	_ = idleConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := idleConn.Write([]byte("x")); err != nil {
+		t.Fatalf("write idle conn: %v", err)
+	}
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(idleConn, one); err != nil {
+		t.Fatalf("read idle conn echo: %v", err)
+	}
+	t3Bytes++
+	waitForCondition(t, 3*time.Second, "idle conn byte accounting", func() bool {
+		ch := env.engine.GetStatus().Channels["t3"]
+		return ch.Active == 1 && ch.TxBytes >= t3Bytes && ch.RxBytes >= t3Bytes
+	})
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	clk.Advance(400 * time.Second)
+	waitForState(t, env.engine, StateStandby, 2*time.Second)
+	_ = idleConn.Close()
+
+	// idle_timeout_seconds == 0 disables automatic sleep entirely.
+	env.engine.UpdateIdleTimeoutSeconds(0)
+	if st := env.engine.GetStatus(); st.IdleTimeoutSeconds != 0 || st.IdleRemainingSeconds != 0 {
+		t.Fatalf("disabled idle timeout status: %+v", st)
+	}
+	clk.Advance(time.Second)
+	if got := echoThrough(t, t3Addr, []byte("no-timeout")); string(got) != "no-timeout" {
+		t.Fatalf("echo with timeout disabled failed")
+	}
+	t3Bytes += int64(len("no-timeout"))
+	waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	clk.Advance(24 * time.Hour)
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state with timeout=0 = %q, want CONNECTED", st.State)
+	}
+
+	// Re-enabling a short timeout resumes idle sleep.
+	env.engine.UpdateIdleTimeoutSeconds(1)
+	clk.Advance(2 * time.Second)
+	waitForState(t, env.engine, StateStandby, 2*time.Second)
+}
+
+func TestTOFUHostKeyPinning(t *testing.T) {
+	t.Run("rejects_unknown_key_then_resets_on_fingerprint_change", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.ReverseSocksPort = 0
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		oldKey := env.sshSrv.HostPublicKey()
+		knownHostsPath := filepath.Join(env.stateDir, "known_hosts.work")
+		data, err := os.ReadFile(knownHostsPath)
+		if err != nil {
+			t.Fatalf("read known_hosts: %v", err)
+		}
+		if strings.TrimSpace(string(data)) != oldKey {
+			t.Fatalf("known_hosts = %q, want %q", strings.TrimSpace(string(data)), oldKey)
+		}
+
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow: %v", err)
+		}
+		waitForState(t, env.engine, StateStandby, time.Second)
+
+		// VM presents a new host key while sessions.json fingerprint is unchanged.
+		env.sshSrv.RotateHostKey(t)
+		newKey := env.sshSrv.HostPublicKey()
+		if newKey == oldKey {
+			t.Fatal("host key rotation produced identical key")
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow accepted unexpected host key change")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		if !strings.Contains(strings.ToLower(st.LastError), "host key") &&
+			!strings.Contains(strings.ToLower(st.LastError), "mismatch") {
+			t.Fatalf("last_error = %q, want host key mismatch", st.LastError)
+		}
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls = %d, want 2 (initial + rejected)", dial)
+		}
+		data, err = os.ReadFile(knownHostsPath)
+		if err != nil {
+			t.Fatalf("read known_hosts after rejection: %v", err)
+		}
+		if strings.TrimSpace(string(data)) != oldKey {
+			t.Fatalf("TOFU host key was overwritten despite unchanged fingerprint: %q", strings.TrimSpace(string(data)))
+		}
+
+		// Simulate VM recycle: sessions.json stable content changes -> fingerprint changes.
+		env.cp.updateRaw("machine_shape", "cpu-recycled-v2")
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after fingerprint change: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if dial, _, _, _ := env.counts(); dial != 3 {
+			t.Fatalf("dial calls = %d, want 3 (initial + rejected + accepted)", dial)
+		}
+		data, err = os.ReadFile(knownHostsPath)
+		if err != nil {
+			t.Fatalf("read known_hosts after rotation: %v", err)
+		}
+		if strings.TrimSpace(string(data)) != newKey {
+			t.Fatalf("known_hosts = %q, want rotated key %q", strings.TrimSpace(string(data)), newKey)
+		}
+		// Tunnel must actually work with the new host key.
+		payload := []byte("after-host-key-rotation")
+		if got := echoThrough(t, localAddr(st.Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after rotation failed: %q", got)
+		}
+	})
+
+	t.Run("retries_once_when_fingerprint_changes_after_mismatch", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow: %v", err)
+		}
+		waitForState(t, env.engine, StateStandby, time.Second)
+
+		env.sshSrv.RotateHostKey(t)
+		newKey := env.sshSrv.HostPublicKey()
+		baseSess, baseRaw := defaultTestSession("http://127.0.0.1:9", "session-token")
+		rotatedRaw := cloneAnyMap(baseRaw)
+		rotatedRaw["machine_shape"] = "cpu-recycled-v2"
+		// GetSession is called once during the connect attempt (unchanged
+		// fingerprint), then again after the TOFU mismatch (changed
+		// fingerprint), triggering reset + single retry.
+		seq := &seqControlPlane{
+			mockControlPlane: env.cp,
+			responses: []sessionResponse{
+				{sess: baseSess, raw: baseRaw},
+				{sess: baseSess, raw: rotatedRaw},
+			},
+		}
+		env.engine.opts.ControlPlane = seq
+		env.engine.mu.Lock()
+		env.engine.controlPlane = seq
+		env.engine.mu.Unlock()
+
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow with mid-handshake rotation: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if dial, _, _, _ := env.counts(); dial != 3 {
+			t.Fatalf("dial calls = %d, want 3 (initial + mismatch + retry)", dial)
+		}
+		data, err := os.ReadFile(filepath.Join(env.stateDir, "known_hosts.work"))
+		if err != nil {
+			t.Fatalf("read known_hosts: %v", err)
+		}
+		if strings.TrimSpace(string(data)) != newKey {
+			t.Fatalf("known_hosts = %q, want %q", strings.TrimSpace(string(data)), newKey)
+		}
+	})
+}
+
+type sessionResponse struct {
+	sess *r2crypt.SessionEntry
+	raw  map[string]any
+}
+
+type seqControlPlane struct {
+	*mockControlPlane
+	mu        sync.Mutex
+	responses []sessionResponse
+	idx       int
+}
+
+func (s *seqControlPlane) GetSession(_ context.Context, _ string) (*r2crypt.SessionEntry, map[string]any, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var resp sessionResponse
+	if s.idx < len(s.responses) {
+		resp = s.responses[s.idx]
+		s.idx++
+	} else {
+		resp = s.responses[len(s.responses)-1]
+	}
+	cp := *resp.sess
+	return &cp, cloneAnyMap(resp.raw), nil
+}
+
+func TestConflict429CleanupAndRetry(t *testing.T) {
+	t.Run("cleanup_then_retry_succeeds", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.dialFail = func(attempt int) error {
+				if attempt == 1 {
+					return &colab.ColabError{
+						Kind:       colab.ErrKindConflict429,
+						StatusCode: http.StatusTooManyRequests,
+						Message:    "SSH session limit reached (HTTP 429)",
+						Limit:      1,
+					}
+				}
+				return nil
+			}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after 429 retry: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+		calls, cleanupURL, cleanupToken, cleanupKernel := env.cleanupDetails()
+		if calls != 1 {
+			t.Fatalf("cleanup calls = %d, want 1", calls)
+		}
+		if cleanupURL != "http://127.0.0.1:9" || cleanupToken != "session-token" || cleanupKernel != "kernel-1" {
+			t.Fatalf("cleanup args = (%q, %q, %q)", cleanupURL, cleanupToken, cleanupKernel)
+		}
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls = %d, want 2 (429 + retry)", dial)
+		}
+		payload := []byte("works-after-429-cleanup")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after 429 retry mismatch")
+		}
+	})
+
+	t.Run("persistent_conflict_retries_only_once", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.dialFail = func(_ int) error {
+				return &colab.ColabError{
+					Kind:       colab.ErrKindConflict429,
+					StatusCode: http.StatusTooManyRequests,
+					Message:    "already-active SSH session (HTTP 429)",
+				}
+			}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded despite persistent 429")
+		}
+		if st := env.engine.GetStatus(); st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		calls, _, _, _ := env.cleanupDetails()
+		if calls != 1 {
+			t.Fatalf("cleanup calls = %d, want 1", calls)
+		}
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls = %d, want 2", dial)
+		}
+	})
+}
+
+func TestNotifyNetworkChanged(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+
+	// STANDBY: strict no-op with zero wakeups.
+	env.engine.NotifyNetworkChanged()
+	time.Sleep(120 * time.Millisecond)
+	dial, refresh, list, cleanup := env.counts()
+	if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+		t.Fatalf("NotifyNetworkChanged in STANDBY caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+	}
+	if st := env.engine.GetStatus(); st.State != StateStandby {
+		t.Fatalf("state = %q, want STANDBY", st.State)
+	}
+
+	// CONNECTED: closes old SSH and reconnects in the background.
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+	if got := echoThrough(t, t3Addr, []byte("before-network-change")); string(got) != "before-network-change" {
+		t.Fatalf("echo before network change failed")
+	}
+	env.engine.NotifyNetworkChanged()
+	waitForCondition(t, 5*time.Second, "background reconnect after network change", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 2 && env.engine.GetStatus().State == StateConnected
+	})
+	if got := echoThrough(t, t3Addr, []byte("after-network-change")); string(got) != "after-network-change" {
+		t.Fatalf("echo after network change failed")
+	}
+	// Verify a CONNECTING transition was emitted before the second CONNECTED.
+	statuses := env.statusSnapshot()
+	sawReconnectConnecting := false
+	for i := 0; i+1 < len(statuses); i++ {
+		if statuses[i].State == StateConnecting && statuses[i+1].State == StateConnected {
+			sawReconnectConnecting = true
+		}
+	}
+	if !sawReconnectConnecting {
+		t.Fatalf("missing CONNECTING -> CONNECTED transition on network change: %+v", statuses)
+	}
+}
+
+func TestNotifyNetworkChangedWhileConnecting(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.dialDelay = 150 * time.Millisecond
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	wakeDone := make(chan error, 1)
+	go func() { wakeDone <- env.engine.WakeNow() }()
+	waitForCondition(t, 2*time.Second, "first dial attempt in flight", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 1 && env.engine.GetStatus().State == StateConnecting
+	})
+	env.engine.NotifyNetworkChanged()
+	select {
+	case <-wakeDone:
+		// Either nil (joined the superseding attempt) or superseded/canceled is
+		// acceptable; the engine state below is what matters.
+	case <-time.After(5 * time.Second):
+		t.Fatal("WakeNow did not return after network change")
+	}
+	waitForCondition(t, 5*time.Second, "reconnect after network change while connecting", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 2 && env.engine.GetStatus().State == StateConnected
+	})
+	payload := []byte("connected-after-supersede")
+	if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo mismatch after superseding reconnect")
+	}
+}
+
+func TestDefaultWebSocketTransportOAuthAssignmentsEndToEnd(t *testing.T) {
+	var (
+		oauthCalls  atomic.Int32
+		colabCalls  atomic.Int32
+		wsUpgrades  atomic.Int32
+		badRequests atomic.Int32
+	)
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oauthCalls.Add(1)
+		if r.Method != http.MethodPost {
+			badRequests.Add(1)
+			t.Errorf("oauth method = %s, want POST", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			badRequests.Add(1)
+			t.Errorf("oauth parse form: %v", err)
+		}
+		if r.Form.Get("grant_type") != "refresh_token" ||
+			r.Form.Get("client_id") != "client-id" ||
+			r.Form.Get("client_secret") != "client-secret" ||
+			r.Form.Get("refresh_token") != "refresh-token" {
+			badRequests.Add(1)
+			t.Errorf("unexpected oauth form: %v", r.Form)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"access-123","expires_in":3600,"token_type":"Bearer"}`)
+	}))
+	defer oauthSrv.Close()
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var colabSrv *httptest.Server
+	var env *testEnv
+
+	colabSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tun/m/assignments":
+			colabCalls.Add(1)
+			if r.Method != http.MethodGet {
+				badRequests.Add(1)
+				t.Errorf("assignments method = %s, want GET", r.Method)
+			}
+			if r.URL.Query().Get("authuser") != "0" {
+				badRequests.Add(1)
+				t.Errorf("assignments authuser = %q, want 0", r.URL.Query().Get("authuser"))
+			}
+			if r.Header.Get("Authorization") != "Bearer access-123" {
+				badRequests.Add(1)
+				t.Errorf("assignments Authorization = %q", r.Header.Get("Authorization"))
+			}
+			if r.Header.Get("X-Colab-Client-Agent") != "colab-cli" {
+				badRequests.Add(1)
+				t.Errorf("assignments client agent = %q", r.Header.Get("X-Colab-Client-Agent"))
+			}
+			assignments := map[string]any{
+				"assignments": []map[string]any{{
+					"endpoint":    "cpu-endpoint-1",
+					"accelerator": "NONE",
+					"variant":     0,
+					"runtimeProxyInfo": map[string]any{
+						"token":                 "ws-proxy-token",
+						"tokenExpiresInSeconds": 3600,
+						"url":                   colabSrv.URL,
+					},
+				}},
+			}
+			data, _ := json.Marshal(assignments)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(colab.XSSIPrefix + string(data)))
+		case "/colab/ssh":
+			if r.URL.Query().Get("colab-runtime-proxy-token") != "ws-proxy-token" {
+				badRequests.Add(1)
+				t.Errorf("ws proxy token = %q", r.URL.Query().Get("colab-runtime-proxy-token"))
+			}
+			if r.Header.Get("X-Colab-Ssh-Pubkey") != env.cfg.SSHPublicKey {
+				badRequests.Add(1)
+				t.Errorf("ws pubkey header mismatch")
+			}
+			if r.Header.Get("X-Colab-Client-Agent") != "colab-cli" {
+				badRequests.Add(1)
+				t.Errorf("ws client agent = %q", r.Header.Get("X-Colab-Client-Agent"))
+			}
+			wsUpgrades.Add(1)
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			backend, err := net.DialTimeout("tcp", env.sshSrv.addr, 3*time.Second)
+			if err != nil {
+				return
+			}
+			defer backend.Close()
+			done := make(chan struct{}, 2)
+			go func() {
+				defer func() { done <- struct{}{} }()
+				for {
+					mt, data, err := ws.ReadMessage()
+					if err != nil {
+						return
+					}
+					if mt != websocket.BinaryMessage && mt != websocket.TextMessage {
+						continue
+					}
+					if _, err := backend.Write(data); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer func() { done <- struct{}{} }()
+				buf := make([]byte, 32*1024)
+				for {
+					n, err := backend.Read(buf)
+					if n > 0 {
+						if werr := ws.WriteMessage(websocket.BinaryMessage, buf[:n]); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
+			<-done
+			_ = ws.Close()
+			_ = backend.Close()
+			<-done
+		default:
+			badRequests.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer colabSrv.Close()
+
+	env = newTestEnv(t, func(env *testEnv) {
+		env.cfg.OAuth.TokenURI = oauthSrv.URL
+		env.cfg.OAuth.ClientID = "client-id"
+		env.cfg.OAuth.ClientSecret = "client-secret"
+		env.cfg.OAuth.RefreshToken = "refresh-token"
+		// Use production defaults for OAuth refresh, ListAssignments and the
+		// WebSocket SSH transport against local httptest servers.
+		env.opts.HTTPClient = oauthSrv.Client()
+		env.opts.WSDialer = websocket.DefaultDialer
+		env.opts.ColabDomain = colabSrv.URL
+		env.opts.RefreshOAuth = nil
+		env.opts.DialSSHTransport = nil
+		env.opts.ListAssignments = nil
+	})
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 3*time.Second)
+	if oauthCalls.Load() != 1 || colabCalls.Load() != 1 || wsUpgrades.Load() != 1 {
+		t.Fatalf("call counts oauth=%d colab=%d ws=%d, want 1/1/1",
+			oauthCalls.Load(), colabCalls.Load(), wsUpgrades.Load())
+	}
+
+	// Session credentials from sessions.json were stale; the fresh
+	// RuntimeProxyInfo URL/token must have been used.
+	t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+	payload := []byte("through colab websocket tunnel")
+	if got := echoThrough(t, t3Addr, payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo through websocket transport mismatch")
+	}
+
+	// Sleep + wake: OAuth token is cached, assignments re-fetched, new WS upgrade.
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow: %v", err)
+	}
+	waitForState(t, env.engine, StateStandby, time.Second)
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow after sleep: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 3*time.Second)
+	if oauthCalls.Load() != 1 {
+		t.Fatalf("oauth calls = %d after cached reconnect, want 1", oauthCalls.Load())
+	}
+	if colabCalls.Load() != 2 {
+		t.Fatalf("assignments calls = %d, want 2", colabCalls.Load())
+	}
+	if wsUpgrades.Load() != 2 {
+		t.Fatalf("ws upgrades = %d, want 2", wsUpgrades.Load())
+	}
+	if badRequests.Load() != 0 {
+		t.Fatalf("bad requests observed = %d", badRequests.Load())
+	}
+	if got := echoThrough(t, t3Addr, []byte("after-ws-reconnect")); string(got) != "after-ws-reconnect" {
+		t.Fatalf("echo after WS reconnect mismatch")
+	}
+}
+
+func TestUnexpectedSSHDropRewakesTransparently(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+	if got := echoThrough(t, t3Addr, []byte("before-drop")); string(got) != "before-drop" {
+		t.Fatalf("echo before drop failed")
+	}
+
+	env.sshSrv.DropConnections()
+	st := waitForState(t, env.engine, StateError, 3*time.Second)
+	if st.Detail == "" || st.LastError == "" {
+		t.Fatalf("unexpected drop should populate detail/last_error: %+v", st)
+	}
+	if st.ConnectedSinceUnix != 0 {
+		t.Fatalf("connected_since_unix = %d after drop", st.ConnectedSinceUnix)
+	}
+
+	// Local listeners remain active; next TCP request reconnects transparently.
+	if got := echoThrough(t, t3Addr, []byte("after-drop-rewake")); string(got) != "after-drop-rewake" {
+		t.Fatalf("echo after drop rewake mismatch")
+	}
+	waitForState(t, env.engine, StateConnected, 3*time.Second)
+	if dial, _, _, _ := env.counts(); dial != 2 {
+		t.Fatalf("dial calls = %d, want 2 (initial + rewake)", dial)
+	}
+}
+
+func TestStopCleansUpAndIsIdempotent(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	t3Port := env.engine.GetStatus().Channels["t3"].Port
+	t3Addr := localAddr(t3Port)
+
+	// Hold an open forwarded connection while stopping; Stop must not hang.
+	openConn, err := net.DialTimeout("tcp", t3Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial t3: %v", err)
+	}
+	defer openConn.Close()
+	_ = openConn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := openConn.Write([]byte("hold")); err != nil {
+		t.Fatalf("write hold: %v", err)
+	}
+	hold := make([]byte, 4)
+	if _, err := io.ReadFull(openConn, hold); err != nil {
+		t.Fatalf("read hold echo: %v", err)
+	}
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- env.engine.Stop() }()
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop hung with an open forwarded connection")
+	}
+
+	st := env.engine.GetStatus()
+	if st.State != StateStopped {
+		t.Fatalf("state after Stop = %q, want STOPPED", st.State)
+	}
+	if st.ConnectedSinceUnix != 0 || st.ActiveConnections != 0 {
+		t.Fatalf("status after Stop has stale session data: %+v", st)
+	}
+	if _, err := net.DialTimeout("tcp", t3Addr, 300*time.Millisecond); err == nil {
+		t.Fatal("local listener still accepting after Stop")
+	}
+	if err := env.engine.Stop(); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	if err := env.engine.StartStandby(); err == nil {
+		t.Fatal("StartStandby succeeded on stopped engine")
+	}
+	if err := env.engine.WakeNow(); err == nil {
+		t.Fatal("WakeNow succeeded on stopped engine")
+	}
+	// SleepNow on a stopped engine is a harmless no-op.
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow on stopped engine: %v", err)
+	}
+}
+
+func TestStatusJSONSchemaAndLifecycleUpdates(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		echoHost, echoPortStr, _ := net.SplitHostPort(env.echo.addr)
+		echoPort, _ := strconv.Atoi(echoPortStr)
+		env.cfg.Forwards = append(env.cfg.Forwards,
+			bundle.ForwardRule{Name: "extra", Enabled: true, LocalPort: 0, RemoteHost: echoHost, RemotePort: echoPort},
+			bundle.ForwardRule{Name: "off", Enabled: false, LocalPort: 49391, RemoteHost: "127.0.0.1", RemotePort: 22},
+		)
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	raw := env.engine.GetStatusJSON()
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("GetStatusJSON invalid JSON: %v\n%s", err, raw)
+	}
+	expectedKeys := map[string]bool{
+		"state": true, "detail": true, "session_name": true, "screen_on": true,
+		"idle_timeout_seconds": true, "idle_remaining_seconds": true,
+		"active_connections": true, "connected_since_unix": true,
+		"last_activity_unix": true, "channels": true, "last_error": true,
+	}
+	if len(decoded) != len(expectedKeys) {
+		t.Fatalf("status JSON keys = %v, want exactly %v", decoded, expectedKeys)
+	}
+	for k := range expectedKeys {
+		if _, ok := decoded[k]; !ok {
+			t.Fatalf("status JSON missing key %q: %s", k, raw)
+		}
+	}
+	if decoded["state"] != StateStandby || decoded["session_name"] != "work" {
+		t.Fatalf("unexpected status JSON values: %s", raw)
+	}
+	channels, ok := decoded["channels"].(map[string]any)
+	if !ok {
+		t.Fatalf("channels is not an object: %s", raw)
+	}
+	for _, name := range []string{"t3", "opencode", "socks5", "extra", "off"} {
+		if _, ok := channels[name]; !ok {
+			t.Fatalf("channels missing %q: %s", name, raw)
+		}
+	}
+	chObj := channels["t3"].(map[string]any)
+	for _, key := range []string{"port", "enabled", "active", "tx_bytes", "rx_bytes"} {
+		if _, ok := chObj[key]; !ok {
+			t.Fatalf("channel t3 missing key %q: %s", key, raw)
+		}
+	}
+	var typed Status
+	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
+		t.Fatalf("unmarshal into Status: %v", err)
+	}
+	if typed.State != StateStandby || !typed.Channels["extra"].Enabled || typed.Channels["off"].Enabled {
+		t.Fatalf("typed status unexpected: %+v", typed)
+	}
+	if typed.Channels["extra"].Port <= 0 {
+		t.Fatalf("extra channel port not recorded: %+v", typed.Channels["extra"])
+	}
+
+	// NotifyScreenState and UpdateIdleTimeoutSeconds update status + callback.
+	env.engine.NotifyScreenState(false)
+	env.engine.UpdateIdleTimeoutSeconds(42)
+	st := env.engine.GetStatus()
+	if st.ScreenOn || st.IdleTimeoutSeconds != 42 || st.IdleRemainingSeconds != 42 {
+		t.Fatalf("status after updates: %+v", st)
+	}
+	// Negative timeout clamps to 0.
+	env.engine.UpdateIdleTimeoutSeconds(-7)
+	if st := env.engine.GetStatus(); st.IdleTimeoutSeconds != 0 || st.IdleRemainingSeconds != 0 {
+		t.Fatalf("status after negative timeout: %+v", st)
+	}
+
+	// The listener callback must have observed the latest state JSON.
+	var lastJSON string
+	waitForCondition(t, 2*time.Second, "OnStatus callback with latest status", func() bool {
+		for {
+			select {
+			case cb := <-env.statusCh:
+				lastJSON = cb.State
+				if cb.IdleTimeoutSeconds == 0 && !cb.ScreenOn {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	})
+	_ = lastJSON
+}
+
+func TestSleepNowAndWakeBeforeStandby(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.WakeNow(); err == nil {
+		t.Fatal("WakeNow succeeded before StartStandby")
+	}
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow before StartStandby: %v", err)
+	}
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow in STANDBY: %v", err)
+	}
+	if st := env.engine.GetStatus(); st.State != StateStandby {
+		t.Fatalf("state after SleepNow in STANDBY = %q", st.State)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow while connected: %v", err)
+	}
+	st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+	if st.ConnectedSinceUnix != 0 {
+		t.Fatalf("connected_since_unix = %d after SleepNow", st.ConnectedSinceUnix)
+	}
+	// Local listeners stay open: next echo wakes SSH again.
+	t3Addr := localAddr(st.Channels["t3"].Port)
+	if got := echoThrough(t, t3Addr, []byte("wake-after-sleep")); string(got) != "wake-after-sleep" {
+		t.Fatalf("echo after SleepNow wake failed")
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	if dial, _, _, _ := env.counts(); dial != 2 {
+		t.Fatalf("dial calls = %d, want 2", dial)
+	}
+}
+
+func TestDisabledAllForwardsStillStandbyAndWake(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		for i := range env.cfg.Forwards {
+			env.cfg.Forwards[i].Enabled = false
+		}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	st := env.engine.GetStatus()
+	if st.State != StateStandby {
+		t.Fatalf("state = %q", st.State)
+	}
+	if st.Channels["t3"].Enabled || st.Channels["opencode"].Enabled {
+		t.Fatalf("disabled channels reported enabled: %+v", st.Channels)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+}
