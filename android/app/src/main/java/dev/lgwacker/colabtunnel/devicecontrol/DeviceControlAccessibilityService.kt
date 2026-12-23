@@ -18,6 +18,7 @@ import android.view.Display
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
@@ -36,6 +37,8 @@ data class ActiveWindowSnapshot(
     val nodeTexts: List<String>,
     val viewIds: List<String>,
     val bounds: Rect? = null,
+    val headerTexts: List<String> = emptyList(),
+    val headerViewIds: List<String> = emptyList(),
 )
 
 /**
@@ -118,35 +121,115 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     // Read endpoints
     // ---------------------------------------------------------------------
 
-    fun inspectActiveWindow(): ActiveWindowSnapshot? {
-        val active = resolveActiveWindow()
+    @JvmOverloads
+    fun inspectActiveWindow(
+        windowPackage: String? = null,
+        customBlocked: Collection<String> = emptyList(),
+    ): ActiveWindowSnapshot? {
+        val active = resolveTargetWindow(windowPackage, customBlocked)
         val root = active.root ?: return null
         try {
-            val packageName = root.packageName?.toString()?.trim().orEmpty()
-            if (packageName.isEmpty()) return null
-            val bounds = Rect()
-            try {
-                root.getBoundsInScreen(bounds)
+            val packageName = try {
+                root.packageName?.toString()?.trim().orEmpty()
             } catch (_: Throwable) {
-                // Bounds remain the degenerate empty rect.
+                ""
+            }
+            if (packageName.isEmpty()) return null
+            val bounds = active.bounds?.let { Rect(it) } ?: Rect().also { rect ->
+                try {
+                    root.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    // Bounds remain the degenerate empty rect.
+                }
             }
             val texts = ArrayList<String>()
             val viewIds = ArrayList<String>()
-            collectWindowTexts(root, texts, viewIds)
+            val headerTexts = ArrayList<String>()
+            val headerViewIds = ArrayList<String>()
+            collectWindowTexts(root, texts, viewIds, headerTexts, headerViewIds)
             return ActiveWindowSnapshot(
                 packageName = packageName,
                 windowTitle = active.windowTitle,
                 nodeTexts = texts,
                 viewIds = viewIds,
                 bounds = bounds,
+                headerTexts = headerTexts,
+                headerViewIds = headerViewIds,
             )
         } finally {
             recycleQuietly(root)
         }
     }
 
-    fun capturePrunedUiTree(): PrunedUiTree? {
-        val active = resolveActiveWindow()
+    /** Every visible application window, ordered front-to-back (highest layer first). */
+    fun listVisibleAppWindows(): List<VisibleWindowSummary> =
+        collectVisibleAppWindows().map { it.summary }
+
+    /** Snapshots of every visible application window for cross-window Tier 3 checks. */
+    fun inspectAllVisibleAppWindows(): List<ActiveWindowSnapshot> {
+        val candidates = collectVisibleAppWindows()
+        if (candidates.isEmpty()) {
+            return listOfNotNull(inspectActiveWindow())
+        }
+        val snapshots = ArrayList<ActiveWindowSnapshot>(candidates.size)
+        for (candidate in candidates) {
+            val summary = candidate.summary
+            val bounds = boundsFromList(summary.bounds)
+            val root = try {
+                candidate.window.root
+            } catch (_: Throwable) {
+                null
+            }
+            if (root == null) {
+                snapshots.add(
+                    ActiveWindowSnapshot(
+                        packageName = summary.packageName,
+                        windowTitle = summary.title,
+                        nodeTexts = emptyList(),
+                        viewIds = emptyList(),
+                        bounds = bounds,
+                        headerTexts = emptyList(),
+                        headerViewIds = emptyList(),
+                    ),
+                )
+                continue
+            }
+            try {
+                val packageName = try {
+                    root.packageName?.toString()?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }.ifEmpty { summary.packageName }
+                if (packageName.isEmpty()) continue
+                val texts = ArrayList<String>()
+                val viewIds = ArrayList<String>()
+                val headerTexts = ArrayList<String>()
+                val headerViewIds = ArrayList<String>()
+                collectWindowTexts(root, texts, viewIds, headerTexts, headerViewIds)
+                snapshots.add(
+                    ActiveWindowSnapshot(
+                        packageName = packageName,
+                        windowTitle = summary.title,
+                        nodeTexts = texts,
+                        viewIds = viewIds,
+                        bounds = bounds,
+                        headerTexts = headerTexts,
+                        headerViewIds = headerViewIds,
+                    ),
+                )
+            } finally {
+                recycleQuietly(root)
+            }
+        }
+        return snapshots
+    }
+
+    @JvmOverloads
+    fun capturePrunedUiTree(
+        windowPackage: String? = null,
+        customBlocked: Collection<String> = emptyList(),
+    ): PrunedUiTree? {
+        val active = resolveTargetWindow(windowPackage, customBlocked)
         val root = active.root ?: return null
         val packageName = try {
             root.packageName?.toString()?.trim().orEmpty()
@@ -203,6 +286,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                 checked = safeFlag { node.isChecked },
                 focused = safeFlag { node.isFocused },
                 enabled = safeFlag { node.isEnabled },
+                isHeading = safeFlag { node.isHeading },
                 nodeKey = key,
                 children = children,
             )
@@ -217,6 +301,10 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             return null
         }
 
+        val windowBoundsArray = active.bounds?.let { rect ->
+            intArrayOf(rect.left, rect.top, rect.right, rect.bottom)
+        }
+        val headerMeta = UiTreeSerializer.extractHeaderMetadata(rawRoot, windowBoundsArray)
         val metrics = resources.displayMetrics
         val tree = UiTreeSerializer.prune(
             root = rawRoot,
@@ -225,6 +313,10 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             screenWidth = metrics.widthPixels,
             screenHeight = metrics.heightPixels,
             maxNodes = UiTreeSerializer.DEFAULT_MAX_NODES,
+        ).copy(
+            windows = active.windows,
+            headerTexts = headerMeta.texts,
+            headerViewIds = headerMeta.viewIds,
         )
 
         val retainedKeys = HashSet<String>()
@@ -416,12 +508,18 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         return dispatchGestureSync(gesture)
     }
 
-    fun typeText(nodeId: String?, text: String, clear: Boolean = false): Boolean {
+    @JvmOverloads
+    fun typeText(
+        nodeId: String?,
+        text: String,
+        clear: Boolean = false,
+        windowPackage: String? = null,
+    ): Boolean {
         val target: AccessibilityNodeInfo? = if (nodeId != null) {
             val ref = nodeCache[nodeId] ?: return false
             findEditableNode(ref.node)
         } else {
-            findFocusedEditableNode()
+            findFocusedEditableNode(windowPackage)
         }
         if (target == null) return false
         try {
@@ -574,18 +672,179 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     // Internals
     // ---------------------------------------------------------------------
 
+    private data class WindowCandidate(
+        val window: AccessibilityWindowInfo,
+        val layer: Int,
+        val order: Int,
+        val summary: VisibleWindowSummary,
+    )
+
+    private data class InspectEntry(
+        val node: AccessibilityNodeInfo,
+        val inHeaderContainer: Boolean,
+        val inScrollableList: Boolean,
+    )
+
     private data class ActiveWindowContext(
         val root: AccessibilityNodeInfo?,
         val windowTitle: String,
+        val bounds: Rect? = null,
+        val windows: List<VisibleWindowSummary> = emptyList(),
+        val requestedWindowMissing: Boolean = false,
     )
+
+    private fun collectVisibleAppWindows(): List<WindowCandidate> {
+        val rawWindows = try {
+            this.windows
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        val candidates = ArrayList<WindowCandidate>(rawWindows.size)
+        for (window in rawWindows) {
+            if (window == null) continue
+            val type = try {
+                window.type
+            } catch (_: Throwable) {
+                -1
+            }
+            if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val rect = Rect()
+            try {
+                window.getBoundsInScreen(rect)
+            } catch (_: Throwable) {
+                continue
+            }
+            if (rect.width() <= 0 || rect.height() <= 0) continue
+            val root = try {
+                window.root
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            val packageName = try {
+                root.packageName?.toString()?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            } finally {
+                recycleQuietly(root)
+            }
+            if (packageName.isEmpty()) continue
+            val title = try {
+                window.title?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val focused = safeFlag { window.isFocused }
+            val active = safeFlag { window.isActive }
+            val layer = try {
+                window.layer
+            } catch (_: Throwable) {
+                0
+            }
+            candidates.add(
+                WindowCandidate(
+                    window = window,
+                    layer = layer,
+                    order = candidates.size,
+                    summary = VisibleWindowSummary(
+                        packageName = packageName,
+                        bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+                        focused = focused,
+                        active = active,
+                        title = title,
+                    ),
+                ),
+            )
+        }
+        candidates.sortWith(compareByDescending<WindowCandidate> { it.layer }.thenBy { it.order })
+        return candidates
+    }
+
+    private fun resolveTargetWindow(
+        windowPackage: String? = null,
+        customBlocked: Collection<String> = emptyList(),
+    ): ActiveWindowContext {
+        val requested = windowPackage?.trim().orEmpty()
+        val candidates = collectVisibleAppWindows()
+        val summaries = candidates.map { it.summary }
+        if (summaries.isNotEmpty()) {
+            val metrics = resources.displayMetrics
+            val selectedIndex = UiTreeSerializer.selectPreferredWindowIndex(
+                windows = summaries,
+                requestedPackage = requested.takeIf { it.isNotEmpty() },
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels,
+                isPackageBlocked = { pkg ->
+                    DeviceControlBridge.gate.checkPackageBlocked(pkg, customBlocked).blocked
+                },
+            )
+            if (selectedIndex >= 0) {
+                val chosen = candidates.getOrNull(selectedIndex)
+                if (chosen != null) {
+                    val root = try {
+                        chosen.window.root
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (root != null) {
+                        return ActiveWindowContext(
+                            root = root,
+                            windowTitle = chosen.summary.title,
+                            bounds = boundsFromList(chosen.summary.bounds),
+                            windows = summaries,
+                        )
+                    }
+                }
+            }
+            if (requested.isNotEmpty()) {
+                return ActiveWindowContext(
+                    root = null,
+                    windowTitle = "",
+                    bounds = null,
+                    windows = summaries,
+                    requestedWindowMissing = true,
+                )
+            }
+        } else if (requested.isNotEmpty()) {
+            return ActiveWindowContext(
+                root = null,
+                windowTitle = "",
+                bounds = null,
+                windows = summaries,
+                requestedWindowMissing = true,
+            )
+        }
+        val active = resolveActiveWindow()
+        return ActiveWindowContext(
+            root = active.root,
+            windowTitle = active.windowTitle,
+            bounds = active.bounds,
+            windows = summaries,
+        )
+    }
+
+    private fun boundsFromList(bounds: List<Int>): Rect? {
+        if (bounds.size < 4) return null
+        return Rect(bounds[0], bounds[1], bounds[2], bounds[3])
+    }
 
     private fun resolveActiveWindow(): ActiveWindowContext {
         var root: AccessibilityNodeInfo? = null
         var title = ""
+        var bounds: Rect? = null
         try {
-            val activeWindow = windows?.firstOrNull { it.isActive }
-                ?: windows?.firstOrNull { it.isFocused }
+            val windowList = windows
+            val activeWindow = windowList?.firstOrNull { it.isActive }
+                ?: windowList?.firstOrNull { it.isFocused }
             title = activeWindow?.title?.toString().orEmpty()
+            if (activeWindow != null) {
+                val rect = Rect()
+                try {
+                    activeWindow.getBoundsInScreen(rect)
+                    if (rect.width() > 0 && rect.height() > 0) bounds = rect
+                } catch (_: Throwable) {
+                    // Window bounds unavailable.
+                }
+            }
             root = rootInActiveWindow
             if (root == null && activeWindow != null) {
                 root = try {
@@ -597,29 +856,106 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             root = null
         }
-        return ActiveWindowContext(root = root, windowTitle = title)
+        return ActiveWindowContext(root = root, windowTitle = title, bounds = bounds)
     }
 
     private fun collectWindowTexts(
         root: AccessibilityNodeInfo,
         outTexts: MutableList<String>,
         outViewIds: MutableList<String>,
+        outHeaderTexts: MutableList<String>,
+        outHeaderViewIds: MutableList<String>,
     ) {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        val windowRect = Rect()
+        try {
+            root.getBoundsInScreen(windowRect)
+        } catch (_: Throwable) {
+            windowRect.setEmpty()
+        }
+        val metrics = resources.displayMetrics
+        val hasWindowBounds = windowRect.width() > 0 && windowRect.height() > 0
+        val windowTop = if (hasWindowBounds) windowRect.top else 0
+        val headerLimitY = if (hasWindowBounds) {
+            windowTop +
+                (windowRect.height() * DeviceControlGate.HEADER_REGION_MAX_RATIO).toInt()
+        } else {
+            (metrics.heightPixels.coerceAtLeast(1) * DeviceControlGate.HEADER_REGION_MAX_RATIO).toInt()
+        }
+        val queue = ArrayDeque<InspectEntry>()
+        queue.add(InspectEntry(root, inHeaderContainer = false, inScrollableList = false))
         var visited = 0
         while (queue.isNotEmpty() && visited < MAX_INSPECT_NODES) {
-            val node = queue.removeFirst()
+            val entry = queue.removeFirst()
+            val node = entry.node
             visited++
             try {
-                val text = node.text?.toString()?.trim().orEmpty()
-                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val text = try {
+                    node.text?.toString()?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val desc = try {
+                    node.contentDescription?.toString()?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
                 if (text.isNotEmpty() && outTexts.size < MAX_INSPECT_STRINGS) outTexts.add(text)
                 if (desc.isNotEmpty() && outTexts.size < MAX_INSPECT_STRINGS) outTexts.add(desc)
-                val viewId = node.viewIdResourceName?.trim().orEmpty()
+                val viewId = try {
+                    node.viewIdResourceName?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
                 if (viewId.isNotEmpty() && outViewIds.size < MAX_INSPECT_STRINGS) outViewIds.add(viewId)
+                val className = try {
+                    node.className?.toString()
+                } catch (_: Throwable) {
+                    null
+                }
+                val nextInHeaderContainer =
+                    entry.inHeaderContainer || DeviceControlGate.isHeaderContainerClass(className)
+                val nextInScrollableList = if (nextInHeaderContainer) {
+                    false
+                } else {
+                    entry.inScrollableList || DeviceControlGate.isScrollableListClass(className)
+                }
+                val viewIdIsHeader = viewId.isNotEmpty() && DeviceControlGate.isHeaderViewId(viewId)
+                val rect = Rect()
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    rect.setEmpty()
+                }
+                val inTopRegion = rect.width() > 0 && rect.height() > 0 &&
+                    rect.top >= windowTop &&
+                    rect.bottom <= headerLimitY
+                val heading = safeFlag { node.isHeading }
+                val visible = safeFlag { node.isVisibleToUser }
+                val isHeaderNode = visible && (
+                    nextInHeaderContainer ||
+                        viewIdIsHeader ||
+                        (
+                            !nextInScrollableList && inTopRegion &&
+                                (heading || text.isNotEmpty() || desc.isNotEmpty())
+                            )
+                    )
+                if (isHeaderNode) {
+                    if (text.isNotEmpty() && outHeaderTexts.size < MAX_INSPECT_STRINGS) {
+                        outHeaderTexts.add(text)
+                    }
+                    if (desc.isNotEmpty() && outHeaderTexts.size < MAX_INSPECT_STRINGS) {
+                        outHeaderTexts.add(desc)
+                    }
+                    if (viewId.isNotEmpty() && outHeaderViewIds.size < MAX_INSPECT_STRINGS) {
+                        outHeaderViewIds.add(viewId)
+                    }
+                }
                 if (visited < MAX_INSPECT_NODES) {
-                    val childCount = node.childCount
+                    val childCount = try {
+                        node.childCount
+                    } catch (_: Throwable) {
+                        0
+                    }
                     for (index in 0 until childCount) {
                         if (queue.size + visited >= MAX_INSPECT_NODES) break
                         val child = try {
@@ -627,33 +963,68 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                         } catch (_: Throwable) {
                             null
                         }
-                        if (child != null) queue.add(child)
+                        if (child != null) {
+                            queue.add(
+                                InspectEntry(
+                                    node = child,
+                                    inHeaderContainer = nextInHeaderContainer,
+                                    inScrollableList = nextInScrollableList,
+                                ),
+                            )
+                        }
                     }
                 }
             } catch (_: Throwable) {
                 // Stale node: skip it.
             } finally {
-                recycleQuietly(node)
+                if (node !== root) recycleQuietly(node)
             }
         }
         while (queue.isNotEmpty()) {
-            recycleQuietly(queue.removeFirst())
+            val pending = queue.removeFirst()
+            if (pending.node !== root) recycleQuietly(pending.node)
         }
     }
 
-    private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
-        val root = try {
+    private fun findFocusedEditableNode(windowPackage: String? = null): AccessibilityNodeInfo? {
+        val requested = windowPackage?.trim().orEmpty()
+        val active = resolveTargetWindow(requested.takeIf { it.isNotEmpty() })
+        val root = active.root
+        if (root != null) {
+            val focused = try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            } catch (_: Throwable) {
+                null
+            }
+            val target = findEditableNode(focused ?: root)
+            if (target != null) {
+                if (target !== root) recycleQuietly(root)
+                return target
+            }
+            recycleQuietly(root)
+            if (requested.isNotEmpty()) return null
+        } else if (requested.isNotEmpty()) {
+            return null
+        }
+        val fallbackRoot = try {
             rootInActiveWindow
         } catch (_: Throwable) {
             null
         } ?: return null
         val focused = try {
-            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: root.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
+            fallbackRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: fallbackRoot.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY)
         } catch (_: Throwable) {
             null
         }
-        return findEditableNode(focused ?: root)
+        val target = findEditableNode(focused ?: fallbackRoot)
+        if (target == null) {
+            recycleQuietly(fallbackRoot)
+            return null
+        }
+        if (target !== fallbackRoot) recycleQuietly(fallbackRoot)
+        return target
     }
 
     private fun findEditableNode(start: AccessibilityNodeInfo?): AccessibilityNodeInfo? {

@@ -293,6 +293,7 @@ fun DeviceControlSheet(
     }
     var requireConfirmTier2 by remember { mutableStateOf(deviceControlState.tier2RequireConfirm) }
     var disarmOnLock by remember { mutableStateOf(deviceControlState.disarmOnLock) }
+    var launchInPopup by remember { mutableStateOf(true) }
     var customPackages by remember { mutableStateOf<List<String>>(emptyList()) }
     var packageInput by remember { mutableStateOf("") }
     var appLabels by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -312,6 +313,7 @@ fun DeviceControlSheet(
                 .takeIf { it in AppPrefs.ALLOWED_DEVICE_CONTROL_TTL_MINUTES } ?: 15
             requireConfirmTier2 = snapshot.deviceControlRequireConfirmTier2
             disarmOnLock = snapshot.deviceControlDisarmOnLock
+            launchInPopup = snapshot.deviceControlLaunchInPopup
             customPackages = snapshot.deviceControlCustomBlockedPackages
         }
     }
@@ -457,6 +459,17 @@ fun DeviceControlSheet(
                 },
             )
         }
+    }
+
+    fun updateLaunchInPopup(checked: Boolean) {
+        if (launchInPopup == checked) return
+        val previous = launchInPopup
+        launchInPopup = checked
+        launchPersist(
+            update = { it.setDeviceControlLaunchInPopup(checked) },
+            onSuccess = null,
+            onFailure = { launchInPopup = previous },
+        )
     }
 
     fun requestArm() {
@@ -709,6 +722,13 @@ fun DeviceControlSheet(
                             checked = disarmOnLock,
                             enabled = true,
                             onCheckedChange = { updateDisarmOnLock(it) },
+                        )
+                        ControlToggleRow(
+                            title = "Abrir apps em Pop-up View",
+                            subtitle = "Inicia apps em janela flutuante para manter o T3 visível.",
+                            checked = launchInPopup,
+                            enabled = true,
+                            onCheckedChange = { updateLaunchInPopup(it) },
                         )
                     }
                 }

@@ -72,7 +72,7 @@ import java.time.ZonedDateTime
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
-    sdk = [34],
+    sdk = [37],
     qualifiers = "w360dp-h780dp-480dpi",
     shadows = [CaptureHandlerShadow::class, CaptureViewTreeObserverShadow::class],
 )
@@ -106,7 +106,7 @@ class UiVisualVerificationTest {
 
     /**
      * Compose 1.7.5 captures the window via WindowCapture.forceRedraw, which waits for a
-     * ViewTreeObserver frame-commit callback posted to the main looper. Robolectric 4.13 keeps the
+     * ViewTreeObserver frame-commit callback posted to the main looper. Robolectric keeps the
      * main looper paused while that wait blocks the test thread, so the shadows below reproduce the
      * frame commit only during this narrow capture block.
      */
@@ -770,6 +770,9 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Desarmar ao bloquear tela")
             .performScrollTo()
             .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Abrir apps em Pop-up View")
+            .performScrollTo()
+            .assertIsDisplayed()
 
         composeTestRule.onNodeWithText("Apps Bloqueados (Tier 3)")
             .performScrollTo()
@@ -825,7 +828,7 @@ class UiVisualVerificationTest {
 }
 
 /**
- * Robolectric 4.13 does not dispatch ViewTreeObserver frame-commit callbacks or drain main-looper
+ * Robolectric does not dispatch ViewTreeObserver frame-commit callbacks or drain main-looper
  * posts while Compose 1.7.5's WindowCapture.forceRedraw blocks the test thread. The bridge is only
  * enabled around captureToImage(), where the shadows reproduce the frame commit of a real device.
  */

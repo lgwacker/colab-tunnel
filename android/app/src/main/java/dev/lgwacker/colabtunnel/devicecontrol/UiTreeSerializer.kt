@@ -21,6 +21,37 @@ data class RawUiNode(
     val enabled: Boolean = true,
     val nodeKey: String? = null,
     val children: List<RawUiNode> = emptyList(),
+    val isHeading: Boolean = false,
+)
+
+/**
+ * Lightweight summary of a visible window candidate used to pick which window
+ * should be inspected when multiple windows overlap.
+ */
+data class VisibleWindowSummary(
+    val packageName: String,
+    val bounds: List<Int>,
+    val focused: Boolean,
+    val active: Boolean,
+    val title: String = "",
+) {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
+        put("package", packageName)
+        put(
+            "bounds",
+            JSONArray().apply {
+                bounds.forEach { put(it) }
+            },
+        )
+        put("focused", focused)
+        put("active", active)
+    }
+}
+
+/** Header-region text and view-id metadata extracted from a UI tree. */
+data class HeaderMetadata(
+    val texts: List<String>,
+    val viewIds: List<String>,
 )
 
 /** Compact UI node emitted to remote clients with ephemeral `#N` IDs. */
@@ -45,12 +76,21 @@ data class PrunedUiTree(
     val windowTitle: String,
     val nodes: List<PrunedUiNode>,
     val truncated: Boolean = false,
+    val windows: List<VisibleWindowSummary> = emptyList(),
+    val headerTexts: List<String> = emptyList(),
+    val headerViewIds: List<String> = emptyList(),
 ) {
     fun toJson(): String = JSONObject().apply {
         put("package", packageName)
         put("window_title", windowTitle)
         put("node_count", nodes.size)
         put("truncated", truncated)
+        put(
+            "windows",
+            JSONArray().apply {
+                windows.forEach { put(it.toJsonObject()) }
+            },
+        )
         put(
             "nodes",
             JSONArray().apply {
@@ -91,6 +131,8 @@ data class PrunedUiTree(
 object UiTreeSerializer {
     const val DEFAULT_MAX_NODES = 250
     const val REDACTED_TEXT = "<redacted>"
+    const val T3_PACKAGE = "com.t3tools.t3code"
+    const val MAX_HEADER_ENTRIES = 64
 
     @JvmOverloads
     fun prune(
@@ -170,6 +212,133 @@ object UiTreeSerializer {
             nodes = emitted,
             truncated = truncated,
         )
+    }
+
+    /**
+     * Extracts text and view-id metadata from the top header region of [root].
+     *
+     * Header containers (toolbars/app bars), header view ids and nodes inside the
+     * top [DeviceControlGate.HEADER_REGION_MAX_RATIO] slice of the window qualify.
+     * Nodes inside scrollable lists are never collected as header metadata unless
+     * they live inside a header container.
+     */
+    fun extractHeaderMetadata(root: RawUiNode, windowBounds: IntArray? = null): HeaderMetadata {
+        val texts = ArrayList<String>()
+        val viewIds = ArrayList<String>()
+
+        val effectiveBounds = windowVerticalBounds(windowBounds)
+            ?: windowVerticalBounds(root.bounds)
+        val winTop = effectiveBounds?.get(1) ?: 0
+        val winHeight = if (effectiveBounds != null) effectiveBounds[3] - effectiveBounds[1] else 0
+        val headerBottom = winTop + (winHeight * DeviceControlGate.HEADER_REGION_MAX_RATIO).toInt()
+
+        fun addUnique(target: MutableList<String>, raw: String?) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() || target.size >= MAX_HEADER_ENTRIES) return
+            if (trimmed !in target) target.add(trimmed)
+        }
+
+        fun visit(node: RawUiNode, inHeaderContainer: Boolean, inScrollableList: Boolean) {
+            if (!node.visibleToUser) return
+            val nextInHeader = inHeaderContainer ||
+                DeviceControlGate.isHeaderContainerClass(node.className)
+            val nextInList = if (nextInHeader) {
+                false
+            } else {
+                inScrollableList || DeviceControlGate.isScrollableListClass(node.className)
+            }
+            val inHeaderRegion = !nextInList &&
+                winHeight > 0 &&
+                hasValidNodeBounds(node.bounds) &&
+                node.bounds[1] >= winTop &&
+                node.bounds[3] <= headerBottom &&
+                (node.isHeading || !node.text.isNullOrBlank() || !node.contentDesc.isNullOrBlank())
+            if (nextInHeader || DeviceControlGate.isHeaderViewId(node.viewId) || inHeaderRegion) {
+                addUnique(texts, node.text)
+                addUnique(texts, node.contentDesc)
+                addUnique(viewIds, node.viewId)
+            }
+            for (child in node.children) {
+                visit(child, inHeaderContainer = nextInHeader, inScrollableList = nextInList)
+            }
+        }
+
+        visit(root, inHeaderContainer = false, inScrollableList = false)
+        return HeaderMetadata(texts = texts, viewIds = viewIds)
+    }
+
+    /**
+     * Picks which visible window should be inspected when several windows overlap.
+     *
+     * An explicit [requestedPackage] wins (active > focused > first match, or -1 when
+     * absent). Otherwise a blocked top active/focused window is returned immediately
+     * so Tier 3 protection can never be bypassed by skipping it, and remaining
+     * selections avoid [T3_PACKAGE] and prefer floating foreground windows.
+     */
+    fun selectPreferredWindowIndex(
+        windows: List<VisibleWindowSummary>,
+        requestedPackage: String?,
+        screenWidth: Int,
+        screenHeight: Int,
+        isPackageBlocked: (String) -> Boolean = { false },
+    ): Int {
+        if (!requestedPackage.isNullOrBlank()) {
+            val requested = requestedPackage.trim()
+            val matches = windows.indices.filter { index ->
+                windows[index].packageName.trim().equals(requested, ignoreCase = true)
+            }
+            if (matches.isEmpty()) return -1
+            return matches.firstOrNull { windows[it].active }
+                ?: matches.firstOrNull { windows[it].focused }
+                ?: matches.first()
+        }
+        if (windows.isEmpty()) return -1
+        if (windows.size == 1) return 0
+
+        var topIndex = windows.indexOfFirst { it.active }
+        if (topIndex < 0) topIndex = windows.indexOfFirst { it.focused }
+        if (topIndex >= 0 && isPackageBlocked(windows[topIndex].packageName)) {
+            return topIndex
+        }
+
+        val floatingThreshold = screenWidth.toLong() * screenHeight.toLong() * 85L / 100L
+
+        fun isFloating(window: VisibleWindowSummary): Boolean {
+            if (screenWidth <= 0 || screenHeight <= 0 || window.bounds.size < 4) return false
+            val width = (window.bounds[2] - window.bounds[0]).toLong()
+            val height = (window.bounds[3] - window.bounds[1]).toLong()
+            return width * height < floatingThreshold
+        }
+
+        fun isT3(window: VisibleWindowSummary): Boolean =
+            window.packageName.trim().equals(T3_PACKAGE, ignoreCase = true)
+
+        val candidates = windows.indices.filter { !isT3(windows[it]) }
+
+        candidates.firstOrNull { isFloating(windows[it]) && (windows[it].active || windows[it].focused) }
+            ?.let { return it }
+        candidates.firstOrNull { windows[it].active || windows[it].focused }
+            ?.let { return it }
+        candidates.firstOrNull { isFloating(windows[it]) }
+            ?.let { return it }
+        candidates.firstOrNull()
+            ?.let { return it }
+
+        val firstActive = windows.indexOfFirst { it.active }
+        if (firstActive >= 0) return firstActive
+        val firstFocused = windows.indexOfFirst { it.focused }
+        if (firstFocused >= 0) return firstFocused
+        return 0
+    }
+
+    private fun windowVerticalBounds(bounds: IntArray?): IntArray? {
+        if (bounds == null || bounds.size < 4) return null
+        return if (bounds[3] > bounds[1]) bounds else null
+    }
+
+    private fun hasValidNodeBounds(bounds: IntArray?): Boolean {
+        if (bounds == null || bounds.size < 4) return false
+        return bounds[2] > bounds[0] && bounds[3] > bounds[1]
     }
 
     private fun normalizeBounds(bounds: IntArray): IntArray? {

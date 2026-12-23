@@ -4,6 +4,7 @@ import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
 import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
 import dev.lgwacker.colabtunnel.devicecontrol.AuditOutcome
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlGate
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRouter
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRuntimeMarker
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlTier
 import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiNode
@@ -11,6 +12,7 @@ import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiTree
 import dev.lgwacker.colabtunnel.devicecontrol.RawUiNode
 import dev.lgwacker.colabtunnel.devicecontrol.RuntimeArmedMarker
 import dev.lgwacker.colabtunnel.devicecontrol.UiTreeSerializer
+import dev.lgwacker.colabtunnel.devicecontrol.VisibleWindowSummary
 import dev.lgwacker.colabtunnel.model.ChannelStatus
 import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.TunnelPorts
@@ -28,6 +30,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.Collections
@@ -151,7 +156,7 @@ class DeviceControlTest {
     // --- DeviceControlGate: endpoint classification -------------------------
 
     @Test
-    fun `classifyEndpoint maps all 12 endpoints to the expected tiers`() {
+    fun `classifyEndpoint maps all 13 endpoints to the expected tiers`() {
         val gate = DeviceControlGate { 0L }
 
         val tier0 = listOf(
@@ -171,6 +176,7 @@ class DeviceControlTest {
             "/v1/key",
             "/v1/open-app",
             "/v1/media",
+            "/v1/done",
         )
         for (path in tier1) {
             assertEquals("POST $path must be Tier 1", DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", path))
@@ -180,6 +186,9 @@ class DeviceControlTest {
         for (path in tier2) {
             assertEquals("POST $path must be Tier 2", DeviceControlTier.TIER_2_SENSITIVE, gate.classifyEndpoint("POST", path))
         }
+
+        assertEquals(13, tier0.size + tier1.size + tier2.size)
+        assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", "/v1/done"))
     }
 
     @Test
@@ -189,6 +198,7 @@ class DeviceControlTest {
         assertEquals(DeviceControlTier.TIER_0_READ, gate.classifyEndpoint(" get ", "/v1/status?verbose=1"))
         assertEquals(DeviceControlTier.TIER_0_READ, gate.classifyEndpoint("GET", "/v1/ui-tree?max_nodes=250"))
         assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("post", "/v1/click?x=10&y=20"))
+        assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint(" post ", "/v1/done?notify=1"))
         assertEquals(DeviceControlTier.TIER_2_SENSITIVE, gate.classifyEndpoint("Post", "/v1/type?text=abc"))
 
         assertNull(gate.classifyEndpoint("GET", "/v1/click"))
@@ -319,6 +329,160 @@ class DeviceControlTest {
             viewIds = listOf("com.whatsapp:id/biometric_settings"),
         )
         assertFalse(otherPackage.blocked)
+    }
+
+    @Test
+    fun `settings home screen with sensitive body rows is allowed when header is not sensitive`() {
+        val gate = DeviceControlGate { 0L }
+        val settings = DeviceControlGate.SETTINGS_PACKAGE
+        val homeRows = listOf(
+            "Connections",
+            "Sounds and vibration",
+            "Security and privacy",
+            "Accessibility",
+            "Lock screen",
+            "Biometrics",
+        )
+        val homeViewIds = listOf(
+            "com.android.settings:id/recycler_view",
+            "com.android.settings:id/dashboard_tile",
+        )
+        val homeTitles = listOf(
+            Triple("Settings", listOf("Settings"), emptyList<String>()),
+            Triple("", listOf("Settings"), emptyList<String>()),
+            Triple("Configurações", listOf("Configurações"), emptyList<String>()),
+            Triple("", listOf("Configurações"), emptyList<String>()),
+        )
+
+        for ((windowTitle, headerTexts, headerViewIds) in homeTitles) {
+            val direct = gate.checkSensitiveSettingsScreen(
+                packageName = settings,
+                windowTitle = windowTitle,
+                nodeTexts = homeRows,
+                viewIds = homeViewIds,
+                headerTexts = headerTexts,
+                headerViewIds = headerViewIds,
+            )
+            assertFalse(
+                "Settings home must be allowed: windowTitle=$windowTitle header=$headerTexts",
+                direct.blocked,
+            )
+            assertEquals("", direct.code)
+            assertEquals("", direct.reason)
+
+            val evaluated = gate.evaluateWindowAccess(
+                packageName = settings,
+                windowTitle = windowTitle,
+                nodeTexts = homeRows,
+                viewIds = homeViewIds,
+                customBlocked = emptyList(),
+                hasPendingApproval = false,
+                isAction = true,
+                headerTexts = headerTexts,
+                headerViewIds = headerViewIds,
+            )
+            assertFalse(
+                "Settings home must be allowed by evaluateWindowAccess: windowTitle=$windowTitle header=$headerTexts",
+                evaluated.blocked,
+            )
+            assertEquals("", evaluated.code)
+        }
+    }
+
+    @Test
+    fun `sensitive settings sub-screens are blocked when their title is in header metadata`() {
+        val gate = DeviceControlGate { 0L }
+        val sensitiveHeaders = listOf(
+            "Security and privacy",
+            "Biometrics",
+            "Accessibility",
+            "Lock screen",
+            "Passwords",
+            "Device admin",
+            "Install unknown apps",
+        )
+
+        for (header in sensitiveHeaders) {
+            for (windowTitle in listOf("Settings", "")) {
+                val direct = gate.checkSensitiveSettingsScreen(
+                    packageName = DeviceControlGate.SETTINGS_PACKAGE,
+                    windowTitle = windowTitle,
+                    nodeTexts = listOf("Settings", "Connections", "Wi-Fi"),
+                    viewIds = listOf("com.android.settings:id/recycler_view"),
+                    headerTexts = listOf(header),
+                    headerViewIds = emptyList(),
+                )
+                assertTrue(
+                    "Sensitive Settings header '$header' must be blocked (windowTitle='$windowTitle')",
+                    direct.blocked,
+                )
+                assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, direct.code)
+                assertTrue(direct.reason.isNotBlank())
+
+                val evaluated = gate.evaluateWindowAccess(
+                    packageName = DeviceControlGate.SETTINGS_PACKAGE,
+                    windowTitle = windowTitle,
+                    nodeTexts = listOf("Settings", "Connections", "Wi-Fi"),
+                    viewIds = emptyList(),
+                    customBlocked = emptyList(),
+                    hasPendingApproval = false,
+                    isAction = false,
+                    headerTexts = listOf(header),
+                    headerViewIds = emptyList(),
+                )
+                assertTrue(
+                    "evaluateWindowAccess must block sensitive Settings header '$header'",
+                    evaluated.blocked,
+                )
+                assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, evaluated.code)
+            }
+        }
+    }
+
+    @Test
+    fun `ColabTunnel app info screen in settings is always blocked`() {
+        val gate = DeviceControlGate { 0L }
+        val headers = listOf("App info", "Informações do app")
+        val identities = listOf("Colab Tunnel", "dev.lgwacker.colabtunnel")
+
+        for (header in headers) {
+            for (identity in identities) {
+                for (windowTitle in listOf(header, "")) {
+                    val nodeTexts = listOf(identity, "Permissions", "Storage and cache")
+                    val direct = gate.checkSensitiveSettingsScreen(
+                        packageName = DeviceControlGate.SETTINGS_PACKAGE,
+                        windowTitle = windowTitle,
+                        nodeTexts = nodeTexts,
+                        viewIds = listOf("com.android.settings:id/entity_header_title"),
+                        headerTexts = listOf(header),
+                        headerViewIds = emptyList(),
+                    )
+                    assertTrue(
+                        "ColabTunnel App info must be blocked: header='$header' identity='$identity' windowTitle='$windowTitle'",
+                        direct.blocked,
+                    )
+                    assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, direct.code)
+                    assertTrue(direct.reason.isNotBlank())
+
+                    val evaluated = gate.evaluateWindowAccess(
+                        packageName = DeviceControlGate.SETTINGS_PACKAGE,
+                        windowTitle = windowTitle,
+                        nodeTexts = nodeTexts,
+                        viewIds = emptyList(),
+                        customBlocked = emptyList(),
+                        hasPendingApproval = false,
+                        isAction = true,
+                        headerTexts = listOf(header),
+                        headerViewIds = emptyList(),
+                    )
+                    assertTrue(
+                        "evaluateWindowAccess must block ColabTunnel App info: header='$header' identity='$identity'",
+                        evaluated.blocked,
+                    )
+                    assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, evaluated.code)
+                }
+            }
+        }
     }
 
     // --- DeviceControlGate: anti-self-approval ------------------------------
@@ -730,6 +894,24 @@ class DeviceControlTest {
                 ),
             ),
             truncated = true,
+            windows = listOf(
+                VisibleWindowSummary(
+                    packageName = "com.example.app",
+                    bounds = listOf(0, 0, 1080, 800),
+                    focused = true,
+                    active = true,
+                    title = "Principal",
+                ),
+                VisibleWindowSummary(
+                    packageName = "com.t3tools.t3code",
+                    bounds = listOf(0, 0, 1080, 2400),
+                    focused = false,
+                    active = false,
+                    title = "T3",
+                ),
+            ),
+            headerTexts = listOf("Principal"),
+            headerViewIds = listOf("com.example.app:id/toolbar"),
         )
 
         val json = JSONObject(tree.toJson())
@@ -737,6 +919,22 @@ class DeviceControlTest {
         assertEquals("Tela \"principal\"", json.getString("window_title"))
         assertEquals(1, json.getInt("node_count"))
         assertTrue(json.getBoolean("truncated"))
+        val windows = json.getJSONArray("windows")
+        assertEquals(2, windows.length())
+        val firstWindow = windows.getJSONObject(0)
+        assertEquals(4, firstWindow.length())
+        assertEquals("com.example.app", firstWindow.getString("package"))
+        assertTrue(firstWindow.getBoolean("focused"))
+        assertTrue(firstWindow.getBoolean("active"))
+        val firstWindowBounds = firstWindow.getJSONArray("bounds")
+        assertEquals(
+            listOf(0, 0, 1080, 800),
+            (0 until firstWindowBounds.length()).map { firstWindowBounds.getInt(it) },
+        )
+        val secondWindow = windows.getJSONObject(1)
+        assertEquals("com.t3tools.t3code", secondWindow.getString("package"))
+        assertFalse(secondWindow.getBoolean("focused"))
+        assertFalse(secondWindow.getBoolean("active"))
         val nodes = json.getJSONArray("nodes")
         assertEquals(1, nodes.length())
         val node = nodes.getJSONObject(0)
@@ -753,6 +951,237 @@ class DeviceControlTest {
         assertTrue(node.getBoolean("scrollable"))
         assertTrue(node.getBoolean("checked"))
         assertTrue(node.getBoolean("focused"))
+
+        // Defaults still emit an empty windows array for schema stability.
+        val defaultJson = JSONObject(
+            PrunedUiTree(
+                packageName = "com.example.app",
+                windowTitle = "Principal",
+                nodes = emptyList(),
+            ).toJson(),
+        )
+        assertTrue(defaultJson.has("windows"))
+        assertEquals(0, defaultJson.getJSONArray("windows").length())
+    }
+
+    @Test
+    fun `extractHeaderMetadata reads AppBar and Toolbar titles without pulling list rows`() {
+        val homeRoot = RawUiNode(
+            className = "android.widget.FrameLayout",
+            bounds = intArrayOf(0, 0, 1080, 2400),
+            children = listOf(
+                RawUiNode(
+                    className = "com.google.android.material.appbar.AppBarLayout",
+                    bounds = intArrayOf(0, 0, 1080, 180),
+                    children = listOf(
+                        RawUiNode(
+                            className = "com.google.android.material.appbar.CollapsingToolbarLayout",
+                            bounds = intArrayOf(0, 0, 1080, 180),
+                            children = listOf(
+                                RawUiNode(
+                                    text = "Settings",
+                                    viewId = "com.android.settings:id/collapsing_toolbar_title",
+                                    className = "android.widget.TextView",
+                                    bounds = intArrayOf(40, 72, 360, 132),
+                                    isHeading = true,
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    className = "androidx.recyclerview.widget.RecyclerView",
+                    bounds = intArrayOf(0, 180, 1080, 2400),
+                    children = listOf(
+                        RawUiNode(
+                            text = "Security and privacy",
+                            viewId = "com.android.settings:id/dashboard_tile",
+                            className = "android.widget.TextView",
+                            bounds = intArrayOf(40, 288, 620, 350),
+                        ),
+                        RawUiNode(
+                            text = "Accessibility",
+                            viewId = "com.android.settings:id/dashboard_tile",
+                            className = "android.widget.TextView",
+                            bounds = intArrayOf(40, 420, 620, 482),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val homeHeader = UiTreeSerializer.extractHeaderMetadata(
+            root = homeRoot,
+            windowBounds = intArrayOf(0, 0, 1080, 2400),
+        )
+        assertEquals(listOf("Settings"), homeHeader.texts)
+        assertFalse(homeHeader.texts.contains("Security and privacy"))
+        assertFalse(homeHeader.texts.contains("Accessibility"))
+
+        val subScreenRoot = RawUiNode(
+            className = "android.widget.FrameLayout",
+            bounds = intArrayOf(0, 0, 1080, 2400),
+            children = listOf(
+                RawUiNode(
+                    className = "androidx.appcompat.widget.Toolbar",
+                    bounds = intArrayOf(0, 0, 1080, 180),
+                    children = listOf(
+                        RawUiNode(
+                            text = "Security and privacy",
+                            viewId = "com.android.settings:id/action_bar_title",
+                            className = "android.widget.TextView",
+                            bounds = intArrayOf(40, 72, 680, 132),
+                            isHeading = true,
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    className = "androidx.core.widget.NestedScrollView",
+                    bounds = intArrayOf(0, 180, 1080, 2400),
+                    children = listOf(
+                        RawUiNode(
+                            text = "Biometrics",
+                            className = "android.widget.TextView",
+                            bounds = intArrayOf(40, 288, 400, 350),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val subHeader = UiTreeSerializer.extractHeaderMetadata(
+            root = subScreenRoot,
+            windowBounds = intArrayOf(0, 0, 1080, 2400),
+        )
+        assertEquals(listOf("Security and privacy"), subHeader.texts)
+        assertFalse(subHeader.texts.contains("Biometrics"))
+    }
+
+    @Test
+    fun `selectPreferredWindowIndex prefers floating non-T3 window and honors requested package`() {
+        fun window(
+            packageName: String,
+            bounds: List<Int>,
+            focused: Boolean = false,
+            active: Boolean = false,
+            title: String = "",
+        ): VisibleWindowSummary = VisibleWindowSummary(
+            packageName = packageName,
+            bounds = bounds,
+            focused = focused,
+            active = active,
+            title = title,
+        )
+
+        val t3Fullscreen = window(
+            packageName = "com.t3tools.t3code",
+            bounds = listOf(0, 0, 1080, 2400),
+            active = true,
+            title = "T3",
+        )
+        val floatingChrome = window(
+            packageName = "com.android.chrome",
+            bounds = listOf(60, 220, 1020, 1500),
+            focused = true,
+            active = true,
+            title = "Chrome",
+        )
+        val overlapping = listOf(t3Fullscreen, floatingChrome)
+
+        assertEquals(
+            "Floating active non-T3 window must win over fullscreen T3",
+            1,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = overlapping,
+                requestedPackage = null,
+                screenWidth = 1080,
+                screenHeight = 2400,
+            ),
+        )
+
+        // Explicit requestedPackage wins over focus/floating heuristics.
+        assertEquals(
+            1,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = overlapping,
+                requestedPackage = "com.android.chrome",
+                screenWidth = 1080,
+                screenHeight = 2400,
+            ),
+        )
+        assertEquals(
+            0,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = overlapping,
+                requestedPackage = "com.t3tools.t3code",
+                screenWidth = 1080,
+                screenHeight = 2400,
+            ),
+        )
+        assertEquals(
+            -1,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = overlapping,
+                requestedPackage = "com.example.missing",
+                screenWidth = 1080,
+                screenHeight = 2400,
+            ),
+        )
+
+        // A blocked Tier 3 foreground window must never be skipped.
+        val blockedForeground = listOf(
+            window(
+                packageName = "com.nu.production",
+                bounds = listOf(0, 0, 1080, 2400),
+                focused = true,
+                active = true,
+                title = "Nubank",
+            ),
+            t3Fullscreen,
+            floatingChrome,
+        )
+        assertEquals(
+            "Blocked Tier 3 foreground window must be returned, not skipped",
+            0,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = blockedForeground,
+                requestedPackage = null,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                isPackageBlocked = { pkg -> pkg == "com.nu.production" },
+            ),
+        )
+
+        val blockedFloatingPopup = listOf(
+            t3Fullscreen,
+            window(
+                packageName = "com.nu.production",
+                bounds = listOf(60, 220, 1020, 1500),
+                focused = true,
+                active = true,
+                title = "Nubank",
+            ),
+        )
+        assertEquals(
+            "Blocked Tier 3 floating popup must be returned, not skipped to T3",
+            1,
+            UiTreeSerializer.selectPreferredWindowIndex(
+                windows = blockedFloatingPopup,
+                requestedPackage = null,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                isPackageBlocked = { pkg -> pkg == "com.nu.production" },
+            ),
+        )
+    }
+
+    // --- DeviceControlRouter pure-JVM helpers ------------------------------
+
+    @Test
+    fun `DeviceControlRouter formatOneUiVersion maps semPlatformInt values`() {
+        assertEquals("8.0", DeviceControlRouter.formatOneUiVersion(170000))
+        assertEquals("7.0", DeviceControlRouter.formatOneUiVersion(160000))
+        assertEquals("6.1", DeviceControlRouter.formatOneUiVersion(150100))
+        assertEquals("", DeviceControlRouter.formatOneUiVersion(0))
+        assertEquals("", DeviceControlRouter.formatOneUiVersion(80000))
     }
 
     // --- AuditLogStore ------------------------------------------------------
@@ -1019,6 +1448,7 @@ class DeviceControlTest {
                 deviceControlRequireConfirmTier2 = true,
                 deviceControlDisarmOnLock = true,
                 deviceControlCustomBlockedPackages = emptyList(),
+                deviceControlLaunchInPopup = true,
             ),
             snapshot,
         )
@@ -1027,10 +1457,12 @@ class DeviceControlTest {
         assertTrue(snapshot.deviceControlRequireConfirmTier2)
         assertTrue(snapshot.deviceControlDisarmOnLock)
         assertTrue(snapshot.deviceControlCustomBlockedPackages.isEmpty())
+        assertTrue(snapshot.deviceControlLaunchInPopup)
+        assertTrue(prefs.isDeviceControlLaunchInPopup())
     }
 
     @Test
-    fun `AppPrefs persists all five device control fields and normalizes custom blocklist`() {
+    fun `AppPrefs persists all device control fields including popup launch and normalizes custom blocklist`() {
         val prefs = AppPrefs(tempFolder.root)
         prefs.setAutoStartOnBoot(false)
         prefs.setDeviceControlEnabled(true)
@@ -1040,6 +1472,7 @@ class DeviceControlTest {
         prefs.setDeviceControlCustomBlockedPackages(
             listOf(" com.bank.b ", "com.a", "", "   ", "com.a", "com.c"),
         )
+        prefs.setDeviceControlLaunchInPopup(false)
 
         val fresh = AppPrefs(tempFolder.root)
         val snapshot = fresh.read()
@@ -1052,17 +1485,20 @@ class DeviceControlTest {
                 deviceControlRequireConfirmTier2 = false,
                 deviceControlDisarmOnLock = false,
                 deviceControlCustomBlockedPackages = listOf("com.a", "com.bank.b", "com.c"),
+                deviceControlLaunchInPopup = false,
             ),
             snapshot,
         )
         assertTrue(fresh.isDeviceControlEnabled())
         assertFalse(fresh.isAutoStartOnBoot())
+        assertFalse(fresh.isDeviceControlLaunchInPopup())
 
         val json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
         assertTrue(json.getBoolean("device_control_enabled"))
         assertEquals(30, json.getInt("device_control_ttl_minutes"))
         assertFalse(json.getBoolean("device_control_require_confirm_tier2"))
         assertFalse(json.getBoolean("device_control_disarm_on_lock"))
+        assertFalse(json.getBoolean("device_control_launch_in_popup"))
         val blocked = json.getJSONArray("device_control_custom_blocked_packages")
         assertEquals(3, blocked.length())
         assertEquals(
@@ -1079,7 +1515,31 @@ class DeviceControlTest {
         assertEquals(30, afterToggle.deviceControlTtlMinutes)
         assertFalse(afterToggle.deviceControlRequireConfirmTier2)
         assertFalse(afterToggle.deviceControlDisarmOnLock)
+        assertFalse(afterToggle.deviceControlLaunchInPopup)
         assertEquals(listOf("com.a", "com.bank.b", "com.c"), afterToggle.deviceControlCustomBlockedPackages)
+    }
+
+    @Test
+    fun `AppPrefs deviceControlLaunchInPopup defaults true and persists false and true under json key`() {
+        val prefs = AppPrefs(tempFolder.root)
+        assertTrue(prefs.isDeviceControlLaunchInPopup())
+        assertTrue(prefs.read().deviceControlLaunchInPopup)
+
+        prefs.setDeviceControlLaunchInPopup(false)
+        val freshAfterFalse = AppPrefs(tempFolder.root)
+        assertFalse(freshAfterFalse.isDeviceControlLaunchInPopup())
+        assertFalse(freshAfterFalse.read().deviceControlLaunchInPopup)
+        var json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
+        assertTrue(json.has("device_control_launch_in_popup"))
+        assertFalse(json.getBoolean("device_control_launch_in_popup"))
+
+        freshAfterFalse.setDeviceControlLaunchInPopup(true)
+        val freshAfterTrue = AppPrefs(tempFolder.root)
+        assertTrue(freshAfterTrue.isDeviceControlLaunchInPopup())
+        assertTrue(freshAfterTrue.read().deviceControlLaunchInPopup)
+        json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
+        assertTrue(json.has("device_control_launch_in_popup"))
+        assertTrue(json.getBoolean("device_control_launch_in_popup"))
     }
 
     @Test
@@ -1304,4 +1764,42 @@ class DeviceControlTest {
         summary = "entry $index",
         outcome = AuditOutcome.OK,
     )
+}
+
+/**
+ * Geometry helper test runs under Robolectric because plain local unit tests with
+ * `isReturnDefaultValues = true` replace `android.graphics.Rect`'s constructor with a no-op,
+ * leaving its public fields zeroed. Robolectric's shadowed Rect preserves real bounds math.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class DeviceControlRouterGeometryTest {
+
+    @Test
+    fun `DeviceControlRouter computePopupLaunchBounds returns a portrait floating rect below status bar`() {
+        val screenWidth = 1080
+        val screenHeight = 2400
+        val bounds = DeviceControlRouter.computePopupLaunchBounds(screenWidth, screenHeight)
+
+        val left = bounds.left
+        val top = bounds.top
+        val right = bounds.right
+        val bottom = bounds.bottom
+        val width = right - left
+        val height = bottom - top
+
+        assertTrue("Popup bounds must have positive width and height: $bounds", width > 0 && height > 0)
+        assertTrue("Popup left must be >= 0 and right <= $screenWidth: $bounds", left >= 0 && right <= screenWidth)
+        assertTrue("Popup top must be >= 0 and bottom <= $screenHeight: $bounds", top >= 0 && bottom <= screenHeight)
+        assertTrue("Popup must start below the status bar (top >= 48px, got $top)", top >= 48)
+        assertTrue(
+            "Popup width must be approximately 78% of $screenWidth (got $width)",
+            width in 756..918,
+        )
+        assertTrue(
+            "Popup height must be approximately 52% of $screenHeight (got $height)",
+            height in 1123..1363,
+        )
+        assertTrue("Popup must be portrait (width < height), got ${width}x${height}", width < height)
+    }
 }

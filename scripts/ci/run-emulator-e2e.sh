@@ -2,7 +2,7 @@
 # Android emulator E2E runner + evidence collector for colab-tunnel.
 #
 # Layer 1: JVM/Robolectric unit tests + S23 Compose visual snapshots.
-# Layer 2: Instrumented E2E tests on a booted Android emulator (API 34 x86_64).
+# Layer 2: Instrumented E2E tests on a booted Android emulator (API 37 x86_64).
 #
 # Evidence (screenshots, screen recording, logcat, JUnit XML and visual-report.md)
 # is always collected from an EXIT trap, while the real non-zero exit status of
@@ -39,6 +39,7 @@ UNIT_EXIT=0
 E2E_EXIT=0
 SCREENRECORD_PID=""
 DEVICE_MODEL="unavailable"
+DEVICE_RELEASE="unavailable"
 DEVICE_API="unavailable"
 DEVICE_ABI="unavailable"
 DEVICE_WM_SIZE="unavailable"
@@ -132,7 +133,7 @@ collect_evidence() {
 
   local report_ok=true
   if ! python3 - "$ARTIFACTS_DIR" "$verdict" "$exit_code" "$UNIT_EXIT" "$E2E_EXIT" \
-      "$DEVICE_MODEL" "$DEVICE_API" "$DEVICE_ABI" "$DEVICE_WM_SIZE" <<'PY'
+      "$DEVICE_MODEL" "$DEVICE_RELEASE" "$DEVICE_API" "$DEVICE_ABI" "$DEVICE_WM_SIZE" <<'PY'
 import os
 import sys
 import urllib.parse
@@ -144,7 +145,7 @@ verdict = sys.argv[2]
 script_exit = sys.argv[3]
 unit_exit = sys.argv[4]
 e2e_exit = sys.argv[5]
-device_model, device_api, device_abi, device_wm_size = sys.argv[6:10]
+device_model, device_release, device_api, device_abi, device_wm_size = sys.argv[6:11]
 
 EXPECTED_SNAPSHOTS = [
     "01-onboarding.png",
@@ -231,7 +232,8 @@ lines = [
     f"- **Script exit code:** {script_exit}",
     (
         "- **Emulator:** "
-        f"model `{device_model}`, API level `{device_api}`, ABI `{device_abi}`, screen `{device_wm_size}`"
+        f"model `{device_model}`, Android release `{device_release}`, API level `{device_api}`, "
+        f"ABI `{device_abi}`, screen `{device_wm_size}`"
     ),
     "",
     "## Test Results",
@@ -386,9 +388,9 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
   fi
 
   if [[ "$device_ready" == "true" ]]; then
-    # Poll sys.boot_completed for up to 30s.
+    # Poll sys.boot_completed for up to 60s (API 37 cold boot can take longer).
     boot_completed=""
-    for ((attempt = 1; attempt <= 30; attempt++)); do
+    for ((attempt = 1; attempt <= 60; attempt++)); do
       boot_completed="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
       if [[ "$boot_completed" == "1" ]]; then
         break
@@ -396,20 +398,23 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
       sleep 1
     done
     if [[ "$boot_completed" != "1" ]]; then
-      echo "::warning::Emulator did not report sys.boot_completed=1 within 30s; continuing to Layer 2." >&2
+      echo "::warning::Emulator did not report sys.boot_completed=1 within 60s; continuing to Layer 2." >&2
     fi
 
     DEVICE_MODEL="$(adb shell getprop ro.product.model 2>/dev/null | tr -d '\r\n' || true)"
+    DEVICE_RELEASE="$(adb shell getprop ro.build.version.release 2>/dev/null | tr -d '\r\n' || true)"
     DEVICE_API="$(adb shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n' || true)"
     DEVICE_ABI="$(adb shell getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r\n' || true)"
     DEVICE_WM_SIZE="$(adb shell wm size 2>/dev/null | tr -d '\r\n' || true)"
     DEVICE_MODEL="${DEVICE_MODEL:-unavailable}"
+    DEVICE_RELEASE="${DEVICE_RELEASE:-unavailable}"
     DEVICE_API="${DEVICE_API:-unavailable}"
     DEVICE_ABI="${DEVICE_ABI:-unavailable}"
     DEVICE_WM_SIZE="${DEVICE_WM_SIZE:-unavailable}"
 
     echo "Device model: ${DEVICE_MODEL}"
-    echo "Device API level: ${DEVICE_API}"
+    echo "Device Android release (ro.build.version.release): ${DEVICE_RELEASE}"
+    echo "Device API level (ro.build.version.sdk): ${DEVICE_API}"
     echo "Device ABI: ${DEVICE_ABI}"
     echo "Device screen size: ${DEVICE_WM_SIZE}"
 
