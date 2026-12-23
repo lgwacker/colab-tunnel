@@ -100,9 +100,16 @@ fun SettingsSheet(
     var confirmWipe by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        val result = withContext(Dispatchers.IO) {
-            runCatching { vault.loadTunnelSettings() }
+        val loaded = withContext(Dispatchers.IO) {
+            val settingsResult = runCatching { vault.loadTunnelSettings() }
+            val prefs = runCatching { appPrefs.read() }.getOrNull()
+            Triple(
+                settingsResult,
+                prefs?.autoStartOnBoot ?: true,
+                prefs?.deviceControlEnabled ?: false,
+            )
         }
+        val result = loaded.first
         val settings = result.getOrNull()
         if (settings != null) {
             idleTimeout = settings.idleTimeoutSeconds
@@ -113,12 +120,8 @@ fun SettingsSheet(
                 result.exceptionOrNull()?.message ?: "erro desconhecido"
             }"
         }
-        autoStartOnBoot = withContext(Dispatchers.IO) {
-            runCatching { appPrefs.isAutoStartOnBoot() }.getOrDefault(true)
-        }
-        deviceControlEnabled = withContext(Dispatchers.IO) {
-            runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
-        }
+        autoStartOnBoot = loaded.second
+        deviceControlEnabled = loaded.third
         loading = false
     }
 

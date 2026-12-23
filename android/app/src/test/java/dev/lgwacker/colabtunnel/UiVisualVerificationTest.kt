@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
@@ -64,6 +65,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.io.FileOutputStream
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -121,17 +123,24 @@ class UiVisualVerificationTest {
         ZonedDateTime.of(2026, 4, 10, hour, minute, 0, 0, ZoneId.systemDefault()).toEpochSecond()
 
     private fun waitForUiCondition(
+        description: String,
         timeoutMillis: Long = 30_000L,
         condition: () -> Boolean,
     ) {
-        composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
-            if (condition()) {
-                true
-            } else {
-                Thread.sleep(15L)
-                false
+        try {
+            composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (condition()) {
+                    true
+                } else {
+                    Thread.sleep(15L)
+                    Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+                    composeTestRule.mainClock.advanceTimeByFrame()
+                    false
+                }
             }
+        } catch (e: ComposeTimeoutException) {
+            throw AssertionError("Timed out waiting for: $description", e)
         }
     }
 
@@ -457,7 +466,7 @@ class UiVisualVerificationTest {
 
         composeTestRule.onNodeWithContentDescription("Configurações").performClick()
         composeTestRule.waitForIdle()
-        waitForUiCondition {
+        waitForUiCondition("settings sheet open") {
             composeTestRule.onAllNodesWithText("Timeout de ociosidade")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -469,7 +478,7 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar").assertIsDisplayed()
 
         // Wait for the sheet's initial vault/prefs load to settle so the captured frame is deterministic.
-        waitForUiCondition {
+        waitForUiCondition("settings sheet initial load") {
             composeTestRule.onAllNodes(hasText("Salvar e aplicar") and isEnabled())
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -563,7 +572,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        waitForUiCondition {
+        waitForUiCondition("device control card armed") {
             composeTestRule.onAllNodesWithText("Controle Remoto (IA)")
                 .fetchSemanticsNodes()
                 .isNotEmpty() &&
@@ -621,7 +630,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        waitForUiCondition {
+        waitForUiCondition("device control onboarding steps visible") {
             composeTestRule.onAllNodesWithText("Ativação em 3 passos")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -745,7 +754,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        waitForUiCondition {
+        waitForUiCondition("device control security section visible") {
             composeTestRule.onAllNodesWithText("Segurança")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -785,13 +794,13 @@ class UiVisualVerificationTest {
         savePng(securityBitmap, "08-device-control-security-controls.png")
 
         composeTestRule.onNodeWithText("30m").performScrollTo().performClick()
-        waitForUiCondition {
+        waitForUiCondition("device control TTL preference updated to 30m") {
             appPrefs.read().deviceControlTtlMinutes == 30
         }
         assertEquals(30, appPrefs.read().deviceControlTtlMinutes)
 
         composeTestRule.onNodeWithText("Auditoria").performScrollTo().performClick()
-        waitForUiCondition {
+        waitForUiCondition("device control audit log visible") {
             composeTestRule.onAllNodesWithText("Auditoria local")
                 .fetchSemanticsNodes()
                 .isNotEmpty() &&
