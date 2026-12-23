@@ -124,8 +124,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacks(restoreImeRunnable)
         if (imeSuppressed.getAndSet(false) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
-                softKeyboardController.showMode =
-                    AccessibilityService.SoftKeyboardController.SHOW_MODE_AUTO
+                softKeyboardController.showMode = SHOW_MODE_AUTO
             } catch (_: Throwable) {
                 // Controller unavailable; keyboard state remains untouched.
             }
@@ -137,8 +136,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         mainHandler.removeCallbacks(restoreImeRunnable)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
-                softKeyboardController.showMode =
-                    AccessibilityService.SoftKeyboardController.SHOW_MODE_HIDDEN
+                softKeyboardController.showMode = SHOW_MODE_HIDDEN
                 imeSuppressed.set(true)
             } catch (_: Throwable) {
                 // Controller unavailable; proceed without IME suppression.
