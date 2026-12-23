@@ -20,6 +20,7 @@ REPORT_MD="$ARTIFACTS_DIR/visual-report.md"
 
 APP_ID="dev.lgwacker.colabtunnel"
 DEVICE_SCREENSHOT_DIR="/sdcard/Android/data/${APP_ID}/files/e2e-screenshots"
+DEVICE_PERSISTENT_SCREENSHOT_DIR="/data/local/tmp/colabtunnel-e2e"
 DEVICE_VIDEO_PATH="/sdcard/e2e-run.mp4"
 
 EXPECTED_SNAPSHOTS=(
@@ -67,7 +68,15 @@ collect_evidence() {
 
   mkdir -p "$SNAPSHOT_DIR" "$EMULATOR_DIR" "$UNIT_REPORT_DIR" "$CONNECTED_REPORT_DIR"
 
-  # Pull test-generated emulator screenshots when the device directory exists.
+  # Pull test-generated emulator screenshots. Prefer the uninstall-proof directory
+  # under /data/local/tmp because AGP removes /sdcard/Android/data/<app> when it
+  # uninstalls the APK at the end of connectedDebugAndroidTest.
+  if adb shell test -d "$DEVICE_PERSISTENT_SCREENSHOT_DIR" 2>/dev/null; then
+    echo "Pulling emulator screenshots from ${DEVICE_PERSISTENT_SCREENSHOT_DIR}..."
+    adb pull "$DEVICE_PERSISTENT_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_PERSISTENT_SCREENSHOT_DIR}." >&2
+  else
+    echo "No emulator screenshot directory found at ${DEVICE_PERSISTENT_SCREENSHOT_DIR}."
+  fi
   if adb shell test -d "$DEVICE_SCREENSHOT_DIR" 2>/dev/null; then
     echo "Pulling emulator screenshots from ${DEVICE_SCREENSHOT_DIR}..."
     adb pull "$DEVICE_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_SCREENSHOT_DIR}." >&2
@@ -392,7 +401,7 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
     echo "Device screen size: ${DEVICE_WM_SIZE}"
 
     # Clear stale screenshots/video from previous runs.
-    adb shell rm -rf "$DEVICE_VIDEO_PATH" "$DEVICE_SCREENSHOT_DIR" || true
+    adb shell rm -rf "$DEVICE_VIDEO_PATH" "$DEVICE_SCREENSHOT_DIR" "$DEVICE_PERSISTENT_SCREENSHOT_DIR" || true
 
     # Unlock/wake the emulator screen before running instrumentation.
     adb shell input keyevent 82 || true

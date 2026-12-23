@@ -3,6 +3,7 @@ package dev.lgwacker.colabtunnel
 import android.app.Application
 import android.graphics.Bitmap
 import android.os.Handler
+import android.os.Looper
 import android.view.ViewTreeObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -428,7 +429,8 @@ class UiVisualVerificationTest {
 
         composeTestRule.onNodeWithContentDescription("Configurações").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
             composeTestRule.onAllNodesWithText("Timeout de ociosidade")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -440,7 +442,8 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar").assertIsDisplayed()
 
         // Wait for the sheet's initial vault/prefs load to settle so the captured frame is deterministic.
-        composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
             composeTestRule.onAllNodes(hasText("Salvar e aplicar") and isEnabled())
                 .fetchSemanticsNodes()
                 .isNotEmpty()

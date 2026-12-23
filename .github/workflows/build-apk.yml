@@ -242,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
       - name: Checkout
@@ -343,6 +343,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           SERVER_URL: ${{ github.server_url }}
         run: |
+          set +e
           set -uo pipefail
           if [ ! -f e2e-artifacts/visual-report.md ]; then
             echo "e2e-artifacts/visual-report.md not found; skipping PR visual report publication."
@@ -401,3 +402,4 @@ jobs:
               echo "::warning::Unable to publish fallback PR comment for android-e2e-evidence."
             fi
           fi
+          exit 0

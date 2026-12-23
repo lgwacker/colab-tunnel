@@ -18,6 +18,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import androidx.test.uiautomator.UiDevice
 import dev.lgwacker.colabtunnel.mobile.Mobile
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -26,6 +27,7 @@ import org.junit.runner.RunWith
 import java.io.File
 
 private const val SCREENSHOT_DIR = "e2e-screenshots"
+private const val PERSISTENT_SCREENSHOT_DIR = "/data/local/tmp/colabtunnel-e2e"
 private const val MIN_SCREENSHOT_BYTES = 5_000L
 private const val SCREENSHOT_SETTLE_MS = 350L
 private const val SAMPLE_GRID_SIZE = 24
@@ -158,6 +160,14 @@ class AppSmokeE2ETest {
         } finally {
             bitmap.recycle()
         }
+
+        val uiDevice = UiDevice.getInstance(instrumentation)
+        val destPath = "$PERSISTENT_SCREENSHOT_DIR/$fileName"
+        uiDevice.executeShellCommand(
+            "mkdir -p $PERSISTENT_SCREENSHOT_DIR && cp '${screenshotFile.absolutePath}' '$destPath'",
+        )
+        val copied = uiDevice.executeShellCommand("test -s '$destPath' && echo OK").trim()
+        assertEquals("Expected screenshot copied to $destPath", "OK", copied)
     }
 
     private fun countNonBlackGridPixels(bitmap: Bitmap): Int {
