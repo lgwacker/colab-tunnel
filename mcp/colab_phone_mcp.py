@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, TextIO
 
@@ -22,7 +23,7 @@ DEFAULT_PORT = 49380
 PORT_ENV_VAR = "COLAB_PHONE_PORT"
 HTTP_TIMEOUT_SECONDS = 45.0
 SERVER_NAME = "colab-phone"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_BODY_SNIPPET = 300
 
@@ -47,6 +48,11 @@ ERROR_GUIDANCE: dict[str, str] = {
     "ACCESSIBILITY_UNAVAILABLE": (
         "The Android Accessibility Service is not enabled on the phone; enable it "
         "in Android Settings > Accessibility > Colab Tunnel."
+    ),
+    "WINDOW_NOT_FOUND": (
+        "No accessibility window matched the requested window_package. Call "
+        "phone_ui_tree without window_package (or phone_status) to inspect the "
+        "available windows/packages, then retry with the correct package."
     ),
 }
 
@@ -276,9 +282,20 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Read the pruned Android accessibility tree of the current screen "
             "(package, window title, node count, truncation flag, and nodes with "
-            "ids, text, and bounds)."
+            "ids, text, and bounds). Optionally target a specific window by "
+            "window_package."
         ),
-        "inputSchema": _schema(),
+        "inputSchema": _schema(
+            {
+                "window_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name whose window should be "
+                        "inspected instead of the active window."
+                    ),
+                },
+            }
+        ),
     },
     {
         "name": "phone_screenshot",
@@ -312,6 +329,12 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "If true, perform a long-press instead of a tap.",
                 },
+                "window_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name of the window to target."
+                    ),
+                },
             }
         ),
     },
@@ -335,6 +358,12 @@ TOOLS: list[dict[str, Any]] = [
                 "submit": {
                     "type": "boolean",
                     "description": "Submit/enter after typing.",
+                },
+                "window_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name of the window to target."
+                    ),
                 },
             },
             required=["text"],
@@ -364,6 +393,12 @@ TOOLS: list[dict[str, Any]] = [
                 "duration_ms": {
                     "type": "integer",
                     "description": "Swipe duration in milliseconds.",
+                },
+                "window_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name of the window to target."
+                    ),
                 },
             }
         ),
@@ -407,6 +442,14 @@ TOOLS: list[dict[str, Any]] = [
                 "url": {
                     "type": "string",
                     "description": "URL to open in the browser.",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["popup", "fullscreen"],
+                    "description": (
+                        "Window mode to open the app in: popup (floating/split "
+                        "window) or fullscreen."
+                    ),
                 },
             }
         ),
@@ -478,6 +521,27 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {
                     "type": "string",
                     "description": "Text to place on the clipboard when setting.",
+                },
+            }
+        ),
+    },
+    {
+        "name": "phone_done",
+        "description": (
+            "Mark the current phone task as finished, optionally restoring the "
+            "previous app/window and showing a message to the user."
+        ),
+        "inputSchema": _schema(
+            {
+                "message": {
+                    "type": "string",
+                    "description": "Optional message to show the user when done.",
+                },
+                "return_to_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name to return to after finishing."
+                    ),
                 },
             }
         ),
@@ -566,6 +630,7 @@ class PhoneMCPServer:
             "phone_list_apps": self._tool_list_apps,
             "phone_media": self._tool_media,
             "phone_clipboard": self._tool_clipboard,
+            "phone_done": self._tool_done,
         }
 
     def close(self) -> None:
@@ -593,7 +658,14 @@ class PhoneMCPServer:
         return self._json_tool("GET", "/v1/status")
 
     def _tool_ui_tree(self, args: dict[str, Any]) -> dict[str, Any]:
-        return self._json_tool("GET", "/v1/ui-tree")
+        path = "/v1/ui-tree"
+        window_package = args.get("window_package")
+        if isinstance(window_package, str):
+            stripped = window_package.strip()
+            if stripped:
+                query = urllib.parse.urlencode({"window_package": stripped})
+                path = f"/v1/ui-tree?{query}"
+        return self._json_tool("GET", path)
 
     def _tool_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
         response = self._http("GET", "/v1/screenshot")
@@ -663,6 +735,9 @@ class PhoneMCPServer:
                 )
             return self._json_tool("POST", "/v1/clipboard", {"text": text})
         return self._json_tool("GET", "/v1/clipboard")
+
+    def _tool_done(self, args: dict[str, Any]) -> dict[str, Any]:
+        return self._json_tool("POST", "/v1/done", dict(args))
 
     # ----- MCP tool dispatch -----
 

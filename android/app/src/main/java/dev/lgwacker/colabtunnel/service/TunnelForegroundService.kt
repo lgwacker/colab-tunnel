@@ -902,6 +902,19 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         notificationManager.createNotificationChannel(approvalChannel)
+
+        val feedbackChannel = NotificationChannel(
+            FEEDBACK_NOTIFICATION_CHANNEL_ID,
+            getString(R.string.feedback_notification_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = getString(R.string.feedback_notification_channel_description)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 120L)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+        notificationManager.createNotificationChannel(feedbackChannel)
     }
 
     private fun buildNotification(
@@ -1184,6 +1197,62 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
 
     override fun cancelTier2Approval(requestId: String) {
         runOnMain { cancelTier2ApprovalOnMain(requestId) }
+    }
+
+    override fun showFeedbackNotification(
+        title: String,
+        message: String,
+        returnToPackage: String,
+        notificationId: Int,
+    ) {
+        runOnMain {
+            showFeedbackNotificationOnMain(title, message, returnToPackage, notificationId)
+        }
+    }
+
+    private fun showFeedbackNotificationOnMain(
+        title: String,
+        message: String,
+        returnToPackage: String,
+        notificationId: Int,
+    ) {
+        if (destroyed || !canPostNotifications()) return
+        val returnIntent = if (returnToPackage.isNotBlank()) {
+            packageManager.getLaunchIntentForPackage(returnToPackage)?.apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+                )
+            }
+        } else {
+            null
+        } ?: Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val returnPendingIntent = PendingIntent.getActivity(
+            this,
+            notificationId,
+            returnIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, FEEDBACK_NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_tunnel_notification)
+            .setContentTitle(title.ifBlank { "Controle Remoto" })
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentIntent(returnPendingIntent)
+            .addAction(0, "Voltar ao T3", returnPendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setVibrate(longArrayOf(0L, 120L))
+            .build()
+        try {
+            notificationManager.notify(notificationId, notification)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao publicar notificação de feedback do controle", t)
+        }
     }
 
     private fun showTier2ApprovalOnMain(requestId: String, summary: String) {
@@ -1554,6 +1623,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         const val EXTRA_APPROVAL_REQUEST_ID = "approval_request_id"
         const val EXTRA_ARM_TTL_MINUTES = "arm_ttl_minutes"
         const val APPROVAL_NOTIFICATION_CHANNEL_ID = "colab_tunnel_approvals"
+        const val FEEDBACK_NOTIFICATION_CHANNEL_ID = "colab_tunnel_feedback"
 
         private const val APPROVAL_TIMEOUT_MS = 30_000L
         private const val APPROVAL_NOTIFICATION_TIMEOUT_MS = APPROVAL_TIMEOUT_MS + 1_000L

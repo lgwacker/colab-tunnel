@@ -125,7 +125,10 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
-    testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    // Espresso 3.5.x probes the removed hidden InputManager.getInstance() on API 37;
+    // 3.7.0 keeps Compose tests working on Robolectric SDK 37 and Android 17 devices.
+    testImplementation("androidx.test.espresso:espresso-core:3.7.0")
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("androidx.test:core-ktx:1.6.1")
 
@@ -135,4 +138,5 @@ dependencies {
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
 }

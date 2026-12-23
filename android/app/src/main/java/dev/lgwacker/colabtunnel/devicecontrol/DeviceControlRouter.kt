@@ -1,5 +1,6 @@
 package dev.lgwacker.colabtunnel.devicecontrol
 
+import android.app.ActivityOptions
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -8,24 +9,34 @@ import android.content.Intent
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import dev.lgwacker.colabtunnel.mobile.DeviceControlHandler
 import dev.lgwacker.colabtunnel.mobile.DeviceControlResponse
 import dev.lgwacker.colabtunnel.security.AppPrefs
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-/** Host used by [DeviceControlRouter] to show/cancel the Tier 2 approval notification. */
+/** Host used by [DeviceControlRouter] to show/cancel approval and feedback notifications. */
 interface DeviceControlApprovalHost {
     fun showTier2Approval(requestId: String, summary: String)
     fun cancelTier2Approval(requestId: String)
+    fun showFeedbackNotification(
+        title: String,
+        message: String,
+        returnToPackage: String,
+        notificationId: Int,
+    ) {}
 }
 
 /**
@@ -39,11 +50,17 @@ class DeviceControlRouter(
     private val approvalHost: DeviceControlApprovalHost,
     private val appPrefs: AppPrefs = AppPrefs(context),
     private val auditLog: AuditLogStore = AuditLogStore(context),
+    private val windowInspector: ((String?) -> ActiveWindowSnapshot?)? = null,
+    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : DeviceControlHandler {
 
     private val appContext: Context = context.applicationContext ?: context
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gate: DeviceControlGate get() = DeviceControlBridge.gate
+    private val lastTier3FeedbackElapsedMs = AtomicLong(Long.MIN_VALUE)
+
+    @Volatile
+    private var lastSourcePackage: String = ""
 
     override fun handleDeviceControl(
         method: String,
@@ -51,9 +68,10 @@ class DeviceControlRouter(
         body: ByteArray?,
     ): DeviceControlResponse {
         val upperMethod = method.trim().uppercase(Locale.US)
+        val queryParams = parseQueryParams(path)
         val cleanPath = normalizePath(path)
         val result = try {
-            route(upperMethod, cleanPath, body)
+            route(upperMethod, cleanPath, queryParams, body)
         } catch (t: Throwable) {
             Log.e(TAG, "Erro não tratado em device control", t)
             errorResult(
@@ -63,6 +81,13 @@ class DeviceControlRouter(
                 outcome = AuditOutcome.ERROR,
                 summary = "exceção: ${t.javaClass.simpleName}",
             )
+        }
+        if (result.statusCode == 403 && result.outcome == AuditOutcome.BLOCKED_TIER3) {
+            try {
+                notifyTier3BlockedIfAllowed(result.targetPackage, result.errorMessage)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao notificar bloqueio Tier 3", t)
+            }
         }
         try {
             auditLog.append(
@@ -89,7 +114,12 @@ class DeviceControlRouter(
     // Dispatch and policy
     // ---------------------------------------------------------------------
 
-    private fun route(method: String, path: String, body: ByteArray?): RouteResult {
+    private fun route(
+        method: String,
+        path: String,
+        queryParams: Map<String, String>,
+        body: ByteArray?,
+    ): RouteResult {
         if (!DeviceControlBridge.isArmed()) {
             return disarmedResult("requisição com controle desarmado")
         }
@@ -118,6 +148,9 @@ class DeviceControlRouter(
         if (method == "GET" && path == "/v1/status") {
             return handleStatus()
         }
+        if (method == "POST" && path == "/v1/done") {
+            return handleDone(body)
+        }
         val prefs = try {
             appPrefs.read()
         } catch (t: Throwable) {
@@ -134,7 +167,27 @@ class DeviceControlRouter(
         if (method == "GET" && path == "/v1/apps") {
             return handleApps(customBlocked)
         }
+        val windowPackage = queryParams["window_package"]?.trim()?.takeIf { it.isNotEmpty() }
         val service = DeviceControlBridge.accessibilityService
+        if (method == "POST" && path == "/v1/open-app") {
+            if (service == null && windowInspector == null) {
+                return errorResult(
+                    statusCode = 503,
+                    code = CODE_ACCESSIBILITY_UNAVAILABLE,
+                    message = "Serviço de acessibilidade desconectado",
+                    outcome = AuditOutcome.ERROR,
+                    summary = "acessibilidade indisponível",
+                )
+            }
+            return handleOpenApp(
+                service = service,
+                windowPackage = windowPackage,
+                body = body,
+                customBlocked = customBlocked,
+                defaultLaunchInPopup = prefs.deviceControlLaunchInPopup,
+            )
+        }
+        val accessibility = service
             ?: return errorResult(
                 statusCode = 503,
                 code = CODE_ACCESSIBILITY_UNAVAILABLE,
@@ -143,16 +196,15 @@ class DeviceControlRouter(
                 summary = "acessibilidade indisponível",
             )
         return when {
-            method == "GET" && path == "/v1/ui-tree" -> handleUiTree(service, customBlocked)
-            method == "GET" && path == "/v1/screenshot" -> handleScreenshot(service, customBlocked)
-            method == "POST" && path == "/v1/click" -> handleClick(service, body, customBlocked)
-            method == "POST" && path == "/v1/type" -> handleType(service, body, customBlocked, tier)
-            method == "POST" && path == "/v1/swipe" -> handleSwipe(service, body, customBlocked)
-            method == "POST" && path == "/v1/key" -> handleKey(service, body, customBlocked)
-            method == "POST" && path == "/v1/open-app" -> handleOpenApp(service, body, customBlocked)
-            method == "POST" && path == "/v1/media" -> handleMedia(service, body, customBlocked)
-            method == "GET" && path == "/v1/clipboard" -> handleClipboardGet(service, customBlocked)
-            method == "POST" && path == "/v1/clipboard" -> handleClipboardSet(service, body, customBlocked, tier)
+            method == "GET" && path == "/v1/ui-tree" -> handleUiTree(accessibility, customBlocked, windowPackage)
+            method == "GET" && path == "/v1/screenshot" -> handleScreenshot(accessibility, customBlocked)
+            method == "POST" && path == "/v1/click" -> handleClick(accessibility, body, customBlocked)
+            method == "POST" && path == "/v1/type" -> handleType(accessibility, body, customBlocked, tier)
+            method == "POST" && path == "/v1/swipe" -> handleSwipe(accessibility, body, customBlocked)
+            method == "POST" && path == "/v1/key" -> handleKey(accessibility, body, customBlocked)
+            method == "POST" && path == "/v1/media" -> handleMedia(accessibility, body, customBlocked)
+            method == "GET" && path == "/v1/clipboard" -> handleClipboardGet(accessibility, customBlocked)
+            method == "POST" && path == "/v1/clipboard" -> handleClipboardSet(accessibility, body, customBlocked, tier)
             else -> errorResult(
                 statusCode = 404,
                 code = CODE_NOT_FOUND,
@@ -160,6 +212,30 @@ class DeviceControlRouter(
                 outcome = AuditOutcome.ERROR,
                 summary = "endpoint desconhecido",
             )
+        }
+    }
+
+    private fun handleDone(body: ByteArray?): RouteResult {
+        val json = parseJsonBody(body)
+            ?: return badRequest("Corpo JSON inválido", "done corpo inválido")
+        val message = json.optString("message").trim().ifEmpty { "Tarefa concluída" }.take(500)
+        val returnToPackage = json.optString("return_to_package").trim()
+            .ifEmpty { defaultReturnToPackage() }
+            .take(MAX_PACKAGE_CHARS)
+        try {
+            approvalHost.showFeedbackNotification(
+                title = "Agente concluiu",
+                message = message,
+                returnToPackage = returnToPackage,
+                notificationId = FEEDBACK_DONE_NOTIFICATION_ID,
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao exibir notificação de conclusão", t)
+        }
+        return okResult(targetPackage = returnToPackage, summary = "done: $message") {
+            put("action", "done")
+            put("message", message)
+            put("return_to_package", returnToPackage)
         }
     }
 
@@ -180,11 +256,7 @@ class DeviceControlRouter(
         }
         val customBlocked = prefs?.deviceControlCustomBlockedPackages.orEmpty()
         val service = DeviceControlBridge.accessibilityService
-        val active = try {
-            service?.inspectActiveWindow()
-        } catch (_: Throwable) {
-            null
-        }
+        val active = inspectWindowForRouter(service, null, customBlocked)
         val foregroundPackage = active?.packageName.orEmpty()
         val foregroundBlocked = if (active != null) {
             gate.evaluateWindowAccess(
@@ -195,9 +267,16 @@ class DeviceControlRouter(
                 customBlocked = customBlocked,
                 hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
                 isAction = false,
+                headerTexts = active.headerTexts,
+                headerViewIds = active.headerViewIds,
             ).blocked
         } else {
             false
+        }
+        val visibleWindows = try {
+            service?.listVisibleAppWindows().orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
         }
         return okResult(targetPackage = foregroundPackage, summary = "status") {
             put("armed", snapshot.armed)
@@ -213,6 +292,82 @@ class DeviceControlRouter(
             put("foreground_blocked", foregroundBlocked)
             put("api_level", Build.VERSION.SDK_INT)
             put("android_api_level", Build.VERSION.SDK_INT)
+            put("android_release", Build.VERSION.RELEASE ?: "")
+            put("device_model", Build.MODEL ?: "")
+            put("manufacturer", Build.MANUFACTURER ?: "")
+            put("one_ui_version", readOneUiVersion())
+            put(
+                "windows",
+                JSONArray().apply {
+                    visibleWindows.forEach { put(it.toJsonObject()) }
+                },
+            )
+        }
+    }
+
+    private fun inspectWindowForRouter(
+        service: DeviceControlAccessibilityService?,
+        windowPackage: String?,
+        customBlocked: Collection<String>,
+    ): ActiveWindowSnapshot? {
+        if (windowInspector != null) {
+            return try {
+                windowInspector.invoke(windowPackage)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha no inspetor de janelas injetado", t)
+                null
+            }
+        }
+        return try {
+            service?.inspectActiveWindow(windowPackage, customBlocked)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun recordSourcePackage(packageName: String?) {
+        val trimmed = packageName?.trim().orEmpty()
+        if (trimmed.isEmpty()) return
+        if (trimmed.equals(DeviceControlGate.SELF_PACKAGE, ignoreCase = true)) return
+        lastSourcePackage = trimmed
+    }
+
+    private fun defaultReturnToPackage(): String =
+        lastSourcePackage.ifBlank { DEFAULT_RETURN_PACKAGE }
+
+    private fun readOneUiVersion(): String = try {
+        val semPlatformInt = Build.VERSION::class.java
+            .getField("SEM_PLATFORM_INT")
+            .getInt(null)
+        formatOneUiVersion(semPlatformInt)
+    } catch (_: Throwable) {
+        ""
+    }
+
+    private fun notifyTier3BlockedIfAllowed(targetPackage: String, errorMessage: String) {
+        val now = elapsedRealtimeMs()
+        while (true) {
+            val previous = lastTier3FeedbackElapsedMs.get()
+            if (previous != Long.MIN_VALUE && now - previous < TIER3_FEEDBACK_THROTTLE_MS) return
+            if (lastTier3FeedbackElapsedMs.compareAndSet(previous, now)) break
+        }
+        val pkg = targetPackage.trim()
+        val detail = errorMessage.trim()
+        val message = when {
+            detail.isNotEmpty() && pkg.isNotEmpty() && !detail.contains(pkg) -> "$detail ($pkg)"
+            detail.isNotEmpty() -> detail
+            pkg.isNotEmpty() -> "Ação bloqueada em $pkg"
+            else -> "Ação bloqueada pela política de segurança"
+        }
+        try {
+            approvalHost.showFeedbackNotification(
+                title = "⛔ Ação bloqueada (Tier 3)",
+                message = message,
+                returnToPackage = defaultReturnToPackage(),
+                notificationId = FEEDBACK_TIER3_NOTIFICATION_ID,
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao exibir notificação de bloqueio Tier 3", t)
         }
     }
 
@@ -222,13 +377,36 @@ class DeviceControlRouter(
     }
 
     private fun authorizeWindow(
-        service: DeviceControlAccessibilityService,
+        service: DeviceControlAccessibilityService?,
         customBlocked: Collection<String>,
         isAction: Boolean,
         actionName: String,
+        windowPackage: String? = null,
     ): WindowAuthorization {
-        val active = service.inspectActiveWindow()
-            ?: return WindowAuthorization.Denied(
+        val requested = windowPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val active = if (windowInspector != null) {
+            try {
+                windowInspector.invoke(requested)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha no inspetor de janelas injetado", t)
+                null
+            }
+        } else {
+            service?.inspectActiveWindow(requested, customBlocked)
+        } ?: run {
+            if (requested != null) {
+                return WindowAuthorization.Denied(
+                    errorResult(
+                        statusCode = 404,
+                        code = CODE_WINDOW_NOT_FOUND,
+                        message = "Janela não encontrada para o pacote: $requested",
+                        outcome = AuditOutcome.ERROR,
+                        targetPackage = requested,
+                        summary = "$actionName janela não encontrada",
+                    ),
+                )
+            }
+            return WindowAuthorization.Denied(
                 errorResult(
                     statusCode = 503,
                     code = CODE_ACCESSIBILITY_UNAVAILABLE,
@@ -237,6 +415,7 @@ class DeviceControlRouter(
                     summary = "$actionName sem janela ativa",
                 ),
             )
+        }
         val check = gate.evaluateWindowAccess(
             packageName = active.packageName,
             windowTitle = active.windowTitle,
@@ -245,9 +424,11 @@ class DeviceControlRouter(
             customBlocked = customBlocked,
             hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
             isAction = isAction,
+            headerTexts = active.headerTexts,
+            headerViewIds = active.headerViewIds,
         )
         if (check.blocked) {
-            service.clearNodeCache()
+            service?.clearNodeCache()
             return WindowAuthorization.Denied(
                 errorResult(
                     statusCode = 403,
@@ -345,15 +526,28 @@ class DeviceControlRouter(
     private fun handleUiTree(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
+        windowPackage: String? = null,
     ): RouteResult {
-        val tree = service.capturePrunedUiTree()
-            ?: return errorResult(
-                statusCode = 503,
-                code = CODE_ACCESSIBILITY_UNAVAILABLE,
-                message = "Nenhuma janela ativa acessível",
-                outcome = AuditOutcome.ERROR,
-                summary = "ui-tree sem janela ativa",
-            )
+        val requested = windowPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val tree = service.capturePrunedUiTree(requested, customBlocked)
+            ?: return if (requested != null) {
+                errorResult(
+                    statusCode = 404,
+                    code = CODE_WINDOW_NOT_FOUND,
+                    message = "Janela não encontrada para o pacote: $requested",
+                    outcome = AuditOutcome.ERROR,
+                    targetPackage = requested,
+                    summary = "ui-tree janela não encontrada",
+                )
+            } else {
+                errorResult(
+                    statusCode = 503,
+                    code = CODE_ACCESSIBILITY_UNAVAILABLE,
+                    message = "Nenhuma janela ativa acessível",
+                    outcome = AuditOutcome.ERROR,
+                    summary = "ui-tree sem janela ativa",
+                )
+            }
         val texts = ArrayList<String>(tree.nodes.size)
         val viewIds = ArrayList<String>(tree.nodes.size)
         for (node in tree.nodes) {
@@ -369,6 +563,8 @@ class DeviceControlRouter(
             customBlocked = customBlocked,
             hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
             isAction = false,
+            headerTexts = tree.headerTexts,
+            headerViewIds = tree.headerViewIds,
         )
         if (check.blocked) {
             service.clearNodeCache()
@@ -381,6 +577,9 @@ class DeviceControlRouter(
                 summary = "ui-tree bloqueado (${check.code.ifBlank { "BLOCKED" }})",
             )
         }
+        if (requested == null) {
+            recordSourcePackage(tree.packageName)
+        }
         return RouteResult(
             statusCode = 200,
             contentType = CONTENT_TYPE_JSON,
@@ -391,6 +590,72 @@ class DeviceControlRouter(
         )
     }
 
+    private data class BlockedWindowMatch(
+        val window: ActiveWindowSnapshot,
+        val check: BlockCheckResult,
+    )
+
+    private fun findBlockedVisibleWindow(
+        service: DeviceControlAccessibilityService,
+        customBlocked: Collection<String>,
+        isAction: Boolean,
+    ): BlockedWindowMatch? {
+        val windows = service.inspectAllVisibleAppWindows()
+        for (window in windows) {
+            val check = gate.evaluateWindowAccess(
+                packageName = window.packageName,
+                windowTitle = window.windowTitle,
+                nodeTexts = window.nodeTexts,
+                viewIds = window.viewIds,
+                customBlocked = customBlocked,
+                hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
+                isAction = isAction,
+                headerTexts = window.headerTexts,
+                headerViewIds = window.headerViewIds,
+            )
+            if (check.blocked) return BlockedWindowMatch(window, check)
+        }
+        return null
+    }
+
+    private fun findBlockedWindowCovering(
+        service: DeviceControlAccessibilityService,
+        customBlocked: Collection<String>,
+        points: List<Pair<Double, Double>>,
+        isAction: Boolean,
+    ): BlockedWindowMatch? {
+        val windows = service.inspectAllVisibleAppWindows()
+        for (window in windows) {
+            val bounds = window.bounds ?: continue
+            if (bounds.width() <= 0 || bounds.height() <= 0) continue
+            val covers = points.any { (x, y) -> bounds.contains(x.toInt(), y.toInt()) }
+            if (!covers) continue
+            val check = gate.evaluateWindowAccess(
+                packageName = window.packageName,
+                windowTitle = window.windowTitle,
+                nodeTexts = window.nodeTexts,
+                viewIds = window.viewIds,
+                customBlocked = customBlocked,
+                hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
+                isAction = isAction,
+                headerTexts = window.headerTexts,
+                headerViewIds = window.headerViewIds,
+            )
+            if (check.blocked) return BlockedWindowMatch(window, check)
+        }
+        return null
+    }
+
+    private fun blockedOverlayResult(actionName: String, match: BlockedWindowMatch): RouteResult =
+        errorResult(
+            statusCode = 403,
+            code = match.check.code.ifBlank { DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP },
+            message = match.check.reason.ifBlank { "Janela bloqueada cobre o ponto de toque" },
+            outcome = AuditOutcome.BLOCKED_TIER3,
+            targetPackage = match.window.packageName,
+            summary = "$actionName bloqueado por janela visível (${match.check.code.ifBlank { "BLOCKED" }})",
+        )
+
     private fun handleScreenshot(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
@@ -400,6 +665,30 @@ class DeviceControlRouter(
         ) {
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
+        }
+        // Fail-closed multi-window pre-check: never expose pixels while a Tier 3 window is visible.
+        val visibleBlocked = try {
+            findBlockedVisibleWindow(service, customBlocked, isAction = false)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao verificar janelas visíveis para screenshot", t)
+            return errorResult(
+                statusCode = 403,
+                code = DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                message = "Não foi possível verificar janelas visíveis",
+                outcome = AuditOutcome.BLOCKED_TIER3,
+                targetPackage = active.packageName,
+                summary = "screenshot bloqueado: janelas não verificadas",
+            )
+        }
+        if (visibleBlocked != null) {
+            return errorResult(
+                statusCode = 403,
+                code = visibleBlocked.check.code.ifBlank { DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP },
+                message = visibleBlocked.check.reason.ifBlank { "Janela visível bloqueada pela política" },
+                outcome = AuditOutcome.BLOCKED_TIER3,
+                targetPackage = visibleBlocked.window.packageName,
+                summary = "screenshot bloqueado (${visibleBlocked.check.code.ifBlank { "BLOCKED" }} janela visível)",
+            )
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return errorResult(
@@ -451,6 +740,8 @@ class DeviceControlRouter(
             customBlocked = customBlocked,
             hasPendingApproval = DeviceControlBridge.hasPendingApprovals(),
             isAction = false,
+            headerTexts = after.headerTexts,
+            headerViewIds = after.headerViewIds,
         )
         if (recheck.blocked) {
             return errorResult(
@@ -460,6 +751,22 @@ class DeviceControlRouter(
                 outcome = AuditOutcome.BLOCKED_TIER3,
                 targetPackage = after.packageName,
                 summary = "screenshot bloqueado após captura",
+            )
+        }
+        val postVisibleBlocked = try {
+            findBlockedVisibleWindow(service, customBlocked, isAction = false)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao reverificar janelas visíveis após screenshot", t)
+            null
+        }
+        if (postVisibleBlocked != null) {
+            return errorResult(
+                statusCode = 403,
+                code = postVisibleBlocked.check.code.ifBlank { DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP },
+                message = postVisibleBlocked.check.reason.ifBlank { "Janela sensível visível durante a captura" },
+                outcome = AuditOutcome.BLOCKED_TIER3,
+                targetPackage = postVisibleBlocked.window.packageName,
+                summary = "screenshot bloqueado após captura: janela visível",
             )
         }
         return RouteResult(
@@ -503,9 +810,16 @@ class DeviceControlRouter(
         val longClick = json.optBoolean("long_click", false) ||
             json.optBoolean("long", false) ||
             json.optBoolean("longClick", false)
+        val windowPackage = json.optString("window_package").trim().takeIf { it.isNotEmpty() }
         val actionName = if (longClick) "long_click" else "click"
         val active = when (
-            val auth = authorizeWindow(service, customBlocked, isAction = true, actionName = actionName)
+            val auth = authorizeWindow(
+                service = service,
+                customBlocked = customBlocked,
+                isAction = true,
+                actionName = actionName,
+                windowPackage = windowPackage,
+            )
         ) {
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
@@ -536,6 +850,27 @@ class DeviceControlRouter(
                     targetPackage = active.packageName,
                     summary = "$actionName ponto fora da janela",
                 )
+            }
+            val blockedOverlay = try {
+                findBlockedWindowCovering(
+                    service = service,
+                    customBlocked = customBlocked,
+                    points = listOf(x.toDouble() to y.toDouble()),
+                    isAction = true,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao verificar janelas visíveis no $actionName", t)
+                return errorResult(
+                    statusCode = 403,
+                    code = DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                    message = "Não foi possível verificar janelas visíveis",
+                    outcome = AuditOutcome.BLOCKED_TIER3,
+                    targetPackage = active.packageName,
+                    summary = "$actionName bloqueado: janelas não verificadas",
+                )
+            }
+            if (blockedOverlay != null) {
+                return blockedOverlayResult(actionName, blockedOverlay)
             }
         }
         if (!DeviceControlBridge.isArmed()) {
@@ -591,8 +926,15 @@ class DeviceControlRouter(
         val nodeId = if (rawNodeId.isEmpty()) null else rawNodeId
         val clear = json.optBoolean("clear", false) || json.optBoolean("clear_first", false)
         val submit = json.optBoolean("submit", false)
+        val windowPackage = json.optString("window_package").trim().takeIf { it.isNotEmpty() }
         val active = when (
-            val auth = authorizeWindow(service, customBlocked, isAction = true, actionName = "type")
+            val auth = authorizeWindow(
+                service = service,
+                customBlocked = customBlocked,
+                isAction = true,
+                actionName = "type",
+                windowPackage = windowPackage,
+            )
         ) {
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
@@ -620,7 +962,7 @@ class DeviceControlRouter(
         if (!DeviceControlBridge.isArmed()) {
             return disarmedResult("type desarmado")
         }
-        val ok = service.typeText(nodeId, textValue, clear)
+        val ok = service.typeText(nodeId, textValue, clear, windowPackage)
         if (!ok) {
             return errorResult(
                 statusCode = 500,
@@ -680,6 +1022,7 @@ class DeviceControlRouter(
         val rawDirection = json.optString("direction").trim()
             .lowercase(Locale.US)
             .removePrefix("swipe_")
+        val windowPackage = json.optString("window_package").trim().takeIf { it.isNotEmpty() }
         if (hasPointCoords) {
             if (rawX1 == null || rawY1 == null || rawX2 == null || rawY2 == null) {
                 return badRequest("Coordenadas x1/y1/x2/y2 são obrigatórias", "swipe coordenadas inválidas")
@@ -688,7 +1031,13 @@ class DeviceControlRouter(
             return badRequest("Informe direction, id ou x1/y1/x2/y2", "swipe sem alvo")
         }
         val active = when (
-            val auth = authorizeWindow(service, customBlocked, isAction = true, actionName = "swipe")
+            val auth = authorizeWindow(
+                service = service,
+                customBlocked = customBlocked,
+                isAction = true,
+                actionName = "swipe",
+                windowPackage = windowPackage,
+            )
         ) {
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
@@ -791,6 +1140,31 @@ class DeviceControlRouter(
                 summary = "swipe fora da janela",
             )
         }
+        val blockedOverlay = try {
+            findBlockedWindowCovering(
+                service = service,
+                customBlocked = customBlocked,
+                points = listOf(
+                    x1 to y1,
+                    ((x1 + x2) / 2.0) to ((y1 + y2) / 2.0),
+                    x2 to y2,
+                ),
+                isAction = true,
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao verificar janelas visíveis no swipe", t)
+            return errorResult(
+                statusCode = 403,
+                code = DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                message = "Não foi possível verificar janelas visíveis",
+                outcome = AuditOutcome.BLOCKED_TIER3,
+                targetPackage = active.packageName,
+                summary = "swipe bloqueado: janelas não verificadas",
+            )
+        }
+        if (blockedOverlay != null) {
+            return blockedOverlayResult("swipe", blockedOverlay)
+        }
         if (!DeviceControlBridge.isArmed()) {
             return disarmedResult("swipe desarmado")
         }
@@ -871,9 +1245,11 @@ class DeviceControlRouter(
     }
 
     private fun handleOpenApp(
-        service: DeviceControlAccessibilityService,
+        service: DeviceControlAccessibilityService?,
+        windowPackage: String?,
         body: ByteArray?,
         customBlocked: Collection<String>,
+        defaultLaunchInPopup: Boolean,
     ): RouteResult {
         val json = parseJsonBody(body)
             ?: return badRequest("Corpo JSON inválido", "open-app corpo inválido")
@@ -885,16 +1261,29 @@ class DeviceControlRouter(
         if (url == null && packageName == null && query == null) {
             return badRequest("Informe package, query ou url", "open-app sem alvo")
         }
+        val rawMode = json.optString("mode").trim().lowercase(Locale.US)
+        val mode = when {
+            rawMode.isEmpty() -> if (defaultLaunchInPopup) MODE_POPUP else MODE_FULLSCREEN
+            rawMode == MODE_POPUP || rawMode == MODE_FULLSCREEN -> rawMode
+            else -> return badRequest("Mode inválido (use popup ou fullscreen)", "open-app mode inválido")
+        }
         val active = when (
-            val auth = authorizeWindow(service, customBlocked, isAction = true, actionName = "open-app")
+            val auth = authorizeWindow(
+                service = service,
+                customBlocked = customBlocked,
+                isAction = true,
+                actionName = "open-app",
+                windowPackage = windowPackage,
+            )
         ) {
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
         }
+        recordSourcePackage(active.packageName)
         return when {
-            url != null -> openUrl(url, active, customBlocked)
-            packageName != null -> openPackage(packageName, active, customBlocked)
-            else -> openQuery(query!!, active, customBlocked)
+            url != null -> openUrl(url, active, customBlocked, mode)
+            packageName != null -> openPackage(packageName, active, customBlocked, mode)
+            else -> openQuery(query!!, active, customBlocked, mode)
         }
     }
 
@@ -902,6 +1291,7 @@ class DeviceControlRouter(
         packageName: String,
         active: ActiveWindowSnapshot,
         customBlocked: Collection<String>,
+        mode: String = MODE_FULLSCREEN,
     ): RouteResult {
         if (packageName.length > MAX_PACKAGE_CHARS) {
             return badRequest("Pacote inválido", "open-app pacote inválido")
@@ -931,11 +1321,12 @@ class DeviceControlRouter(
         )
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
-            appContext.startActivity(launchIntent)
+            val launchedMode = startActivityWithMode(launchIntent, mode)
             okResult(targetPackage = packageName, summary = "open-app package=$packageName") {
                 put("action", "open-app")
                 put("target_package", packageName)
                 put("source_package", active.packageName)
+                put("launched_mode", launchedMode)
             }
         } catch (_: ActivityNotFoundException) {
             errorResult(
@@ -963,6 +1354,7 @@ class DeviceControlRouter(
         rawUrl: String,
         active: ActiveWindowSnapshot,
         customBlocked: Collection<String>,
+        mode: String = MODE_FULLSCREEN,
     ): RouteResult {
         if (rawUrl.length > MAX_URL_CHARS) {
             return badRequest("URL longa demais", "open-app url longa")
@@ -1000,7 +1392,7 @@ class DeviceControlRouter(
             }
         }
         return try {
-            appContext.startActivity(intent)
+            val launchedMode = startActivityWithMode(intent, mode)
             okResult(
                 targetPackage = resolvedPackage ?: "browser",
                 summary = "open-app url host=$host",
@@ -1009,6 +1401,7 @@ class DeviceControlRouter(
                 put("target_package", resolvedPackage ?: "")
                 put("url_host", host)
                 put("source_package", active.packageName)
+                put("launched_mode", launchedMode)
             }
         } catch (_: ActivityNotFoundException) {
             errorResult(
@@ -1032,10 +1425,53 @@ class DeviceControlRouter(
         }
     }
 
+    private fun startActivityWithMode(intent: Intent, mode: String): String {
+        if (mode == MODE_POPUP) {
+            val popupIntent = Intent(intent).addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK,
+            )
+            val popupBundle: Bundle? = try {
+                val metrics = appContext.resources.displayMetrics
+                val rect = computePopupLaunchBounds(metrics.widthPixels, metrics.heightPixels)
+                val options = ActivityOptions.makeBasic()
+                options.setLaunchBounds(rect)
+                try {
+                    val primitiveInt = Int::class.javaPrimitiveType ?: Int::class.javaObjectType
+                    ActivityOptions::class.java
+                        .getMethod("setLaunchWindowingMode", primitiveInt)
+                        .invoke(options, WINDOWING_MODE_FREEFORM)
+                } catch (_: Throwable) {
+                    // Best-effort: launch bounds still request a floating window on most OEMs.
+                }
+                (options.toBundle() ?: Bundle()).apply {
+                    putInt("android.activity.windowingMode", WINDOWING_MODE_FREEFORM)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "ActivityOptions Popup View indisponível", t)
+                null
+            }
+            if (popupBundle != null) {
+                try {
+                    appContext.startActivity(popupIntent, popupBundle)
+                    return LAUNCHED_MODE_POPUP_REQUESTED
+                } catch (e: ActivityNotFoundException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Popup View indisponível; abrindo em tela cheia", t)
+                }
+            }
+            appContext.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return LAUNCHED_MODE_FULLSCREEN
+        }
+        appContext.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return LAUNCHED_MODE_FULLSCREEN
+    }
+
     private fun openQuery(
         query: String,
         active: ActiveWindowSnapshot,
         customBlocked: Collection<String>,
+        mode: String = MODE_FULLSCREEN,
     ): RouteResult {
         if (query.length > MAX_QUERY_CHARS) {
             return badRequest("Consulta longa demais", "open-app query longa")
@@ -1087,7 +1523,7 @@ class DeviceControlRouter(
             outcome = AuditOutcome.ERROR,
             summary = "open-app query sem resultado",
         )
-        return openPackage(match.pkg, active, customBlocked)
+        return openPackage(match.pkg, active, customBlocked, mode)
     }
 
     private fun handleApps(customBlocked: Collection<String>): RouteResult {
@@ -1392,6 +1828,7 @@ class DeviceControlRouter(
         val outcome: AuditOutcome,
         val targetPackage: String = "",
         val summary: String = "",
+        val errorMessage: String = "",
     )
 
     private fun okResult(
@@ -1418,7 +1855,14 @@ class DeviceControlRouter(
             put("code", code)
             put("error", message)
         }
-        return jsonResult(statusCode, json, outcome, targetPackage, summary)
+        return jsonResult(
+            statusCode = statusCode,
+            json = json,
+            outcome = outcome,
+            targetPackage = targetPackage,
+            summary = summary,
+            errorMessage = message,
+        )
     }
 
     private fun jsonResult(
@@ -1427,6 +1871,7 @@ class DeviceControlRouter(
         outcome: AuditOutcome,
         targetPackage: String,
         summary: String,
+        errorMessage: String = "",
     ): RouteResult = RouteResult(
         statusCode = statusCode,
         contentType = CONTENT_TYPE_JSON,
@@ -1434,6 +1879,7 @@ class DeviceControlRouter(
         outcome = outcome,
         targetPackage = targetPackage,
         summary = summary,
+        errorMessage = errorMessage,
     )
 
     private fun badRequest(message: String, summary: String): RouteResult = errorResult(
@@ -1468,6 +1914,34 @@ class DeviceControlRouter(
         return if (value.isFinite()) value else null
     }
 
+    private fun parseQueryParams(rawPath: String): Map<String, String> {
+        val queryStart = rawPath.indexOf('?')
+        if (queryStart < 0) return emptyMap()
+        val rawQuery = rawPath.substring(queryStart + 1).substringBefore('#')
+        if (rawQuery.isEmpty()) return emptyMap()
+        val params = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
+            val rawValue = if (eq >= 0) pair.substring(eq + 1) else ""
+            val key = try {
+                URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            val value = try {
+                URLDecoder.decode(rawValue, StandardCharsets.UTF_8.name())
+            } catch (_: IllegalArgumentException) {
+                ""
+            }
+            if (key.isNotEmpty() && !params.containsKey(key)) {
+                params[key] = value
+            }
+        }
+        return params
+    }
+
     private fun normalizePath(path: String): String {
         val trimmed = path.trim()
         if (trimmed.isEmpty()) return "/"
@@ -1489,6 +1963,11 @@ class DeviceControlRouter(
         const val APPROVAL_TIMEOUT_MS = 30_000L
         const val CLIPBOARD_TIMEOUT_MS = 3_000L
 
+        const val DEFAULT_RETURN_PACKAGE = "com.t3tools.t3code"
+        const val FEEDBACK_DONE_NOTIFICATION_ID = 3001
+        const val FEEDBACK_TIER3_NOTIFICATION_ID = 3002
+        const val TIER3_FEEDBACK_THROTTLE_MS = 5_000L
+
         const val CODE_ACCESSIBILITY_UNAVAILABLE = "ACCESSIBILITY_UNAVAILABLE"
         const val CODE_BAD_REQUEST = "BAD_REQUEST"
         const val CODE_NOT_FOUND = "NOT_FOUND"
@@ -1498,6 +1977,14 @@ class DeviceControlRouter(
         const val CODE_SCREENSHOT_FAILED = "SCREENSHOT_FAILED"
         const val CODE_CLIPBOARD_FAILED = "CLIPBOARD_FAILED"
         const val CODE_INTERNAL_ERROR = "INTERNAL_ERROR"
+        const val CODE_WINDOW_NOT_FOUND = "WINDOW_NOT_FOUND"
+
+        private const val MODE_POPUP = "popup"
+        private const val MODE_FULLSCREEN = "fullscreen"
+        private const val LAUNCHED_MODE_POPUP_REQUESTED = "popup_requested"
+        private const val LAUNCHED_MODE_FULLSCREEN = "fullscreen"
+        // Hidden framework constant (WindowConfiguration.WINDOWING_MODE_FREEFORM).
+        private const val WINDOWING_MODE_FREEFORM = 5
 
         private const val MAX_BODY_BYTES = 64 * 1024
         private const val MAX_TYPE_CHARS = 10_000
@@ -1508,6 +1995,25 @@ class DeviceControlRouter(
         private const val MAX_KEY_CHARS = 64
         private const val MAX_AUDIT_FIELD_CHARS = 240
         private const val DEFAULT_SWIPE_DURATION_MS = 300L
+
+        fun formatOneUiVersion(semPlatformInt: Int): String {
+            if (semPlatformInt < 90_000) return ""
+            val major = (semPlatformInt - 90_000) / 10_000
+            val minor = (semPlatformInt % 10_000) / 100
+            return "$major.$minor"
+        }
+
+        fun computePopupLaunchBounds(screenWidth: Int, screenHeight: Int): Rect {
+            val w = screenWidth.coerceAtLeast(360)
+            val h = screenHeight.coerceAtLeast(640)
+            val popupW = (w * 0.78f).toInt().coerceAtLeast(240)
+            val popupH = (h * 0.52f).toInt().coerceAtLeast(320)
+            val left = ((w - popupW) * 0.65f).toInt()
+                .coerceIn(0, (w - popupW).coerceAtLeast(0))
+            val top = (h * 0.08f).toInt()
+                .coerceIn(0, (h - popupH).coerceAtLeast(0))
+            return Rect(left, top, left + popupW, top + popupH)
+        }
 
         private val KNOWN_PATHS = setOf(
             "/v1/status",
@@ -1521,6 +2027,7 @@ class DeviceControlRouter(
             "/v1/apps",
             "/v1/media",
             "/v1/clipboard",
+            "/v1/done",
         )
     }
 }

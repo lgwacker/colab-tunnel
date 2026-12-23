@@ -22,6 +22,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import dev.lgwacker.colabtunnel.devicecontrol.ActiveWindowSnapshot
 import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
 import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
 import dev.lgwacker.colabtunnel.devicecontrol.AuditOutcome
@@ -77,6 +78,13 @@ private const val ACCESSIBILITY_SERVICE_COMPONENT_FLAT =
     "dev.lgwacker.colabtunnel/dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService"
 private const val ACCESSIBILITY_SERVICE_PACKAGE = "dev.lgwacker.colabtunnel"
 private const val ACCESSIBILITY_SERVICE_CLASS_SUFFIX = "devicecontrol.DeviceControlAccessibilityService"
+
+private data class FeedbackNotificationCall(
+    val title: String,
+    val message: String,
+    val returnToPackage: String,
+    val notificationId: Int,
+)
 
 @RunWith(AndroidJUnit4::class)
 class DeviceControlE2ETest {
@@ -334,9 +342,25 @@ class DeviceControlE2ETest {
             }
             val isolatedPrefs = AppPrefs(prefsDir)
             val auditLog = AuditLogStore(File(auditDir, AuditLogStore.AUDIT_FILE_NAME))
+            val feedbackCalls = CopyOnWriteArrayList<FeedbackNotificationCall>()
             val approvalHost = object : DeviceControlApprovalHost {
                 override fun showTier2Approval(requestId: String, summary: String) = Unit
                 override fun cancelTier2Approval(requestId: String) = Unit
+                override fun showFeedbackNotification(
+                    title: String,
+                    message: String,
+                    returnToPackage: String,
+                    notificationId: Int,
+                ) {
+                    feedbackCalls.add(
+                        FeedbackNotificationCall(
+                            title = title,
+                            message = message,
+                            returnToPackage = returnToPackage,
+                            notificationId = notificationId,
+                        ),
+                    )
+                }
             }
             val router = DeviceControlRouter(
                 context = context,
@@ -371,10 +395,64 @@ class DeviceControlE2ETest {
                 Build.VERSION.SDK_INT,
                 statusJson.optInt("android_api_level", -1),
             )
+            assertTrue(
+                "Emulator API level must be >= 36 for the API 37 E2E lane, got ${Build.VERSION.SDK_INT}",
+                Build.VERSION.SDK_INT >= 36,
+            )
+            assertTrue(
+                "GET /v1/status must return a non-blank android_release, got: $statusJson",
+                statusJson.optString("android_release").isNotBlank(),
+            )
+            assertTrue(
+                "GET /v1/status must return a non-blank device_model, got: $statusJson",
+                statusJson.optString("device_model").isNotBlank(),
+            )
+            assertTrue(
+                "GET /v1/status must return a non-blank manufacturer, got: $statusJson",
+                statusJson.optString("manufacturer").isNotBlank(),
+            )
+            assertTrue(
+                "GET /v1/status must include one_ui_version, got: $statusJson",
+                statusJson.has("one_ui_version"),
+            )
+            assertTrue(
+                "GET /v1/status must include windows as a JSONArray, got: $statusJson",
+                statusJson.opt("windows") is JSONArray,
+            )
             assertEquals(
                 AuditOutcome.OK,
                 auditLog.readRecent(1).first().outcome,
             )
+
+            val doneResponse = router.handleDeviceControl(
+                "POST",
+                "/v1/done",
+                """{"message":"E2E check done","return_to_package":"com.t3tools.t3code"}"""
+                    .toByteArray(Charsets.UTF_8),
+            )
+            assertEquals(200, doneResponse.getStatusCode())
+            val doneJson = responseJson(doneResponse)
+            assertTrue("POST /v1/done must return ok=true, got: $doneJson", doneJson.optBoolean("ok", false))
+            assertEquals("done", doneJson.optString("action"))
+            assertEquals("E2E check done", doneJson.optString("message"))
+            assertEquals("com.t3tools.t3code", doneJson.optString("return_to_package"))
+            val doneFeedback = feedbackCalls.lastOrNull {
+                it.message == "E2E check done" && it.returnToPackage == "com.t3tools.t3code"
+            }
+            assertNotNull(
+                "POST /v1/done must invoke showFeedbackNotification with the done message and return package; " +
+                    "calls=${feedbackCalls.toList()}",
+                doneFeedback,
+            )
+            assertTrue("Done feedback notification title must be non-blank", doneFeedback!!.title.isNotBlank())
+            val doneAudit = auditLog.readRecent(20).firstOrNull {
+                it.method == "POST" && it.path == "/v1/done"
+            }
+            assertNotNull(
+                "POST /v1/done must be recorded in AuditLogStore; recent=${auditLog.readRecent(20)}",
+                doneAudit,
+            )
+            assertEquals(AuditOutcome.OK, doneAudit!!.outcome)
 
             val appsResponse = router.handleDeviceControl("GET", "/v1/apps", null)
             assertEquals(200, appsResponse.getStatusCode())
@@ -428,6 +506,34 @@ class DeviceControlE2ETest {
             assertTrue(settingsCheck.blocked)
             assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, settingsCheck.code)
 
+            val settingsHomeCheck = gate.checkSensitiveSettingsScreen(
+                packageName = "com.android.settings",
+                windowTitle = "Settings",
+                nodeTexts = listOf("Security and privacy", "Accessibility"),
+                viewIds = listOf("com.android.settings:id/recycler_view"),
+                headerTexts = listOf("Settings"),
+                headerViewIds = emptyList(),
+            )
+            assertFalse(
+                "Settings home screen must allow sensitive-looking list rows when headerTexts=[\"Settings\"]",
+                settingsHomeCheck.blocked,
+            )
+            assertEquals("", settingsHomeCheck.code)
+
+            val settingsSubScreenCheck = gate.checkSensitiveSettingsScreen(
+                packageName = "com.android.settings",
+                windowTitle = "Settings",
+                nodeTexts = emptyList(),
+                viewIds = emptyList(),
+                headerTexts = listOf("Security and privacy"),
+                headerViewIds = emptyList(),
+            )
+            assertTrue(
+                "Sensitive Settings sub-screen must be blocked when headerTexts=[\"Security and privacy\"]",
+                settingsSubScreenCheck.blocked,
+            )
+            assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, settingsSubScreenCheck.code)
+
             val selfApprovalCheck = gate.checkSelfApprovalBlocked(
                 targetPackage = "com.android.systemui",
                 windowTitle = "Notification",
@@ -437,6 +543,72 @@ class DeviceControlE2ETest {
             )
             assertTrue(selfApprovalCheck.blocked)
             assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, selfApprovalCheck.code)
+
+            val popupPrefsDir = File(tempRoot, "prefs-popup").apply {
+                assertTrue(mkdirs() || isDirectory)
+            }
+            val popupAuditDir = File(tempRoot, "audit-popup").apply {
+                assertTrue(mkdirs() || isDirectory)
+            }
+            val popupRouter = DeviceControlRouter(
+                context = context,
+                approvalHost = approvalHost,
+                appPrefs = AppPrefs(popupPrefsDir),
+                auditLog = AuditLogStore(File(popupAuditDir, AuditLogStore.AUDIT_FILE_NAME)),
+                windowInspector = { _ ->
+                    ActiveWindowSnapshot(
+                        packageName = "com.android.launcher3",
+                        windowTitle = "Home",
+                        nodeTexts = emptyList(),
+                        viewIds = emptyList(),
+                    )
+                },
+            )
+
+            val popupOpenResponse = popupRouter.handleDeviceControl(
+                "POST",
+                "/v1/open-app",
+                """{"package":"com.android.settings","mode":"popup"}""".toByteArray(Charsets.UTF_8),
+            )
+            val popupOpenJson = responseJson(popupOpenResponse)
+            assertEquals(
+                "POST /v1/open-app popup must return 200, body=$popupOpenJson",
+                200,
+                popupOpenResponse.getStatusCode(),
+            )
+            assertTrue(
+                "POST /v1/open-app popup must return ok=true, body=$popupOpenJson",
+                popupOpenJson.optBoolean("ok", false),
+            )
+            val launchedMode = popupOpenJson.optString("launched_mode")
+            assertTrue(
+                "POST /v1/open-app popup launched_mode must be popup_requested or fullscreen, " +
+                    "got '$launchedMode' (body=$popupOpenJson)",
+                launchedMode in setOf("popup_requested", "fullscreen"),
+            )
+
+            feedbackCalls.clear()
+            val tier3OpenResponse = popupRouter.handleDeviceControl(
+                "POST",
+                "/v1/open-app",
+                """{"package":"com.nu.production"}""".toByteArray(Charsets.UTF_8),
+            )
+            val tier3OpenJson = responseJson(tier3OpenResponse)
+            assertEquals(
+                "POST /v1/open-app targeting com.nu.production must return 403, body=$tier3OpenJson",
+                403,
+                tier3OpenResponse.getStatusCode(),
+            )
+            assertEquals(
+                DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                tier3OpenJson.optString("code"),
+            )
+            val tier3Feedback = feedbackCalls.lastOrNull { it.title.contains("Tier 3") }
+            assertNotNull(
+                "Blocked Tier 3 open-app must invoke showFeedbackNotification with 'Tier 3' in title; " +
+                    "calls=${feedbackCalls.toList()}",
+                tier3Feedback,
+            )
 
             val markerDir = File(tempRoot, "runtime-marker").apply {
                 assertTrue(mkdirs() || isDirectory)

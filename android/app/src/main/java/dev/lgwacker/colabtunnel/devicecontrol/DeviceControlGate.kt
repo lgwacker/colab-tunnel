@@ -114,7 +114,8 @@ class DeviceControlGate(
                 "/v1/swipe",
                 "/v1/key",
                 "/v1/open-app",
-                "/v1/media" -> DeviceControlTier.TIER_1_ACTION
+                "/v1/media",
+                "/v1/done" -> DeviceControlTier.TIER_1_ACTION
                 "/v1/type",
                 "/v1/clipboard" -> DeviceControlTier.TIER_2_SENSITIVE
                 else -> null
@@ -142,24 +143,70 @@ class DeviceControlGate(
     fun checkSensitiveSettingsScreen(
         packageName: String?,
         windowTitle: String?,
-        nodeTexts: Collection<String>,
-        viewIds: Collection<String>,
+        nodeTexts: Collection<String> = emptyList(),
+        viewIds: Collection<String> = emptyList(),
+        headerTexts: Collection<String>? = null,
+        headerViewIds: Collection<String>? = null,
     ): BlockCheckResult {
         val normalizedPackage = packageName?.trim()?.lowercase(Locale.US).orEmpty()
         if (normalizedPackage != SETTINGS_PACKAGE) return BlockCheckResult(false)
-        val combined = combineWindowText(windowTitle, nodeTexts, viewIds)
-        if (combined.isBlank()) return BlockCheckResult(false)
-        val normalized = normalizeMatchText(combined)
-        val matched = SENSITIVE_SETTINGS_KEYWORDS.any { keywordMatches(normalized, it) }
-        return if (matched) {
-            BlockCheckResult(
+
+        // App info for ColabTunnel is always blocked, even when structured header metadata is used.
+        val allTexts = ArrayList<String>(
+            nodeTexts.size + viewIds.size +
+                (headerTexts?.size ?: 0) + (headerViewIds?.size ?: 0),
+        )
+        allTexts.addAll(nodeTexts)
+        allTexts.addAll(viewIds)
+        if (headerTexts != null) allTexts.addAll(headerTexts)
+        if (headerViewIds != null) allTexts.addAll(headerViewIds)
+        val allCombined = combineWindowText(windowTitle, allTexts, emptyList())
+        if (isColabTunnelAppInfo(allCombined)) {
+            return BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Tela de informações do ColabTunnel bloqueada em $SETTINGS_PACKAGE",
+            )
+        }
+
+        // The window title always participates in sensitive-keyword detection.
+        if (containsSensitiveSettingsKeyword(windowTitle.orEmpty())) {
+            return BlockCheckResult(
                 true,
                 CODE_BLOCKED_SENSITIVE_APP,
                 "Tela sensível de configurações bloqueada em $SETTINGS_PACKAGE",
             )
-        } else {
-            BlockCheckResult(false)
         }
+
+        if (headerTexts != null || headerViewIds != null) {
+            // Structured header metadata: only the title/header region is inspected, never body rows.
+            val headerCombined = combineWindowText(
+                windowTitle,
+                headerTexts.orEmpty(),
+                headerViewIds.orEmpty(),
+            )
+            if (containsSensitiveSettingsKeyword(headerCombined)) {
+                return BlockCheckResult(
+                    true,
+                    CODE_BLOCKED_SENSITIVE_APP,
+                    "Cabeçalho sensível de configurações bloqueado em $SETTINGS_PACKAGE",
+                )
+            }
+            return BlockCheckResult(false)
+        }
+
+        // Legacy callers without header metadata: Settings home titles are allowed,
+        // otherwise fail closed by scanning the whole visible window.
+        if (isSettingsHomeTitle(windowTitle)) return BlockCheckResult(false)
+        val legacyCombined = combineWindowText(windowTitle, nodeTexts, viewIds)
+        if (containsSensitiveSettingsKeyword(legacyCombined)) {
+            return BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Tela sensível de configurações bloqueada em $SETTINGS_PACKAGE",
+            )
+        }
+        return BlockCheckResult(false)
     }
 
     fun checkSelfApprovalBlocked(
@@ -215,10 +262,19 @@ class DeviceControlGate(
         customBlocked: Collection<String>,
         hasPendingApproval: Boolean,
         isAction: Boolean,
+        headerTexts: Collection<String>? = null,
+        headerViewIds: Collection<String>? = null,
     ): BlockCheckResult {
         val packageCheck = checkPackageBlocked(packageName, customBlocked)
         if (packageCheck.blocked) return packageCheck
-        val settingsCheck = checkSensitiveSettingsScreen(packageName, windowTitle, nodeTexts, viewIds)
+        val settingsCheck = checkSensitiveSettingsScreen(
+            packageName = packageName,
+            windowTitle = windowTitle,
+            nodeTexts = nodeTexts,
+            viewIds = viewIds,
+            headerTexts = headerTexts,
+            headerViewIds = headerViewIds,
+        )
         if (settingsCheck.blocked) return settingsCheck
         if (isAction) {
             val selfApprovalCheck = checkSelfApprovalBlocked(
@@ -267,6 +323,7 @@ class DeviceControlGate(
         const val SELF_PACKAGE = "dev.lgwacker.colabtunnel"
         const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         const val SETTINGS_PACKAGE = "com.android.settings"
+        const val HEADER_REGION_MAX_RATIO = 0.24f
 
         const val CODE_DISARMED = "DISARMED"
         const val CODE_BLOCKED_SENSITIVE_APP = "BLOCKED_SENSITIVE_APP"
@@ -361,6 +418,9 @@ class DeviceControlGate(
             "localizar meu dispositivo",
             "unknown sources",
             "fontes desconhecidas",
+            "install unknown apps",
+            "instalar apps desconhecidos",
+            "instalar aplicativos desconhecidos",
             "usage access",
             "acesso a uso",
             "two-factor",
@@ -373,6 +433,63 @@ class DeviceControlGate(
             "otp",
         )
 
+        private val COLAB_TUNNEL_BRAND_KEYWORDS: List<String> = listOf(
+            "colab tunnel",
+            "colabtunnel",
+            "dev.lgwacker.colabtunnel",
+        )
+
+        private val APP_INFO_KEYWORDS: List<String> = listOf(
+            "app info",
+            "informacoes do app",
+            "detalhes do app",
+            "application info",
+            "forcar parada",
+            "force stop",
+            "desinstalar",
+            "uninstall",
+            "permissoes",
+            "permissions",
+            "configuracoes restritas",
+            "restricted settings",
+            "app_info",
+            "installed_app_details",
+        )
+
+        private val HEADER_CONTAINER_CLASS_TOKENS: List<String> = listOf(
+            "toolbar",
+            "actionbar",
+            "appbar",
+        )
+
+        private val HEADER_VIEW_ID_TOKENS: List<String> = listOf(
+            "action_bar",
+            "toolbar",
+            "collapsing_toolbar",
+            "collapsing_appbar",
+            "alerttitle",
+            "alert_title",
+            "title_template",
+            "header_title",
+            "sub_header_title",
+            "app_bar",
+        )
+
+        private val SCROLLABLE_LIST_CLASS_TOKENS: List<String> = listOf(
+            "recyclerview",
+            "listview",
+            "gridview",
+            "abslistview",
+            "scrollview",
+        )
+
+        private val SETTINGS_HOME_TITLES: Set<String> = setOf(
+            "settings",
+            "configuracoes",
+            "definicoes",
+            "ajustes",
+        )
+
         private val SELF_APPROVAL_ACTION_KEYWORDS: List<String> = listOf(
             "permitir",
             "negar",
@@ -382,6 +499,42 @@ class DeviceControlGate(
             "deny",
             "approve",
         )
+
+        fun isHeaderContainerClass(className: String?): Boolean =
+            containsAnyToken(className, HEADER_CONTAINER_CLASS_TOKENS)
+
+        fun isHeaderViewId(viewId: String?): Boolean =
+            containsAnyToken(viewId, HEADER_VIEW_ID_TOKENS)
+
+        fun isScrollableListClass(className: String?): Boolean =
+            containsAnyToken(className, SCROLLABLE_LIST_CLASS_TOKENS)
+
+        fun isSettingsHomeTitle(title: String?): Boolean =
+            normalizeMatchText(title.orEmpty()) in SETTINGS_HOME_TITLES
+
+        private fun containsAnyToken(value: String?, tokens: List<String>): Boolean {
+            val normalized = value?.trim()?.lowercase(Locale.US).orEmpty()
+            if (normalized.isEmpty()) return false
+            return tokens.any { normalized.contains(it) }
+        }
+
+        private fun containsSensitiveSettingsKeyword(raw: String): Boolean {
+            if (raw.isBlank()) return false
+            val normalized = normalizeMatchText(raw)
+            if (normalized.isEmpty()) return false
+            return SENSITIVE_SETTINGS_KEYWORDS.any { keywordMatches(normalized, it) }
+        }
+
+        private fun isColabTunnelAppInfo(raw: String): Boolean {
+            if (raw.isBlank()) return false
+            val normalized = normalizeMatchText(raw)
+            if (normalized.isEmpty()) return false
+            val hasBrand = COLAB_TUNNEL_BRAND_KEYWORDS.any { brand ->
+                normalized.contains(normalizeMatchText(brand))
+            }
+            if (!hasBrand) return false
+            return APP_INFO_KEYWORDS.any { keywordMatches(normalized, it) }
+        }
 
         private fun combineWindowText(
             windowTitle: String?,

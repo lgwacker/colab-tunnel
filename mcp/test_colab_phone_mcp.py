@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +43,7 @@ EXPECTED_TOOL_NAMES = [
     "phone_list_apps",
     "phone_media",
     "phone_clipboard",
+    "phone_done",
 ]
 
 
@@ -200,19 +202,26 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _route(method, path, parsed_body, state):
+        split = urllib.parse.urlsplit(path)
+        route_path = split.path
+        query = urllib.parse.parse_qs(split.query, keep_blank_values=True)
         if method == "GET":
-            if path == "/v1/status":
+            if route_path == "/v1/status":
                 return 200, state.status_payload, "application/json"
-            if path == "/v1/ui-tree":
-                return 200, state.ui_tree_payload, "application/json"
-            if path == "/v1/screenshot":
+            if route_path == "/v1/ui-tree":
+                payload = dict(state.ui_tree_payload)
+                window_values = query.get("window_package")
+                if window_values:
+                    payload["window_package"] = window_values[0]
+                return 200, payload, "application/json"
+            if route_path == "/v1/screenshot":
                 return 200, JPEG_BYTES, "image/jpeg"
-            if path == "/v1/apps":
+            if route_path == "/v1/apps":
                 return 200, {"apps": state.apps}, "application/json"
-            if path == "/v1/clipboard":
+            if route_path == "/v1/clipboard":
                 return 200, {"text": state.clipboard}, "application/json"
         elif method == "POST":
-            if path == "/v1/clipboard":
+            if route_path == "/v1/clipboard":
                 if not isinstance(parsed_body, dict) or not isinstance(
                     parsed_body.get("text"), str
                 ):
@@ -223,17 +232,18 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
                     )
                 state.clipboard = parsed_body["text"]
                 return 200, {"ok": True, "text": state.clipboard}, "application/json"
-            if path in (
+            if route_path in (
                 "/v1/click",
                 "/v1/type",
                 "/v1/swipe",
                 "/v1/key",
                 "/v1/open-app",
                 "/v1/media",
+                "/v1/done",
             ):
                 return (
                     200,
-                    {"ok": True, "endpoint": path, "received": parsed_body},
+                    {"ok": True, "endpoint": route_path, "received": parsed_body},
                     "application/json",
                 )
         return (
@@ -317,7 +327,7 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(response["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(response["result"]["capabilities"], {"tools": {}})
         self.assertEqual(
-            response["result"]["serverInfo"], {"name": "colab-phone", "version": "0.3.0"}
+            response["result"]["serverInfo"], {"name": "colab-phone", "version": "0.3.1"}
         )
 
         default_response = self.mcp.handle_message(
@@ -350,7 +360,7 @@ class TestMcpProtocol(unittest.TestCase):
     def test_tools_list_names_and_schemas(self) -> None:
         response = self.request("tools/list")
         tools = response["result"]["tools"]
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 12)
         self.assertEqual([tool["name"] for tool in tools], EXPECTED_TOOL_NAMES)
 
         by_name = {tool["name"]: tool for tool in tools}
@@ -363,36 +373,47 @@ class TestMcpProtocol(unittest.TestCase):
             self.assertIsInstance(schema["properties"], dict)
             self.assertIs(schema["additionalProperties"], False)
 
-        for name in ("phone_status", "phone_ui_tree", "phone_screenshot"):
+        for name in ("phone_status", "phone_screenshot"):
             self.assertEqual(by_name[name]["inputSchema"]["properties"], {})
+        ui_tree_props = by_name["phone_ui_tree"]["inputSchema"]["properties"]
+        self.assertEqual(set(ui_tree_props), {"window_package"})
+        self.assertEqual(ui_tree_props["window_package"]["type"], "string")
         for name in EXPECTED_TOOL_NAMES:
             if name not in ("phone_type", "phone_key", "phone_media"):
                 self.assertNotIn("required", by_name[name]["inputSchema"])
 
         click_props = by_name["phone_click"]["inputSchema"]["properties"]
-        self.assertEqual(set(click_props), {"id", "x", "y", "long_click"})
+        self.assertEqual(
+            set(click_props), {"id", "x", "y", "long_click", "window_package"}
+        )
         self.assertEqual(click_props["id"]["type"], "string")
         self.assertEqual(click_props["x"]["type"], "integer")
         self.assertEqual(click_props["y"]["type"], "integer")
         self.assertEqual(click_props["long_click"]["type"], "boolean")
+        self.assertEqual(click_props["window_package"]["type"], "string")
 
         type_schema = by_name["phone_type"]["inputSchema"]
         self.assertEqual(type_schema["required"], ["text"])
         type_props = type_schema["properties"]
-        self.assertEqual(set(type_props), {"text", "id", "clear_first", "submit"})
+        self.assertEqual(
+            set(type_props), {"text", "id", "clear_first", "submit", "window_package"}
+        )
         self.assertEqual(type_props["text"]["type"], "string")
         self.assertEqual(type_props["id"]["type"], "string")
         self.assertEqual(type_props["clear_first"]["type"], "boolean")
         self.assertEqual(type_props["submit"]["type"], "boolean")
+        self.assertEqual(type_props["window_package"]["type"], "string")
 
         swipe_props = by_name["phone_swipe"]["inputSchema"]["properties"]
         self.assertEqual(
-            set(swipe_props), {"direction", "id", "x1", "y1", "x2", "y2", "duration_ms"}
+            set(swipe_props),
+            {"direction", "id", "x1", "y1", "x2", "y2", "duration_ms", "window_package"},
         )
         self.assertEqual(swipe_props["direction"]["enum"], ["up", "down", "left", "right"])
         for key in ("x1", "y1", "x2", "y2", "duration_ms"):
             self.assertEqual(swipe_props[key]["type"], "integer")
         self.assertEqual(swipe_props["id"]["type"], "string")
+        self.assertEqual(swipe_props["window_package"]["type"], "string")
 
         key_schema = by_name["phone_key"]["inputSchema"]
         self.assertEqual(key_schema["required"], ["key"])
@@ -404,9 +425,11 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(key_schema["properties"]["key"]["type"], "string")
 
         open_props = by_name["phone_open_app"]["inputSchema"]["properties"]
-        self.assertEqual(set(open_props), {"package", "query", "url"})
+        self.assertEqual(set(open_props), {"package", "query", "url", "mode"})
         for key in ("package", "query", "url"):
             self.assertEqual(open_props[key]["type"], "string")
+        self.assertEqual(open_props["mode"]["type"], "string")
+        self.assertEqual(open_props["mode"]["enum"], ["popup", "fullscreen"])
 
         apps_props = by_name["phone_list_apps"]["inputSchema"]["properties"]
         self.assertEqual(set(apps_props), {"query"})
@@ -429,6 +452,13 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(clipboard_props["action"]["enum"], ["get", "set"])
         self.assertEqual(clipboard_props["action"]["type"], "string")
         self.assertEqual(clipboard_props["text"]["type"], "string")
+
+        done_schema = by_name["phone_done"]["inputSchema"]
+        self.assertNotIn("required", done_schema)
+        done_props = done_schema["properties"]
+        self.assertEqual(set(done_props), {"message", "return_to_package"})
+        self.assertEqual(done_props["message"]["type"], "string")
+        self.assertEqual(done_props["return_to_package"]["type"], "string")
 
     def test_unknown_method_returns_32601(self) -> None:
         response = self.request("does/not/exist", request_id=7)
@@ -499,6 +529,53 @@ class TestTools(MockPhoneTestCase):
         payload = self.payload_of(self.mcp.call_tool("phone_ui_tree", {}))
         self.assertEqual(payload, self.state.ui_tree_payload)
         self.assertEqual(self.state.requests[-1]["method"], "GET")
+        self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
+
+    def test_phone_ui_tree_window_package(self) -> None:
+        payload = self.payload_of(
+            self.mcp.call_tool("phone_ui_tree", {"window_package": "com.example.app"})
+        )
+        self.assertEqual(payload["window_package"], "com.example.app")
+        self.assertEqual(self.state.requests[-1]["method"], "GET")
+        self.assertEqual(
+            self.state.requests[-1]["path"],
+            "/v1/ui-tree?window_package=com.example.app",
+        )
+
+        # Surrounding whitespace is stripped cleanly.
+        payload = self.payload_of(
+            self.mcp.call_tool(
+                "phone_ui_tree", {"window_package": "  com.example.app  "}
+            )
+        )
+        self.assertEqual(payload["window_package"], "com.example.app")
+        self.assertEqual(
+            self.state.requests[-1]["path"],
+            "/v1/ui-tree?window_package=com.example.app",
+        )
+
+        # Special characters are URL-encoded in the query string.
+        package = "com.example.my app&x=1/ä"
+        payload = self.payload_of(
+            self.mcp.call_tool("phone_ui_tree", {"window_package": package})
+        )
+        self.assertEqual(payload["window_package"], package)
+        self.assertEqual(
+            self.state.requests[-1]["path"],
+            "/v1/ui-tree?window_package=com.example.my+app%26x%3D1%2F%C3%A4",
+        )
+
+        # Empty or whitespace-only window_package falls back to the plain route.
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(blank=blank):
+                payload = self.payload_of(
+                    self.mcp.call_tool("phone_ui_tree", {"window_package": blank})
+                )
+                self.assertNotIn("window_package", payload)
+                self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
+
+        payload = self.payload_of(self.mcp.call_tool("phone_ui_tree", {}))
+        self.assertNotIn("window_package", payload)
         self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
 
     def test_phone_screenshot_returns_image_block(self) -> None:
@@ -592,6 +669,117 @@ class TestTools(MockPhoneTestCase):
 
         payload = self.payload_of(self.mcp.call_tool("phone_open_app", {}))
         self.assertEqual(payload["received"], {})
+
+    def test_phone_open_app_mode(self) -> None:
+        for mode in ("popup", "fullscreen"):
+            with self.subTest(mode=mode):
+                args = {"package": "com.android.chrome", "mode": mode}
+                payload = self.payload_of(self.mcp.call_tool("phone_open_app", args))
+                self.assertEqual(payload["received"], args)
+                self.assertEqual(payload["endpoint"], "/v1/open-app")
+                record = self.state.requests[-1]
+                self.assertEqual(record["method"], "POST")
+                self.assertEqual(record["path"], "/v1/open-app")
+                self.assertEqual(record["body"], args)
+
+        before = len(self.state.requests)
+        text = self.error_text(
+            self.mcp.call_tool(
+                "phone_open_app", {"package": "com.android.chrome", "mode": "split"}
+            )
+        )
+        self.assertIn("INVALID_ARGUMENTS", text)
+        self.assertIn("must be one of: popup, fullscreen", text)
+        self.assertEqual(len(self.state.requests), before)
+
+    def test_phone_actions_forward_window_package(self) -> None:
+        cases = [
+            (
+                "phone_click",
+                {"x": 10, "y": 20, "window_package": "com.example.app"},
+                "/v1/click",
+            ),
+            (
+                "phone_click",
+                {"id": "node-1", "window_package": "com.example.app"},
+                "/v1/click",
+            ),
+            (
+                "phone_type",
+                {"text": "hello", "window_package": "com.example.app"},
+                "/v1/type",
+            ),
+            (
+                "phone_swipe",
+                {"direction": "up", "window_package": "com.example.app"},
+                "/v1/swipe",
+            ),
+        ]
+        for tool_name, args, endpoint in cases:
+            with self.subTest(tool=tool_name, args=args):
+                payload = self.payload_of(self.mcp.call_tool(tool_name, args))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["endpoint"], endpoint)
+                self.assertEqual(payload["received"], args)
+                record = self.state.requests[-1]
+                self.assertEqual(record["method"], "POST")
+                self.assertEqual(record["path"], endpoint)
+                self.assertEqual(record["content_type"], "application/json")
+                self.assertEqual(record["body"], args)
+
+    def test_phone_done(self) -> None:
+        cases = [
+            {},
+            {"message": "All done"},
+            {"return_to_package": "com.android.launcher3"},
+            {
+                "message": "Finished settings",
+                "return_to_package": "com.android.launcher3",
+            },
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                payload = self.payload_of(self.mcp.call_tool("phone_done", args))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["endpoint"], "/v1/done")
+                self.assertEqual(payload["received"], args)
+                record = self.state.requests[-1]
+                self.assertEqual(record["method"], "POST")
+                self.assertEqual(record["path"], "/v1/done")
+                self.assertEqual(record["content_type"], "application/json")
+                self.assertEqual(record["body"], args)
+
+    def test_window_not_found_error_mapping(self) -> None:
+        self.state.overrides[("GET", "/v1/ui-tree")] = {
+            "status": 404,
+            "body": {
+                "code": "WINDOW_NOT_FOUND",
+                "error": "no window for package com.missing.app",
+            },
+        }
+        result = self.mcp.call_tool("phone_ui_tree", {})
+        text = self.error_text(result)
+        self.assertIn("WINDOW_NOT_FOUND", text)
+        self.assertIn("HTTP 404", text)
+        self.assertIn("No accessibility window matched", text)
+        self.assertIn("window_package", text)
+        self.assertIn("phone_ui_tree", text)
+        self.assertIn("no window for package com.missing.app", text)
+        del self.state.overrides[("GET", "/v1/ui-tree")]
+
+        query_path = "/v1/ui-tree?window_package=com.missing.app"
+        self.state.overrides[("GET", query_path)] = {
+            "status": 404,
+            "body": {"code": "WINDOW_NOT_FOUND", "error": "window not found"},
+        }
+        result = self.mcp.call_tool(
+            "phone_ui_tree", {"window_package": "com.missing.app"}
+        )
+        text = self.error_text(result)
+        self.assertIn("WINDOW_NOT_FOUND", text)
+        self.assertIn("HTTP 404", text)
+        self.assertEqual(self.state.requests[-1]["path"], query_path)
+        del self.state.overrides[("GET", query_path)]
 
     def test_phone_list_apps_filtering(self) -> None:
         payload = self.payload_of(self.mcp.call_tool("phone_list_apps", {}))
@@ -930,6 +1118,15 @@ class TestTools(MockPhoneTestCase):
             ("phone_clipboard", {"action": "copy"}, "must be one of"),
             ("phone_status", {"unexpected": True}, "Unknown argument"),
             ("phone_open_app", {"package": 42}, "must be a string"),
+            ("phone_open_app", {"mode": "split"}, "must be one of"),
+            ("phone_open_app", {"mode": 1}, "must be a string"),
+            ("phone_ui_tree", {"window_package": 42}, "must be a string"),
+            ("phone_click", {"window_package": 42}, "must be a string"),
+            ("phone_type", {"text": "x", "window_package": False}, "must be a string"),
+            ("phone_swipe", {"window_package": []}, "must be a string"),
+            ("phone_done", {"message": 42}, "must be a string"),
+            ("phone_done", {"return_to_package": 42}, "must be a string"),
+            ("phone_done", {"bogus": True}, "Unknown argument"),
             ("phone_list_apps", {"query": 42}, "must be a string"),
         ]
         for tool_name, args, expected in cases:
@@ -1210,7 +1407,7 @@ class TestStdioFraming(MockPhoneTestCase):
         init = by_id[1]["result"]
         self.assertEqual(init["protocolVersion"], "2025-03-26")
         self.assertEqual(init["capabilities"], {"tools": {}})
-        self.assertEqual(init["serverInfo"], {"name": "colab-phone", "version": "0.3.0"})
+        self.assertEqual(init["serverInfo"], {"name": "colab-phone", "version": "0.3.1"})
 
         self.assertEqual(by_id[2]["result"], {})
 
