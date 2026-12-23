@@ -1,12 +1,14 @@
 package dev.lgwacker.colabtunnel
 
 import android.Manifest
+import android.app.UiAutomation
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.ui.test.assertIsDisplayed
@@ -243,20 +245,50 @@ class DeviceControlE2ETest {
     fun accessibilityServiceBindsAndDeviceControlRuntimeEnforcesZeroTrust() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val uiDevice = UiDevice.getInstance(instrumentation)
+        // Never call UiDevice.getInstance() here: it acquires UiAutomation with flags=0, which
+        // suppresses (unbinds) all normal AccessibilityServices in Android 14.
+        val uiAutomation = instrumentation.getUiAutomation(
+            UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES,
+        )
         val appPrefs = AppPrefs(context)
         val tempRoot = File(context.cacheDir, "e2e-dc-zero-trust-${System.nanoTime()}")
         val gate = DeviceControlBridge.gate
 
         try {
-            ensureAccessibilityServiceEnabled(uiDevice, context)
-
             val serviceLabel = context.getString(R.string.accessibility_service_label)
-            var lastDumpsys = ""
+            var lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
+            if (!isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
+                // am instrument force-stops :tunnel, so a service bound before the run is marked
+                // as crashed by AccessibilityManagerService. Android 14 will not rebind it until
+                // enabled_accessibility_services is toggled off and back on.
+                executeShell(
+                    uiAutomation,
+                    "settings put secure enabled_accessibility_services \"\"",
+                )
+                Thread.sleep(300L)
+                executeShell(
+                    uiAutomation,
+                    "settings put secure enabled_accessibility_services " +
+                        ACCESSIBILITY_SERVICE_COMPONENT_FLAT,
+                )
+                executeShell(uiAutomation, "settings put secure accessibility_enabled 1")
+            }
+
+            val enableDeadline = SystemClock.elapsedRealtime() + 5_000L
+            while (!BiometricAuthHelper.isAccessibilityServiceEnabled(context) &&
+                SystemClock.elapsedRealtime() < enableDeadline
+            ) {
+                Thread.sleep(100L)
+            }
+            assertTrue(
+                "DeviceControlAccessibilityService must be enabled in Android secure settings",
+                BiometricAuthHelper.isAccessibilityServiceEnabled(context),
+            )
+
             var bound = false
             val bindDeadline = SystemClock.elapsedRealtime() + 15_000L
             while (SystemClock.elapsedRealtime() < bindDeadline) {
-                lastDumpsys = uiDevice.executeShellCommand("dumpsys accessibility")
+                lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
                 if (isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
                     bound = true
                     break
@@ -457,6 +489,11 @@ class DeviceControlE2ETest {
         return JSONObject(String(body, Charsets.UTF_8))
     }
 
+    private fun executeShell(uiAutomation: UiAutomation, command: String): String {
+        val pfd = uiAutomation.executeShellCommand(command)
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).bufferedReader().use { it.readText() }
+    }
+
     private fun ensureAccessibilityServiceEnabled(uiDevice: UiDevice, context: Context) {
         if (!BiometricAuthHelper.isAccessibilityServiceEnabled(context)) {
             uiDevice.executeShellCommand(
@@ -543,6 +580,7 @@ class DeviceControlE2ETest {
                 line.contains("Enabled services") ||
                 line.contains("Binding services") ||
                 line.contains("Crashed services") ||
+                line.contains("UiAutomation", ignoreCase = true) ||
                 line.contains("DeviceControlAccessibilityService")
         }
         if (relevant.isEmpty()) {

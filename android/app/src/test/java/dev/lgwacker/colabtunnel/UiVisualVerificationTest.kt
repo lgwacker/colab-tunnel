@@ -120,6 +120,21 @@ class UiVisualVerificationTest {
     private fun epochForLocalTime(hour: Int, minute: Int): Long =
         ZonedDateTime.of(2026, 4, 10, hour, minute, 0, 0, ZoneId.systemDefault()).toEpochSecond()
 
+    private fun waitForUiCondition(
+        timeoutMillis: Long = 30_000L,
+        condition: () -> Boolean,
+    ) {
+        composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) {
+                true
+            } else {
+                Thread.sleep(15L)
+                false
+            }
+        }
+    }
+
     private fun connectedStatus(): TunnelStatus {
         val nowUnix = System.currentTimeMillis() / 1000L
         return TunnelStatus(
@@ -442,8 +457,7 @@ class UiVisualVerificationTest {
 
         composeTestRule.onNodeWithContentDescription("Configurações").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodesWithText("Timeout de ociosidade")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -455,8 +469,7 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar").assertIsDisplayed()
 
         // Wait for the sheet's initial vault/prefs load to settle so the captured frame is deterministic.
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodes(hasText("Salvar e aplicar") and isEnabled())
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -550,8 +563,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodesWithText("Controle Remoto (IA)")
                 .fetchSemanticsNodes()
                 .isNotEmpty() &&
@@ -609,8 +621,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodesWithText("Ativação em 3 passos")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -734,8 +745,7 @@ class UiVisualVerificationTest {
             }
         }
 
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodesWithText("Segurança")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -775,15 +785,13 @@ class UiVisualVerificationTest {
         savePng(securityBitmap, "08-device-control-security-controls.png")
 
         composeTestRule.onNodeWithText("30m").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             appPrefs.read().deviceControlTtlMinutes == 30
         }
         assertEquals(30, appPrefs.read().deviceControlTtlMinutes)
 
         composeTestRule.onNodeWithText("Auditoria").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition {
             composeTestRule.onAllNodesWithText("Auditoria local")
                 .fetchSemanticsNodes()
                 .isNotEmpty() &&

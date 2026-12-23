@@ -456,6 +456,64 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
       E2E_EXIT=1
     fi
 
+    # Wait up to 10s for AccessibilityManagerService to bind the service enabled
+    # above, and log the relevant dumpsys accessibility sections for CI diagnostics.
+    accessibility_bound=false
+    accessibility_dump=""
+    for ((attempt = 1; attempt <= 20; attempt++)); do
+      if ! accessibility_dump="$(adb shell dumpsys accessibility | tr -d '\r')"; then
+        echo "::error::adb shell dumpsys accessibility failed while waiting for ${ACCESSIBILITY_SERVICE_COMPONENT} to bind (attempt ${attempt}/20)." >&2
+        accessibility_setup_ok=false
+        accessibility_dump=""
+        break
+      fi
+      if awk '
+        function is_match(s) { return s ~ /Controle Remoto Colab Tunnel|DeviceControlAccessibilityService/ }
+        /Bound services/ {
+          in_bound = 1
+          if (is_match($0)) found = 1
+          next
+        }
+        in_bound {
+          trimmed = $0
+          sub(/^[[:space:]]+/, "", trimmed)
+          if (trimmed == "}" ||
+              trimmed ~ /^(Enabled|Binding|Crashed) services/ ||
+              trimmed ~ /^(Client list info|User state)/) {
+            in_bound = 0
+          } else if (is_match($0)) {
+            found = 1
+          }
+        }
+        END { exit(found ? 0 : 1) }
+      ' <<<"$accessibility_dump"; then
+        accessibility_bound=true
+        break
+      fi
+      if [[ "$attempt" -lt 20 ]]; then
+        sleep 0.5
+      fi
+    done
+
+    if [[ "$accessibility_bound" == "true" ]]; then
+      echo "DeviceControlAccessibilityService bound in dumpsys accessibility after ${attempt} attempt(s)."
+    else
+      echo "::warning::DeviceControlAccessibilityService was not observed as bound in dumpsys accessibility within 10s." >&2
+    fi
+    echo "dumpsys accessibility excerpts (Bound / Enabled / Crashed services):"
+    awk '
+      /Bound services|Enabled services|Crashed services|Controle Remoto Colab Tunnel|DeviceControlAccessibilityService|Service\[/ {
+        if (count < 60) {
+          print
+          count++
+        }
+      }
+    ' <<<"$accessibility_dump"
+
+    if [[ "$accessibility_setup_ok" != "true" && "$E2E_EXIT" -eq 0 ]]; then
+      E2E_EXIT=1
+    fi
+
     # Best-effort screen recording for the Layer 2 run.
     adb shell screenrecord --time-limit 90 "$DEVICE_VIDEO_PATH" >/dev/null 2>&1 &
     SCREENRECORD_PID=$!
