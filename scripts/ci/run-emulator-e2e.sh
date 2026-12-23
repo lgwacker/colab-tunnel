@@ -19,6 +19,7 @@ CONNECTED_REPORT_DIR="$REPORTS_DIR/connected"
 REPORT_MD="$ARTIFACTS_DIR/visual-report.md"
 
 APP_ID="dev.lgwacker.colabtunnel"
+ACCESSIBILITY_SERVICE_COMPONENT="${APP_ID}/dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService"
 DEVICE_SCREENSHOT_DIR="/sdcard/Android/data/${APP_ID}/files/e2e-screenshots"
 DEVICE_PERSISTENT_SCREENSHOT_DIR="/data/local/tmp/colabtunnel-e2e"
 DEVICE_VIDEO_PATH="/sdcard/e2e-run.mp4"
@@ -28,6 +29,10 @@ EXPECTED_SNAPSHOTS=(
   "02-dashboard-connected.png"
   "03-dashboard-standby.png"
   "04-settings-sheet.png"
+  "05-dashboard-device-control-armed.png"
+  "06-device-control-onboarding.png"
+  "07-device-control-security-audit.png"
+  "08-device-control-security-controls.png"
 )
 
 UNIT_EXIT=0
@@ -109,13 +114,13 @@ collect_evidence() {
     "$android_build_dir/outputs/androidTest-results/connected/debug" \
     "$android_build_dir/outputs/androidTest-results/connected"
 
-  # Layer 2 must produce at least one real test screenshot when both layers passed.
+  # Layer 2 must produce at least 3 test-generated screenshots when both layers passed.
   local evidence_ok=true
   if [[ "$UNIT_EXIT" -eq 0 && "$E2E_EXIT" -eq 0 ]]; then
-    local test_png_count
-    test_png_count="$(find "$EMULATOR_DIR" -maxdepth 1 -type f -name '*.png' ! -name 'final-screen.png' | wc -l | tr -d ' ')"
-    if [[ "${test_png_count:-0}" -lt 1 ]]; then
-      echo "::error::Layer 2 completed without test-generated PNG screenshots in ${EMULATOR_DIR}/ (expected at least one, e.g. 01-emulator-onboarding.png)." >&2
+    local test_screenshot_count
+    test_screenshot_count="$(find "$EMULATOR_DIR" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' \) ! -name 'final-screen.png' | wc -l | tr -d ' ')"
+    if [[ "${test_screenshot_count:-0}" -lt 3 ]]; then
+      echo "::error::Layer 2 completed with only ${test_screenshot_count:-0} test-generated screenshot(s) in ${EMULATOR_DIR}/ (expected at least 3 from AppSmokeE2ETest and DeviceControlE2ETest)." >&2
       evidence_ok=false
     fi
   fi
@@ -146,6 +151,10 @@ EXPECTED_SNAPSHOTS = [
     "02-dashboard-connected.png",
     "03-dashboard-standby.png",
     "04-settings-sheet.png",
+    "05-dashboard-device-control-armed.png",
+    "06-device-control-onboarding.png",
+    "07-device-control-security-audit.png",
+    "08-device-control-security-controls.png",
 ]
 
 
@@ -196,7 +205,11 @@ connected = collect_junit(artifacts / "reports" / "connected")
 snapshot_dir = artifacts / "local-s23-snapshots"
 emulator_dir = artifacts / "emulator"
 local_pngs = sorted(snapshot_dir.glob("*.png")) if snapshot_dir.is_dir() else []
-emulator_pngs = sorted(emulator_dir.glob("*.png")) if emulator_dir.is_dir() else []
+emulator_images = (
+    sorted(p for p in emulator_dir.iterdir() if p.is_file() and p.suffix.lower() in ('.png', '.jpg'))
+    if emulator_dir.is_dir()
+    else []
+)
 
 
 def md_escape(text):
@@ -268,9 +281,9 @@ else:
 
 lines.append("## Emulator Screenshots")
 lines.append("")
-if emulator_pngs:
-    for png in emulator_pngs:
-        lines.append(md_image(png))
+if emulator_images:
+    for image in emulator_images:
+        lines.append(md_image(image))
         lines.append("")
 else:
     lines.append("_No emulator screenshots were captured._")
@@ -346,7 +359,7 @@ else
   echo "::error::Layer 1 (testDebugUnitTest) failed with exit code ${UNIT_EXIT}." >&2
 fi
 
-# Verify all 4 expected S23 snapshots exist and are non-empty.
+# Verify all expected S23 snapshots exist and are non-empty.
 if [[ "$UNIT_EXIT" -eq 0 ]]; then
   png_count="$(find "$SNAPSHOT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l | tr -d ' ')"
   missing_snapshots=0
@@ -356,8 +369,8 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
       missing_snapshots=$((missing_snapshots + 1))
     fi
   done
-  if [[ "${png_count:-0}" -lt 4 || "$missing_snapshots" -gt 0 ]]; then
-    echo "::error::Layer 1 visual snapshots incomplete: ${png_count:-0} PNG(s) in ${SNAPSHOT_DIR}, ${missing_snapshots} expected snapshot(s) missing or empty." >&2
+  if [[ "${png_count:-0}" -lt "${#EXPECTED_SNAPSHOTS[@]}" || "$missing_snapshots" -gt 0 ]]; then
+    echo "::error::Layer 1 visual snapshots incomplete: ${png_count:-0} PNG(s) in ${SNAPSHOT_DIR}, ${missing_snapshots} expected snapshot(s) missing or empty (expected at least ${#EXPECTED_SNAPSHOTS[@]})." >&2
     UNIT_EXIT=1
   fi
 fi
@@ -410,6 +423,38 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
     adb shell settings put global hide_error_dialogs 1 || true
     adb shell settings put secure anr_show_background 0 || true
     adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+
+    # Install the debug APK before instrumentation so Android's
+    # AccessibilityManagerService knows about the package when enabling
+    # DeviceControlAccessibilityService below.
+    echo "Installing debug APK: gradle -p android installDebug"
+    if gradle -p android installDebug; then
+      echo "Debug APK installed."
+    else
+      install_exit=$?
+      if [[ "$E2E_EXIT" -eq 0 ]]; then
+        E2E_EXIT="$install_exit"
+      fi
+      echo "::error::Layer 2 prerequisite (installDebug) failed with exit code ${install_exit}." >&2
+    fi
+
+    # Enable DeviceControlAccessibilityService via ADB and log the resulting settings.
+    accessibility_setup_ok=true
+    if ! adb shell settings put secure enabled_accessibility_services "$ACCESSIBILITY_SERVICE_COMPONENT"; then
+      echo "::error::Failed to set enabled_accessibility_services to ${ACCESSIBILITY_SERVICE_COMPONENT}." >&2
+      accessibility_setup_ok=false
+    fi
+    if ! adb shell settings put secure accessibility_enabled 1; then
+      echo "::error::Failed to set accessibility_enabled to 1." >&2
+      accessibility_setup_ok=false
+    fi
+    enabled_accessibility_services="$(adb shell settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r\n' || true)"
+    accessibility_enabled="$(adb shell settings get secure accessibility_enabled 2>/dev/null | tr -d '\r\n' || true)"
+    echo "enabled_accessibility_services: ${enabled_accessibility_services:-<unset>}"
+    echo "accessibility_enabled: ${accessibility_enabled:-<unset>}"
+    if [[ "$accessibility_setup_ok" != "true" && "$E2E_EXIT" -eq 0 ]]; then
+      E2E_EXIT=1
+    fi
 
     # Best-effort screen recording for the Layer 2 run.
     adb shell screenrecord --time-limit 90 "$DEVICE_VIDEO_PATH" >/dev/null 2>&1 &
