@@ -13,7 +13,7 @@ import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRouter
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlSelectors
 import dev.lgwacker.colabtunnel.devicecontrol.NodeSelector
 import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiNode
-import dev.lgwacker.colabtunnel.mobile.DeviceControlResponse
+import dev.lgwacker.colabtunnel.devicecontrol.RouterHttpResponse
 import dev.lgwacker.colabtunnel.security.AppPrefs
 import org.json.JSONArray
 import org.json.JSONObject
@@ -669,9 +669,9 @@ class DeviceControlV032RouterTest {
         },
     )
 
-    private fun responseJson(response: DeviceControlResponse): JSONObject {
-        val body = response.getBody()
-        assertNotNull("DeviceControlResponse body must not be null", body)
+    private fun responseJson(response: RouterHttpResponse): JSONObject {
+        val body = response.body
+        assertNotNull("RouterHttpResponse body must not be null", body)
         return JSONObject(String(body, Charsets.UTF_8))
     }
 
@@ -680,13 +680,13 @@ class DeviceControlV032RouterTest {
         var currentPackage = "com.example.chat"
         val router = buildRouter { currentPackage }
 
-        val first = router.handleDeviceControl(
+        val first = router.handleRequest(
             "POST",
             "/v1/clipboard",
             """{"text":"primeiro segredo"}""".toByteArray(Charsets.UTF_8),
         )
         awaitScheduledApprovals()
-        assertEquals(200, first.getStatusCode())
+        assertEquals(200, first.statusCode)
         val firstJson = responseJson(first)
         assertTrue("first clipboard write must succeed: $firstJson", firstJson.optBoolean("ok", false))
         assertEquals("clipboard_write", firstJson.optString("action"))
@@ -697,8 +697,8 @@ class DeviceControlV032RouterTest {
             promptSummaries[0].contains("clipboard", ignoreCase = true),
         )
 
-        val status = router.handleDeviceControl("GET", "/v1/status", null)
-        assertEquals(200, status.getStatusCode())
+        val status = router.handleRequest("GET", "/v1/status", null)
+        assertEquals(200, status.statusCode)
         val grants = responseJson(status).getJSONArray("tier2_session_grants")
         assertEquals(1, grants.length())
         assertEquals("com.example.chat:clipboard_set", grants.getString(0))
@@ -713,12 +713,12 @@ class DeviceControlV032RouterTest {
             firstAudit.summary.contains("aprovado na sessão"),
         )
 
-        val second = router.handleDeviceControl(
+        val second = router.handleRequest(
             "POST",
             "/v1/clipboard",
             """{"text":"segundo segredo"}""".toByteArray(Charsets.UTF_8),
         )
-        assertEquals(200, second.getStatusCode())
+        assertEquals(200, second.statusCode)
         val secondJson = responseJson(second)
         assertTrue("second clipboard write must succeed: $secondJson", secondJson.optBoolean("ok", false))
         assertEquals("clipboard_write", secondJson.optString("action"))
@@ -737,19 +737,19 @@ class DeviceControlV032RouterTest {
 
         // Switching the inspected window to a different package must prompt again.
         currentPackage = "com.example.other"
-        val other = router.handleDeviceControl(
+        val other = router.handleRequest(
             "POST",
             "/v1/clipboard",
             """{"text":"outro segredo"}""".toByteArray(Charsets.UTF_8),
         )
         awaitScheduledApprovals()
-        assertEquals(200, other.getStatusCode())
+        assertEquals(200, other.statusCode)
         assertTrue(responseJson(other).optBoolean("ok", false))
         assertEquals("Different package must trigger a new Tier 2 prompt", 2, promptCount.get())
         assertEquals(2, promptSummaries.size)
 
-        val statusAfter = router.handleDeviceControl("GET", "/v1/status", null)
-        assertEquals(200, statusAfter.getStatusCode())
+        val statusAfter = router.handleRequest("GET", "/v1/status", null)
+        assertEquals(200, statusAfter.statusCode)
         val grantsAfter = responseJson(statusAfter).getJSONArray("tier2_session_grants")
         assertEquals(2, grantsAfter.length())
         assertEquals("com.example.chat:clipboard_set", grantsAfter.getString(0))
@@ -760,17 +760,17 @@ class DeviceControlV032RouterTest {
     fun `batch rejects missing empty and oversized steps with bad request`() {
         val router = buildRouter { "com.example.chat" }
 
-        val missingSteps = router.handleDeviceControl(
+        val missingSteps = router.handleRequest(
             "POST",
             "/v1/batch",
             """{}""".toByteArray(Charsets.UTF_8),
         )
         assertBatchBadRequest(missingSteps)
 
-        val emptyBody = router.handleDeviceControl("POST", "/v1/batch", null)
+        val emptyBody = router.handleRequest("POST", "/v1/batch", null)
         assertBatchBadRequest(emptyBody)
 
-        val emptySteps = router.handleDeviceControl(
+        val emptySteps = router.handleRequest(
             "POST",
             "/v1/batch",
             """{"steps":[]}""".toByteArray(Charsets.UTF_8),
@@ -784,7 +784,7 @@ class DeviceControlV032RouterTest {
                 put("ms", 0)
             })
         }
-        val oversized = router.handleDeviceControl(
+        val oversized = router.handleRequest(
             "POST",
             "/v1/batch",
             JSONObject().put("steps", tooManySteps).toString().toByteArray(Charsets.UTF_8),
@@ -795,8 +795,8 @@ class DeviceControlV032RouterTest {
         assertTrue("Rejected batches must not show feedback notifications", feedbackCalls.isEmpty())
     }
 
-    private fun assertBatchBadRequest(response: DeviceControlResponse) {
-        assertEquals(400, response.getStatusCode())
+    private fun assertBatchBadRequest(response: RouterHttpResponse) {
+        assertEquals(400, response.statusCode)
         val json = responseJson(response)
         assertFalse("Rejected batch must return ok=false: $json", json.optBoolean("ok", true))
         assertEquals(DeviceControlRouter.CODE_BAD_REQUEST, json.optString("code"))
@@ -823,12 +823,12 @@ class DeviceControlV032RouterTest {
             put("return_ui_tree", false)
         }
 
-        val response = router.handleDeviceControl(
+        val response = router.handleRequest(
             "POST",
             "/v1/batch",
             payload.toString().toByteArray(Charsets.UTF_8),
         )
-        assertEquals(200, response.getStatusCode())
+        assertEquals(200, response.statusCode)
         val json = responseJson(response)
         assertTrue("valid batch must return ok=true: $json", json.optBoolean("ok", false))
         assertEquals(2, json.getInt("completed_steps"))
@@ -879,12 +879,12 @@ class DeviceControlV032RouterTest {
             put("return_ui_tree", false)
         }
 
-        val response = router.handleDeviceControl(
+        val response = router.handleRequest(
             "POST",
             "/v1/batch",
             payload.toString().toByteArray(Charsets.UTF_8),
         )
-        assertEquals(400, response.getStatusCode())
+        assertEquals(400, response.statusCode)
         val json = responseJson(response)
         assertFalse("failed batch must return ok=false: $json", json.optBoolean("ok", true))
         assertEquals(1, json.getInt("failed_step"))

@@ -40,6 +40,17 @@ interface DeviceControlApprovalHost {
 }
 
 /**
+ * Pure-Kotlin HTTP response produced by [DeviceControlRouter.handleRequest].
+ * Kept separate from gomobile's `DeviceControlResponse` so JVM/Robolectric
+ * tests can exercise the router without loading the `gojni` native library.
+ */
+data class RouterHttpResponse(
+    val statusCode: Int,
+    val contentType: String,
+    val body: ByteArray,
+)
+
+/**
  * HTTP-level router for device control, implementing the gomobile
  * `DeviceControlHandler` interface. Every request goes through the armed gate,
  * tier classification, sensitive-window / anti-self-approval checks, optional
@@ -62,11 +73,11 @@ class DeviceControlRouter(
     @Volatile
     private var lastSourcePackage: String = ""
 
-    override fun handleDeviceControl(
+    internal fun handleRequest(
         method: String,
         path: String,
         body: ByteArray?,
-    ): DeviceControlResponse {
+    ): RouterHttpResponse {
         val upperMethod = method.trim().uppercase(Locale.US)
         val queryParams = parseQueryParams(path)
         val cleanPath = normalizePath(path)
@@ -103,10 +114,23 @@ class DeviceControlRouter(
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao gravar log de auditoria", t)
         }
+        return RouterHttpResponse(
+            statusCode = result.statusCode,
+            contentType = result.contentType,
+            body = result.body,
+        )
+    }
+
+    override fun handleDeviceControl(
+        method: String,
+        path: String,
+        body: ByteArray?,
+    ): DeviceControlResponse {
+        val response = handleRequest(method, path, body)
         return DeviceControlResponse().apply {
-            setStatusCode(result.statusCode)
-            setContentType(result.contentType)
-            setBody(result.body)
+            setStatusCode(response.statusCode)
+            setContentType(response.contentType)
+            setBody(response.body)
         }
     }
 
