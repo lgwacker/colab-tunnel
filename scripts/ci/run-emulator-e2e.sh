@@ -406,6 +406,11 @@ if [[ "$UNIT_EXIT" -eq 0 ]]; then
     # Unlock/wake the emulator screen before running instrumentation.
     adb shell input keyevent 82 || true
 
+    # Suppress cold-boot system ANR dialogs (e.g., Pixel Launcher) so screenshots stay unobstructed.
+    adb shell settings put global hide_error_dialogs 1 || true
+    adb shell settings put secure anr_show_background 0 || true
+    adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+
     # Best-effort screen recording for the Layer 2 run.
     adb shell screenrecord --time-limit 90 "$DEVICE_VIDEO_PATH" >/dev/null 2>&1 &
     SCREENRECORD_PID=$!

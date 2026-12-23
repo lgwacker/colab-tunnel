@@ -16,6 +16,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import org.junit.Assert.assertNotNull
@@ -80,6 +81,7 @@ class AppSmokeE2ETest {
 
     @Test
     fun mainActivityBootsToOnboardingAndExercisesInteractiveControls() {
+        dismissSystemAnrDialogs(UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()))
         composeRule.waitUntil(10_000) {
             composeRule.onAllNodesWithText("Colab Tunnel").fetchSemanticsNodes().isNotEmpty() &&
                 composeRule.onAllNodesWithText("Selecionar .ctbundle").fetchSemanticsNodes().isNotEmpty()
@@ -103,8 +105,23 @@ class AppSmokeE2ETest {
         captureVerifiedScreenshot("02-emulator-onboarding-interactive.png")
     }
 
+    private fun dismissSystemAnrDialogs(uiDevice: UiDevice) {
+        val anrDialogShowing = uiDevice.findObject(By.textContains("isn't responding")) != null ||
+            uiDevice.findObject(By.text("Close app")) != null
+        if (anrDialogShowing) {
+            val dismissButton = uiDevice.findObject(By.text("Close app"))
+                ?: uiDevice.findObject(By.text("Wait"))
+            dismissButton?.click()
+            uiDevice.waitForIdle()
+            Thread.sleep(300L)
+        }
+    }
+
     private fun captureVerifiedScreenshot(fileName: String) {
         composeRule.waitForIdle()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val uiDevice = UiDevice.getInstance(instrumentation)
+        dismissSystemAnrDialogs(uiDevice)
         // Production MainActivity enforces FLAG_SECURE on onboarding; Android 14 emulator
         // screenshots would be pitch-black unless the flag is cleared right before capture.
         composeRule.runOnUiThread {
@@ -112,7 +129,6 @@ class AppSmokeE2ETest {
         }
         Thread.sleep(SCREENSHOT_SETTLE_MS)
 
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
         val screenshotDir = instrumentation.targetContext.getExternalFilesDir(SCREENSHOT_DIR)
             ?: throw AssertionError("External files directory '$SCREENSHOT_DIR' is unavailable")
         if (!screenshotDir.exists()) {
@@ -134,7 +150,7 @@ class AppSmokeE2ETest {
             )
         }
 
-        val captured = UiDevice.getInstance(instrumentation).takeScreenshot(screenshotFile)
+        val captured = uiDevice.takeScreenshot(screenshotFile)
         assertTrue("UiDevice.takeScreenshot returned false for $fileName", captured)
         assertTrue("Screenshot $fileName was not written", screenshotFile.exists())
         val fileLength = screenshotFile.length()
@@ -160,7 +176,6 @@ class AppSmokeE2ETest {
             bitmap.recycle()
         }
 
-        val uiDevice = UiDevice.getInstance(instrumentation)
         val destPath = "$PERSISTENT_SCREENSHOT_DIR/$fileName"
         uiDevice.executeShellCommand("mkdir -p $PERSISTENT_SCREENSHOT_DIR")
         val cpOut = uiDevice.executeShellCommand("cp ${screenshotFile.absolutePath} $destPath")
