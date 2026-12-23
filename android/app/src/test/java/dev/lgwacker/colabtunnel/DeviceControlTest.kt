@@ -1,0 +1,1307 @@
+package dev.lgwacker.colabtunnel
+
+import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
+import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
+import dev.lgwacker.colabtunnel.devicecontrol.AuditOutcome
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlGate
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRuntimeMarker
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlTier
+import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiNode
+import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiTree
+import dev.lgwacker.colabtunnel.devicecontrol.RawUiNode
+import dev.lgwacker.colabtunnel.devicecontrol.RuntimeArmedMarker
+import dev.lgwacker.colabtunnel.devicecontrol.UiTreeSerializer
+import dev.lgwacker.colabtunnel.model.ChannelStatus
+import dev.lgwacker.colabtunnel.model.DeviceControlUiState
+import dev.lgwacker.colabtunnel.model.TunnelPorts
+import dev.lgwacker.colabtunnel.model.TunnelState
+import dev.lgwacker.colabtunnel.model.TunnelStatus
+import dev.lgwacker.colabtunnel.security.AppPrefs
+import dev.lgwacker.colabtunnel.security.AppPrefsSnapshot
+import dev.lgwacker.colabtunnel.service.TunnelIpc
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+class DeviceControlTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class FakeClock(var nowMs: Long = 1_000_000L) {
+        fun now(): Long = nowMs
+    }
+
+    // --- DeviceControlGate: arming / TTL / policy ---------------------------
+
+    @Test
+    fun `gate starts disarmed with safe defaults`() {
+        val gate = DeviceControlGate { 1_000L }
+
+        assertFalse(gate.isArmed())
+        assertEquals(0, gate.remainingSeconds())
+        assertTrue(gate.shouldDisarmOnLock())
+        assertTrue(gate.requiresTier2Confirmation())
+        val snapshot = gate.snapshot()
+        assertFalse(snapshot.armed)
+        assertEquals(0, snapshot.remainingSeconds)
+        assertEquals(0, snapshot.ttlSeconds)
+        assertEquals(0L, snapshot.expiresElapsedMs)
+        assertTrue(snapshot.requireConfirmTier2)
+        assertTrue(snapshot.disarmOnLock)
+    }
+
+    @Test
+    fun `gate arm disarm and expiry follow the injected monotonic clock`() {
+        val clock = FakeClock(1_000_000L)
+        val gate = DeviceControlGate(clock::now)
+
+        val armed = gate.arm(ttlSeconds = 900, requireConfirmTier2 = true, disarmOnLock = true)
+        assertTrue(armed.armed)
+        assertEquals(900, armed.remainingSeconds)
+        assertEquals(900, armed.ttlSeconds)
+        assertEquals(1_000_000L + 900_000L, armed.expiresElapsedMs)
+        assertTrue(gate.isArmed())
+        assertEquals(900, gate.remainingSeconds())
+
+        // Ceiling seconds while armed: 899.5s elapsed leaves 0.5s -> 1s.
+        clock.nowMs += 899_500L
+        assertTrue(gate.isArmed())
+        assertEquals(1, gate.remainingSeconds())
+        assertEquals(1, gate.snapshot().remainingSeconds)
+
+        // At the exact expiry instant the session auto-disarms.
+        clock.nowMs += 500L
+        assertFalse(gate.isArmed())
+        assertEquals(0, gate.remainingSeconds())
+        val expired = gate.snapshot()
+        assertFalse(expired.armed)
+        assertEquals(0, expired.remainingSeconds)
+        assertEquals(0, expired.ttlSeconds)
+        assertEquals(0L, expired.expiresElapsedMs)
+
+        // Advancing further stays disarmed.
+        clock.nowMs += 60_000L
+        assertFalse(gate.isArmed())
+        assertEquals(0, gate.remainingSeconds())
+    }
+
+    @Test
+    fun `gate arm clamps ttl into 1 to 7200 seconds and disarm clears state`() {
+        val clock = FakeClock(5_000L)
+        val gate = DeviceControlGate(clock::now)
+
+        val low = gate.arm(ttlSeconds = 0, requireConfirmTier2 = true, disarmOnLock = true)
+        assertEquals(1, low.ttlSeconds)
+        assertEquals(1, low.remainingSeconds)
+
+        val negative = gate.arm(ttlSeconds = -120, requireConfirmTier2 = true, disarmOnLock = true)
+        assertEquals(1, negative.ttlSeconds)
+
+        val high = gate.arm(ttlSeconds = 999_999, requireConfirmTier2 = true, disarmOnLock = true)
+        assertEquals(7200, high.ttlSeconds)
+        assertEquals(7200, high.remainingSeconds)
+
+        val disarmed = gate.disarm()
+        assertFalse(disarmed.armed)
+        assertEquals(0, disarmed.remainingSeconds)
+        assertEquals(0, disarmed.ttlSeconds)
+        assertEquals(0L, disarmed.expiresElapsedMs)
+        assertFalse(gate.isArmed())
+    }
+
+    @Test
+    fun `gate policy flags update via arm and updatePolicy`() {
+        val clock = FakeClock(10_000L)
+        val gate = DeviceControlGate(clock::now)
+
+        val armed = gate.arm(ttlSeconds = 300, requireConfirmTier2 = false, disarmOnLock = false)
+        assertFalse(armed.requireConfirmTier2)
+        assertFalse(armed.disarmOnLock)
+        assertFalse(gate.requiresTier2Confirmation())
+        assertFalse(gate.shouldDisarmOnLock())
+
+        gate.updatePolicy(requireConfirmTier2 = true, disarmOnLock = true)
+        assertTrue(gate.requiresTier2Confirmation())
+        assertTrue(gate.shouldDisarmOnLock())
+        val updated = gate.snapshot()
+        assertTrue(updated.armed)
+        assertTrue(updated.requireConfirmTier2)
+        assertTrue(updated.disarmOnLock)
+
+        // Disarming keeps policy flags but clears the session.
+        val disarmed = gate.disarm()
+        assertFalse(disarmed.armed)
+        assertTrue(disarmed.requireConfirmTier2)
+        assertTrue(disarmed.disarmOnLock)
+    }
+
+    // --- DeviceControlGate: endpoint classification -------------------------
+
+    @Test
+    fun `classifyEndpoint maps all 12 endpoints to the expected tiers`() {
+        val gate = DeviceControlGate { 0L }
+
+        val tier0 = listOf(
+            "/v1/status",
+            "/v1/ui-tree",
+            "/v1/screenshot",
+            "/v1/apps",
+            "/v1/clipboard",
+        )
+        for (path in tier0) {
+            assertEquals("GET $path must be Tier 0", DeviceControlTier.TIER_0_READ, gate.classifyEndpoint("GET", path))
+        }
+
+        val tier1 = listOf(
+            "/v1/click",
+            "/v1/swipe",
+            "/v1/key",
+            "/v1/open-app",
+            "/v1/media",
+        )
+        for (path in tier1) {
+            assertEquals("POST $path must be Tier 1", DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", path))
+        }
+
+        val tier2 = listOf("/v1/type", "/v1/clipboard")
+        for (path in tier2) {
+            assertEquals("POST $path must be Tier 2", DeviceControlTier.TIER_2_SENSITIVE, gate.classifyEndpoint("POST", path))
+        }
+    }
+
+    @Test
+    fun `classifyEndpoint strips query strings normalizes method and rejects unknown pairs`() {
+        val gate = DeviceControlGate { 0L }
+
+        assertEquals(DeviceControlTier.TIER_0_READ, gate.classifyEndpoint(" get ", "/v1/status?verbose=1"))
+        assertEquals(DeviceControlTier.TIER_0_READ, gate.classifyEndpoint("GET", "/v1/ui-tree?max_nodes=250"))
+        assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("post", "/v1/click?x=10&y=20"))
+        assertEquals(DeviceControlTier.TIER_2_SENSITIVE, gate.classifyEndpoint("Post", "/v1/type?text=abc"))
+
+        assertNull(gate.classifyEndpoint("GET", "/v1/click"))
+        assertNull(gate.classifyEndpoint("POST", "/v1/status"))
+        assertNull(gate.classifyEndpoint("DELETE", "/v1/status"))
+        assertNull(gate.classifyEndpoint("PUT", "/v1/click"))
+        assertNull(gate.classifyEndpoint("GET", "/v1/unknown"))
+        assertNull(gate.classifyEndpoint("POST", ""))
+    }
+
+    // --- DeviceControlGate: Tier 3 blocklists -------------------------------
+
+    @Test
+    fun `core blocklist contains exactly the 23 protected packages and blocks each one`() {
+        val gate = DeviceControlGate { 0L }
+        assertEquals(23, DeviceControlGate.CORE_BLOCKED_PACKAGES.size)
+        assertEquals(23, DeviceControlGate.CORE_BLOCKED_PACKAGES.toSet().size)
+        assertEquals(listOf("com.samsung.knox."), DeviceControlGate.CORE_BLOCKED_PREFIXES)
+
+        for (packageName in DeviceControlGate.CORE_BLOCKED_PACKAGES) {
+            val result = gate.checkPackageBlocked(packageName, emptyList())
+            assertTrue("Expected $packageName to be blocked", result.blocked)
+            assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, result.code)
+            assertTrue("Reason must be non-blank for $packageName", result.reason.isNotBlank())
+
+            val upper = gate.checkPackageBlocked("  ${packageName.uppercase()}  ", emptyList())
+            assertTrue("Case-insensitive block failed for $packageName", upper.blocked)
+            assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, upper.code)
+        }
+    }
+
+    @Test
+    fun `knox prefix and custom blocked packages are rejected case-insensitively`() {
+        val gate = DeviceControlGate { 0L }
+
+        assertTrue(gate.checkPackageBlocked("com.samsung.knox.vpnclient", emptyList()).blocked)
+        assertTrue(gate.checkPackageBlocked("com.samsung.knox.securefolder", emptyList()).blocked)
+        assertTrue(gate.checkPackageBlocked("COM.SAMSUNG.KNOX.CONTAINER", emptyList()).blocked)
+        assertEquals(
+            DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+            gate.checkPackageBlocked("com.samsung.knox.vpnclient", emptyList()).code,
+        )
+
+        val custom = listOf(" com.example.bank ", "com.example.wallet", "", "  ")
+        assertTrue(gate.checkPackageBlocked("com.example.bank", custom).blocked)
+        assertTrue(gate.checkPackageBlocked("COM.EXAMPLE.WALLET", custom).blocked)
+        assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, gate.checkPackageBlocked("com.example.bank", custom).code)
+        assertTrue(gate.checkPackageBlocked("com.example.bank", custom).reason.isNotBlank())
+
+        val allowed = gate.checkPackageBlocked("com.whatsapp", custom)
+        assertFalse(allowed.blocked)
+        assertEquals("", allowed.code)
+        assertEquals("", allowed.reason)
+        assertFalse(gate.checkPackageBlocked("com.android.settings", custom).blocked)
+        assertFalse(gate.checkPackageBlocked("com.android.systemui", custom).blocked)
+        assertFalse(gate.checkPackageBlocked("org.mozilla.firefox", custom).blocked)
+        assertFalse(gate.checkPackageBlocked(null, custom).blocked)
+        assertFalse(gate.checkPackageBlocked("   ", custom).blocked)
+    }
+
+    // --- DeviceControlGate: sensitive Settings screens ----------------------
+
+    @Test
+    fun `sensitive settings sub-screens are blocked`() {
+        val gate = DeviceControlGate { 0L }
+        val settings = DeviceControlGate.SETTINGS_PACKAGE
+
+        val cases = listOf(
+            Triple("Biometria e desbloqueio", emptyList<String>(), emptyList<String>()),
+            Triple("Segurança e privacidade", emptyList<String>(), emptyList<String>()),
+            Triple("Acessibilidade", emptyList<String>(), emptyList<String>()),
+            Triple("Senhas e contas", emptyList<String>(), emptyList<String>()),
+            Triple("Bloqueio de tela", emptyList<String>(), emptyList<String>()),
+            Triple("Preenchimento automático", emptyList<String>(), emptyList<String>()),
+            Triple("Configurações restritas", emptyList<String>(), emptyList<String>()),
+            Triple("Privacidade", emptyList<String>(), emptyList<String>()),
+            Triple("Apps de administrador do dispositivo", emptyList<String>(), emptyList<String>()),
+            Triple("Chaves de acesso", emptyList<String>(), emptyList<String>()),
+            Triple("", listOf("Biometria", "Impressão digital"), emptyList<String>()),
+            Triple("", listOf("PIN da tela de bloqueio"), emptyList<String>()),
+            Triple("", emptyList<String>(), listOf("com.android.settings:id/biometric_settings")),
+            Triple("", emptyList<String>(), listOf("com.android.settings:id/security_dashboard")),
+            Triple("", emptyList<String>(), listOf("com.android.settings:id/accessibility_settings")),
+        )
+
+        for ((title, texts, viewIds) in cases) {
+            val result = gate.checkSensitiveSettingsScreen(settings, title, texts, viewIds)
+            assertTrue(
+                "Expected sensitive Settings screen to be blocked: title=$title texts=$texts viewIds=$viewIds",
+                result.blocked,
+            )
+            assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, result.code)
+            assertTrue(result.reason.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `benign settings sub-screens and pin word boundary do not false-positive`() {
+        val gate = DeviceControlGate { 0L }
+        val settings = DeviceControlGate.SETTINGS_PACKAGE
+
+        val allowed = listOf(
+            Triple("Wi-Fi", listOf("Wi-Fi", "Redes disponíveis", "Adicionar rede", "Usar Wi-Fi"), emptyList<String>()),
+            Triple("Tela", listOf("Brilho", "Tema escuro", "Tempo limite da tela"), emptyList<String>()),
+            Triple("Display", listOf("Display", "Dark theme", "Shipping address", "Shopping"), emptyList<String>()),
+            Triple(
+                "",
+                listOf("Wi-Fi"),
+                listOf("com.android.settings:id/wifi_settings", "com.android.settings:id/shipping_options"),
+            ),
+        )
+
+        for ((title, texts, viewIds) in allowed) {
+            val result = gate.checkSensitiveSettingsScreen(settings, title, texts, viewIds)
+            assertFalse(
+                "Expected benign Settings screen to be allowed: title=$title texts=$texts",
+                result.blocked,
+            )
+            assertEquals("", result.code)
+            assertEquals("", result.reason)
+        }
+
+        // Sensitive words in other packages are not treated as Settings screens.
+        val otherPackage = gate.checkSensitiveSettingsScreen(
+            packageName = "com.whatsapp",
+            windowTitle = "Senha e PIN",
+            nodeTexts = listOf("Biometria", "Acessibilidade"),
+            viewIds = listOf("com.whatsapp:id/biometric_settings"),
+        )
+        assertFalse(otherPackage.blocked)
+    }
+
+    // --- DeviceControlGate: anti-self-approval ------------------------------
+
+    @Test
+    fun `self approval always blocks actions in ColabTunnel package`() {
+        val gate = DeviceControlGate { 0L }
+
+        val direct = gate.checkSelfApprovalBlocked(
+            targetPackage = DeviceControlGate.SELF_PACKAGE,
+            windowTitle = "ColabTunnel",
+            nodeTexts = emptyList(),
+            viewIds = emptyList(),
+            hasPendingApproval = false,
+        )
+        assertTrue(direct.blocked)
+        assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, direct.code)
+        assertTrue(direct.reason.isNotBlank())
+
+        val upper = gate.checkSelfApprovalBlocked(
+            targetPackage = "  DEV.LGWACKER.COLABTUNNEL ",
+            windowTitle = "",
+            nodeTexts = emptyList(),
+            viewIds = emptyList(),
+            hasPendingApproval = false,
+        )
+        assertTrue(upper.blocked)
+
+        val evaluated = gate.evaluateWindowAccess(
+            packageName = DeviceControlGate.SELF_PACKAGE,
+            windowTitle = "",
+            nodeTexts = listOf("Controle remoto"),
+            viewIds = emptyList(),
+            customBlocked = emptyList(),
+            hasPendingApproval = false,
+            isAction = true,
+        )
+        assertTrue(evaluated.blocked)
+        assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, evaluated.code)
+    }
+
+    @Test
+    fun `systemui approval prompts are blocked while pending and by approval markers`() {
+        val gate = DeviceControlGate { 0L }
+        val systemUi = DeviceControlGate.SYSTEM_UI_PACKAGE
+
+        // Has pending approval -> always blocked, even with innocuous content.
+        val pending = gate.checkSelfApprovalBlocked(
+            targetPackage = systemUi,
+            windowTitle = "Notificação",
+            nodeTexts = listOf("Nova mensagem"),
+            viewIds = emptyList(),
+            hasPendingApproval = true,
+        )
+        assertTrue(pending.blocked)
+        assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, pending.code)
+
+        // View ID marker blocks even without pending flag.
+        val markerViewId = gate.checkSelfApprovalBlocked(
+            targetPackage = systemUi,
+            windowTitle = "",
+            nodeTexts = emptyList(),
+            viewIds = listOf("com.android.systemui:id/colab_tunnel_approvals"),
+            hasPendingApproval = false,
+        )
+        assertTrue(markerViewId.blocked)
+
+        // Brand + Portuguese action labels block.
+        val brandAndActions = listOf(
+            Triple("ColabTunnel", listOf("Permitir", "Negar"), emptyList<String>()),
+            Triple("Colab Tunnel", listOf("Parar controle"), emptyList<String>()),
+            Triple("", listOf("ColabTunnel", "Aprovar"), emptyList<String>()),
+            Triple("ColabTunnel", emptyList<String>(), listOf("com.android.systemui:id/colab_tunnel_approvals")),
+        )
+        for ((title, texts, viewIds) in brandAndActions) {
+            val result = gate.checkSelfApprovalBlocked(
+                targetPackage = systemUi,
+                windowTitle = title,
+                nodeTexts = texts,
+                viewIds = viewIds,
+                hasPendingApproval = false,
+            )
+            assertTrue(
+                "Expected systemui approval UI to be blocked: title=$title texts=$texts viewIds=$viewIds",
+                result.blocked,
+            )
+            assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, result.code)
+        }
+
+        // Normal systemui notifications without ColabTunnel markers are allowed.
+        val normal = gate.checkSelfApprovalBlocked(
+            targetPackage = systemUi,
+            windowTitle = "WhatsApp",
+            nodeTexts = listOf("Nova mensagem", "Responder"),
+            viewIds = listOf("com.android.systemui:id/notification_row"),
+            hasPendingApproval = false,
+        )
+        assertFalse(normal.blocked)
+
+        // Brand alone without approval actions is not flagged.
+        val brandOnly = gate.checkSelfApprovalBlocked(
+            targetPackage = systemUi,
+            windowTitle = "ColabTunnel",
+            nodeTexts = listOf("Conectado"),
+            viewIds = emptyList(),
+            hasPendingApproval = false,
+        )
+        assertFalse(brandOnly.blocked)
+    }
+
+    @Test
+    fun `evaluateWindowAccess chains package settings and self-approval checks`() {
+        val gate = DeviceControlGate { 0L }
+
+        // Tier 3 package wins.
+        val blockedPkg = gate.evaluateWindowAccess(
+            packageName = "com.x8bit.bitwarden",
+            windowTitle = "Bitwarden",
+            nodeTexts = emptyList(),
+            viewIds = emptyList(),
+            customBlocked = emptyList(),
+            hasPendingApproval = false,
+            isAction = false,
+        )
+        assertTrue(blockedPkg.blocked)
+
+        // Custom blocked package.
+        val customBlocked = gate.evaluateWindowAccess(
+            packageName = "com.example.custom",
+            windowTitle = "",
+            nodeTexts = emptyList(),
+            viewIds = emptyList(),
+            customBlocked = listOf("com.example.custom"),
+            hasPendingApproval = false,
+            isAction = true,
+        )
+        assertTrue(customBlocked.blocked)
+
+        // Sensitive Settings screen blocked for reads too.
+        val sensitiveSettings = gate.evaluateWindowAccess(
+            packageName = DeviceControlGate.SETTINGS_PACKAGE,
+            windowTitle = "Biometria e desbloqueio",
+            nodeTexts = emptyList(),
+            viewIds = emptyList(),
+            customBlocked = emptyList(),
+            hasPendingApproval = false,
+            isAction = false,
+        )
+        assertTrue(sensitiveSettings.blocked)
+
+        // SystemUI approval prompt only blocked for actions.
+        val readSystemUi = gate.evaluateWindowAccess(
+            packageName = DeviceControlGate.SYSTEM_UI_PACKAGE,
+            windowTitle = "ColabTunnel",
+            nodeTexts = listOf("Permitir"),
+            viewIds = emptyList(),
+            customBlocked = emptyList(),
+            hasPendingApproval = true,
+            isAction = false,
+        )
+        assertFalse(readSystemUi.blocked)
+
+        val actionSystemUi = gate.evaluateWindowAccess(
+            packageName = DeviceControlGate.SYSTEM_UI_PACKAGE,
+            windowTitle = "ColabTunnel",
+            nodeTexts = listOf("Permitir"),
+            viewIds = emptyList(),
+            customBlocked = emptyList(),
+            hasPendingApproval = true,
+            isAction = true,
+        )
+        assertTrue(actionSystemUi.blocked)
+        assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, actionSystemUi.code)
+
+        // Benign app allowed.
+        val allowed = gate.evaluateWindowAccess(
+            packageName = "com.whatsapp",
+            windowTitle = "Chat",
+            nodeTexts = listOf("Olá", "Enviar"),
+            viewIds = listOf("com.whatsapp:id/send"),
+            customBlocked = listOf("com.example.custom"),
+            hasPendingApproval = false,
+            isAction = true,
+        )
+        assertFalse(allowed.blocked)
+        assertEquals("", allowed.code)
+        assertEquals("", allowed.reason)
+    }
+
+    // --- UiTreeSerializer: pruning / redaction / JSON -----------------------
+
+    @Test
+    fun `prune drops decorative wrappers and invisible subtrees and skips offscreen or degenerate nodes`() {
+        val root = RawUiNode(
+            bounds = intArrayOf(0, 0, 1080, 1920),
+            className = "android.widget.FrameLayout",
+            children = listOf(
+                RawUiNode(
+                    text = "Olá",
+                    bounds = intArrayOf(10, 20, 300, 80),
+                    className = "android.widget.TextView",
+                ),
+                RawUiNode(
+                    contentDesc = "Abrir",
+                    bounds = intArrayOf(10, 100, 200, 200),
+                    className = "android.widget.ImageButton",
+                    clickable = true,
+                ),
+                RawUiNode(
+                    bounds = intArrayOf(0, 220, 1080, 320),
+                    className = "android.widget.LinearLayout",
+                    children = listOf(
+                        RawUiNode(
+                            text = "Ativo",
+                            bounds = intArrayOf(10, 230, 300, 300),
+                            className = "android.widget.Switch",
+                            checked = true,
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    text = "Oculto",
+                    bounds = intArrayOf(10, 340, 300, 400),
+                    visibleToUser = false,
+                    children = listOf(
+                        RawUiNode(
+                            text = "Neto",
+                            bounds = intArrayOf(10, 350, 300, 390),
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    text = "Fora",
+                    bounds = intArrayOf(2000, 0, 2200, 100),
+                    children = listOf(
+                        RawUiNode(
+                            text = "Dentro",
+                            bounds = intArrayOf(10, 420, 300, 480),
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    text = "Zero",
+                    bounds = intArrayOf(100, 100, 100, 100),
+                    children = listOf(
+                        RawUiNode(
+                            text = "Filho",
+                            bounds = intArrayOf(10, 500, 300, 560),
+                        ),
+                    ),
+                ),
+                RawUiNode(
+                    text = "Borda",
+                    bounds = intArrayOf(-50, 600, 50, 650),
+                ),
+                RawUiNode(
+                    bounds = intArrayOf(10, 660, 300, 760),
+                    editable = true,
+                    text = "Campo",
+                ),
+            ),
+        )
+
+        val tree = UiTreeSerializer.prune(
+            root = root,
+            packageName = "com.example.app",
+            windowTitle = "Principal",
+            screenWidth = 1080,
+            screenHeight = 1920,
+        )
+
+        assertEquals("com.example.app", tree.packageName)
+        assertEquals("Principal", tree.windowTitle)
+        assertFalse(tree.truncated)
+        assertEquals(listOf("#1", "#2", "#3", "#4", "#5", "#6", "#7"), tree.nodes.map { it.id })
+        assertEquals(
+            listOf("Olá", "Abrir", "Ativo", "Dentro", "Filho", "Borda", "Campo"),
+            tree.nodes.map { it.text }.mapIndexed { index, text ->
+                if (index == 1) tree.nodes[index].contentDesc else text
+            },
+        )
+        assertEquals("", tree.nodes[0].contentDesc)
+        assertEquals("Abrir", tree.nodes[1].contentDesc)
+        assertTrue(tree.nodes[1].clickable)
+        assertTrue(tree.nodes[2].checked)
+        assertEquals("android.widget.TextView", tree.nodes[0].className)
+        assertEquals(listOf(-50, 600, 50, 650), tree.nodes[5].bounds)
+        assertTrue(tree.nodes[6].editable)
+        assertTrue(tree.nodes.none { it.text == "Oculto" || it.text == "Neto" })
+        assertTrue(tree.nodes.none { it.text == "Fora" || it.text == "Zero" })
+    }
+
+    @Test
+    fun `prune assigns sequential ids and caps at 250 nodes marking truncated`() {
+        val children = (0 until 260).map { index ->
+            RawUiNode(
+                text = "Item $index",
+                bounds = intArrayOf(10, 10, 200, 60),
+                className = "android.widget.TextView",
+            )
+        }
+        val root = RawUiNode(
+            bounds = intArrayOf(0, 0, 1080, 1920),
+            children = children,
+        )
+
+        val capped = UiTreeSerializer.prune(
+            root = root,
+            packageName = "com.example.app",
+            windowTitle = "Lista",
+            screenWidth = 1080,
+            screenHeight = 1920,
+        )
+        assertEquals(250, capped.nodes.size)
+        assertTrue(capped.truncated)
+        assertEquals("#1", capped.nodes.first().id)
+        assertEquals("Item 0", capped.nodes.first().text)
+        assertEquals("#250", capped.nodes.last().id)
+        assertEquals("Item 249", capped.nodes.last().text)
+
+        // Exactly maxNodes qualifying nodes is not truncated.
+        val exactRoot = RawUiNode(
+            bounds = intArrayOf(0, 0, 1080, 1920),
+            children = children.take(250),
+        )
+        val exact = UiTreeSerializer.prune(exactRoot, "com.example.app", "Lista", 1080, 1920)
+        assertEquals(250, exact.nodes.size)
+        assertFalse(exact.truncated)
+
+        // Custom cap below the number of qualifying nodes.
+        val small = UiTreeSerializer.prune(
+            root = root,
+            packageName = "com.example.app",
+            windowTitle = "Lista",
+            screenWidth = 1080,
+            screenHeight = 1920,
+            maxNodes = 3,
+        )
+        assertEquals(3, small.nodes.size)
+        assertTrue(small.truncated)
+        assertEquals(listOf("#1", "#2", "#3"), small.nodes.map { it.id })
+        assertEquals(listOf("Item 0", "Item 1", "Item 2"), small.nodes.map { it.text })
+
+        // More room than needed is never truncated.
+        val underCap = UiTreeSerializer.prune(root, "com.example.app", "Lista", 1080, 1920, maxNodes = 500)
+        assertEquals(260, underCap.nodes.size)
+        assertFalse(underCap.truncated)
+    }
+
+    @Test
+    fun `prune strictly redacts password text and never leaks characters or bullet counts`() {
+        val root = RawUiNode(
+            bounds = intArrayOf(0, 0, 1080, 1920),
+            children = listOf(
+                RawUiNode(
+                    text = "hunter2",
+                    viewId = "com.example:id/password",
+                    className = "android.widget.EditText",
+                    bounds = intArrayOf(10, 10, 500, 100),
+                    isPassword = true,
+                    editable = true,
+                ),
+                RawUiNode(
+                    text = "••••••••",
+                    viewId = "com.example:id/passcode",
+                    className = "android.widget.EditText",
+                    bounds = intArrayOf(10, 120, 500, 200),
+                    isPassword = true,
+                    editable = true,
+                ),
+                RawUiNode(
+                    text = "",
+                    bounds = intArrayOf(10, 220, 500, 300),
+                    isPassword = true,
+                ),
+            ),
+        )
+
+        val tree = UiTreeSerializer.prune(root, "com.example.app", "Login", 1080, 1920)
+        assertEquals(3, tree.nodes.size)
+        for (node in tree.nodes) {
+            assertEquals(UiTreeSerializer.REDACTED_TEXT, node.text)
+        }
+        val json = tree.toJson()
+        assertFalse(json.contains("hunter2"))
+        assertFalse(json.contains("••••"))
+        assertTrue(json.contains("\"<redacted>\""))
+    }
+
+    @Test
+    fun `PrunedUiTree serializes valid json with expected schema and escaping`() {
+        val tree = PrunedUiTree(
+            packageName = "com.example.app",
+            windowTitle = "Tela \"principal\"",
+            nodes = listOf(
+                PrunedUiNode(
+                    id = "#1",
+                    text = "Linha 1\nLinha 2",
+                    contentDesc = "Descrição",
+                    viewId = "com.example.app:id/title",
+                    className = "android.widget.TextView",
+                    bounds = listOf(0, 10, 300, 80),
+                    clickable = true,
+                    editable = false,
+                    scrollable = true,
+                    checked = true,
+                    focused = true,
+                    nodeKey = "internal-key",
+                ),
+            ),
+            truncated = true,
+        )
+
+        val json = JSONObject(tree.toJson())
+        assertEquals("com.example.app", json.getString("package"))
+        assertEquals("Tela \"principal\"", json.getString("window_title"))
+        assertEquals(1, json.getInt("node_count"))
+        assertTrue(json.getBoolean("truncated"))
+        val nodes = json.getJSONArray("nodes")
+        assertEquals(1, nodes.length())
+        val node = nodes.getJSONObject(0)
+        assertEquals(11, node.length())
+        assertEquals("#1", node.getString("id"))
+        assertEquals("Linha 1\nLinha 2", node.getString("text"))
+        assertEquals("Descrição", node.getString("content_desc"))
+        assertEquals("com.example.app:id/title", node.getString("view_id"))
+        assertEquals("android.widget.TextView", node.getString("class_name"))
+        val bounds = node.getJSONArray("bounds")
+        assertEquals(listOf(0, 10, 300, 80), (0 until bounds.length()).map { bounds.getInt(it) })
+        assertTrue(node.getBoolean("clickable"))
+        assertFalse(node.getBoolean("editable"))
+        assertTrue(node.getBoolean("scrollable"))
+        assertTrue(node.getBoolean("checked"))
+        assertTrue(node.getBoolean("focused"))
+    }
+
+    // --- AuditLogStore ------------------------------------------------------
+
+    @Test
+    fun `AuditLogStore ring buffer keeps the newest 200 entries and reads recent newest first`() {
+        val file = File(tempFolder.root, AuditLogStore.AUDIT_FILE_NAME)
+        val store = AuditLogStore(file)
+
+        for (index in 0 until 230) {
+            store.append(
+                AuditEntry(
+                    timestampUnix = 1_000L + index,
+                    method = "GET",
+                    path = "/v1/status",
+                    targetPackage = "com.example.pkg$index",
+                    summary = "entry $index",
+                    outcome = AuditOutcome.OK,
+                ),
+            )
+        }
+
+        val all = store.readAll()
+        assertEquals(AuditLogStore.DEFAULT_MAX_ENTRIES, all.size)
+        assertEquals(200, all.size)
+        assertEquals(1_000L + 30L, all.first().timestampUnix)
+        assertEquals("com.example.pkg30", all.first().targetPackage)
+        assertEquals(1_000L + 229L, all.last().timestampUnix)
+        assertEquals("com.example.pkg229", all.last().targetPackage)
+        // Oldest-to-newest ordering.
+        assertEquals(all.map { it.timestampUnix }.sorted(), all.map { it.timestampUnix })
+
+        val recent = store.readRecent()
+        assertEquals(200, recent.size)
+        assertEquals("com.example.pkg229", recent.first().targetPackage)
+        assertEquals("com.example.pkg30", recent.last().targetPackage)
+
+        val recentFive = store.readRecent(5)
+        assertEquals(
+            listOf("pkg229", "pkg228", "pkg227", "pkg226", "pkg225"),
+            recentFive.map { it.targetPackage.removePrefix("com.example.") },
+        )
+        assertTrue(store.readRecent(0).isEmpty())
+
+        // Fresh instance sees the exact same persisted ring buffer.
+        assertEquals(all, AuditLogStore(file).readAll())
+
+        // No temp file left behind; lock file is released.
+        assertFalse(File(tempFolder.root, "${AuditLogStore.AUDIT_FILE_NAME}.tmp").exists())
+        val lockFile = File(tempFolder.root, "${AuditLogStore.AUDIT_FILE_NAME}.lock")
+        assertTrue(lockFile.exists())
+        RandomAccessFile(lockFile, "rw").use { raf ->
+            raf.channel.lock().use { }
+        }
+    }
+
+    @Test
+    fun `AuditLogStore respects custom maxEntries and recovers from corrupt files`() {
+        val file = File(tempFolder.root, "custom_audit.json")
+        val store = AuditLogStore(file, maxEntries = 3)
+        for (index in 1..5) {
+            store.append(entry(index))
+        }
+        val all = store.readAll()
+        assertEquals(3, all.size)
+        assertEquals(listOf(3L, 4L, 5L), all.map { it.timestampUnix })
+        assertEquals(listOf(5L, 4L, 3L), store.readRecent(10).map { it.timestampUnix })
+
+        val corruptPayloads = listOf(
+            "",
+            "   \n\t ",
+            "{not valid json",
+            "[]",
+            "null",
+            "42",
+            "\"just a string\"",
+            """{"entries": "oops"}""",
+            """{"entries": 42}""",
+        )
+        for (payload in corruptPayloads) {
+            file.writeText(payload, Charsets.UTF_8)
+            assertTrue("Expected empty list for payload: $payload", store.readAll().isEmpty())
+            assertTrue("Expected empty recent for payload: $payload", store.readRecent().isEmpty())
+        }
+
+        // Append after corruption recovers the store with valid JSON.
+        store.append(entry(99))
+        assertEquals(listOf(99L), AuditLogStore(file, maxEntries = 3).readAll().map { it.timestampUnix })
+        assertFalse(File(tempFolder.root, "custom_audit.json.tmp").exists())
+
+        // Malformed individual entries are skipped while valid ones are kept.
+        file.writeText(
+            """
+            {"version":1,"entries":[
+              {"timestamp_unix":10,"method":"POST","path":"/v1/click","target_package":"pkg","summary":"ok","outcome":"DENIED"},
+              "not-an-object",
+              42,
+              {"timestamp_unix":11,"method":"GET","path":"/v1/status","outcome":"SOMETHING_NEW"}
+            ]}
+            """.trimIndent(),
+            Charsets.UTF_8,
+        )
+        val parsed = store.readAll()
+        assertEquals(2, parsed.size)
+        assertEquals(AuditOutcome.DENIED, parsed[0].outcome)
+        assertEquals(10L, parsed[0].timestampUnix)
+        assertEquals(AuditOutcome.ERROR, parsed[1].outcome)
+        assertEquals("", parsed[1].targetPackage)
+    }
+
+    @Test
+    fun `AuditOutcome maps every wire value and falls back to ERROR`() {
+        for (outcome in AuditOutcome.entries) {
+            assertEquals(outcome, AuditOutcome.fromWire(outcome.wireValue))
+            assertEquals(outcome, AuditOutcome.fromWire("  ${outcome.wireValue.lowercase()}  "))
+        }
+        assertEquals(AuditOutcome.BLOCKED_TIER3, AuditOutcome.fromWire("blocked_tier3"))
+        assertEquals(AuditOutcome.ERROR, AuditOutcome.fromWire(null))
+        assertEquals(AuditOutcome.ERROR, AuditOutcome.fromWire(""))
+        assertEquals(AuditOutcome.ERROR, AuditOutcome.fromWire("unknown"))
+    }
+
+    @Test
+    fun `AuditLogStore concurrent appends from independent instances lose no entry`() {
+        val file = File(tempFolder.root, "concurrent_audit.json")
+        val threadCount = 6
+        val iterations = 20
+        val startGate = CountDownLatch(1)
+        val failures = Collections.synchronizedList(mutableListOf<Throwable>())
+        val pool = Executors.newFixedThreadPool(threadCount)
+        try {
+            val futures = (0 until threadCount).map { threadIndex ->
+                pool.submit(
+                    Runnable {
+                        try {
+                            startGate.await(10, TimeUnit.SECONDS)
+                            val localStore = AuditLogStore(file)
+                            repeat(iterations) { iteration ->
+                                val index = threadIndex * iterations + iteration
+                                localStore.append(
+                                    AuditEntry(
+                                        timestampUnix = 1_000L + index,
+                                        method = "POST",
+                                        path = "/v1/click",
+                                        targetPackage = "com.example.app",
+                                        summary = "thread $threadIndex iter $iteration",
+                                        outcome = AuditOutcome.OK,
+                                    ),
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            failures.add(t)
+                        }
+                    },
+                )
+            }
+            startGate.countDown()
+            futures.forEach { it.get(60, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertTrue("Concurrent AuditLogStore appends threw: $failures", failures.isEmpty())
+        val entries = AuditLogStore(file).readAll()
+        assertEquals(threadCount * iterations, entries.size)
+        val expectedTimestamps = (0 until threadCount * iterations).map { 1_000L + it }.toSet()
+        assertEquals(expectedTimestamps, entries.map { it.timestampUnix }.toSet())
+        assertFalse(File(tempFolder.root, "concurrent_audit.json.tmp").exists())
+    }
+
+    @Test
+    fun `AuditLogStore returns empty list when directory or file is missing`() {
+        val missingDir = File(tempFolder.root, "does-not-exist")
+        val store = AuditLogStore(File(missingDir, "audit.json"))
+        assertTrue(store.readAll().isEmpty())
+        assertTrue(store.readRecent().isEmpty())
+        assertFalse(missingDir.exists())
+    }
+
+    // --- DeviceControlRuntimeMarker ----------------------------------------
+
+    @Test
+    fun `runtime marker fails closed on missing file and reports default state`() {
+        val dir = File(tempFolder.root, "runtime_missing")
+        val marker = DeviceControlRuntimeMarker(dir)
+
+        assertEquals(RuntimeArmedMarker(armed = false, expiresElapsedMs = 0L, bootCount = -1), marker.read())
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 1))
+    }
+
+    @Test
+    fun `runtime marker persists state and enforces expiry and boot count matching`() {
+        val marker = DeviceControlRuntimeMarker(tempFolder.root)
+
+        marker.write(armed = true, expiresElapsedMs = 5_000L, bootCount = 3)
+        assertFalse(File(tempFolder.root, "${DeviceControlRuntimeMarker.RUNTIME_FILE_NAME}.tmp").exists())
+        val stored = DeviceControlRuntimeMarker(tempFolder.root).read()
+        assertEquals(RuntimeArmedMarker(armed = true, expiresElapsedMs = 5_000L, bootCount = 3), stored)
+
+        // Still armed before expiry on the same boot.
+        assertTrue(marker.isCurrentlyArmed(nowElapsedMs = 4_999L, currentBootCount = 3))
+        // Expiry is strictly `expiresElapsedMs > nowElapsedMs`.
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 5_000L, currentBootCount = 3))
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 6_000L, currentBootCount = 3))
+        // Boot count mismatch fails closed.
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 4))
+        // Unknown boot counts (-1) do not reject the marker.
+        assertTrue(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = -1))
+
+        // Disarmed marker is never armed regardless of expiry/boot.
+        marker.write(armed = false, expiresElapsedMs = 5_000L, bootCount = 3)
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 3))
+
+        // Marker written on a different boot count matches when current boot is unknown.
+        marker.write(armed = true, expiresElapsedMs = 5_000L, bootCount = 7)
+        assertTrue(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 7))
+        assertFalse(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 8))
+
+        // Marker with unknown boot count matches any current boot.
+        marker.write(armed = true, expiresElapsedMs = 5_000L, bootCount = -1)
+        assertTrue(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = 8))
+        assertTrue(marker.isCurrentlyArmed(nowElapsedMs = 1_000L, currentBootCount = -1))
+    }
+
+    @Test
+    fun `runtime marker fails closed on corrupt json`() {
+        val file = File(tempFolder.root, DeviceControlRuntimeMarker.RUNTIME_FILE_NAME)
+        val payloads = listOf(
+            "",
+            "   ",
+            "{not valid json",
+            "[]",
+            "null",
+            "42",
+            """{"armed": true, "expires_elapsed_ms": "oops", "boot_count": 1}""",
+        )
+        val marker = DeviceControlRuntimeMarker(tempFolder.root)
+        for (payload in payloads) {
+            file.writeText(payload, Charsets.UTF_8)
+            val read = marker.read()
+            assertFalse("Corrupt marker must fail closed for payload: $payload", read.armed)
+            assertFalse("Corrupt marker must be unarmed for payload: $payload", marker.isCurrentlyArmed(1L, 1))
+        }
+    }
+
+    // --- AppPrefs device control fields -------------------------------------
+
+    @Test
+    fun `AppPrefs reads legacy json without device control fields using safe defaults`() {
+        val dataFile = File(tempFolder.root, "app_prefs.json")
+        dataFile.writeText(
+            """{"auto_start_on_boot":false,"explicitly_stopped":true}""",
+            Charsets.UTF_8,
+        )
+
+        val prefs = AppPrefs(tempFolder.root)
+        val snapshot = prefs.read()
+        assertEquals(
+            AppPrefsSnapshot(
+                autoStartOnBoot = false,
+                explicitlyStopped = true,
+                deviceControlEnabled = false,
+                deviceControlTtlMinutes = 15,
+                deviceControlRequireConfirmTier2 = true,
+                deviceControlDisarmOnLock = true,
+                deviceControlCustomBlockedPackages = emptyList(),
+            ),
+            snapshot,
+        )
+        assertFalse(prefs.isDeviceControlEnabled())
+        assertEquals(15, snapshot.deviceControlTtlMinutes)
+        assertTrue(snapshot.deviceControlRequireConfirmTier2)
+        assertTrue(snapshot.deviceControlDisarmOnLock)
+        assertTrue(snapshot.deviceControlCustomBlockedPackages.isEmpty())
+    }
+
+    @Test
+    fun `AppPrefs persists all five device control fields and normalizes custom blocklist`() {
+        val prefs = AppPrefs(tempFolder.root)
+        prefs.setAutoStartOnBoot(false)
+        prefs.setDeviceControlEnabled(true)
+        prefs.setDeviceControlTtlMinutes(30)
+        prefs.setDeviceControlRequireConfirmTier2(false)
+        prefs.setDeviceControlDisarmOnLock(false)
+        prefs.setDeviceControlCustomBlockedPackages(
+            listOf(" com.bank.b ", "com.a", "", "   ", "com.a", "com.c"),
+        )
+
+        val fresh = AppPrefs(tempFolder.root)
+        val snapshot = fresh.read()
+        assertEquals(
+            AppPrefsSnapshot(
+                autoStartOnBoot = false,
+                explicitlyStopped = false,
+                deviceControlEnabled = true,
+                deviceControlTtlMinutes = 30,
+                deviceControlRequireConfirmTier2 = false,
+                deviceControlDisarmOnLock = false,
+                deviceControlCustomBlockedPackages = listOf("com.a", "com.bank.b", "com.c"),
+            ),
+            snapshot,
+        )
+        assertTrue(fresh.isDeviceControlEnabled())
+        assertFalse(fresh.isAutoStartOnBoot())
+
+        val json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
+        assertTrue(json.getBoolean("device_control_enabled"))
+        assertEquals(30, json.getInt("device_control_ttl_minutes"))
+        assertFalse(json.getBoolean("device_control_require_confirm_tier2"))
+        assertFalse(json.getBoolean("device_control_disarm_on_lock"))
+        val blocked = json.getJSONArray("device_control_custom_blocked_packages")
+        assertEquals(3, blocked.length())
+        assertEquals(
+            listOf("com.a", "com.bank.b", "com.c"),
+            (0 until blocked.length()).map { blocked.getString(it) },
+        )
+        assertFalse(json.getBoolean("auto_start_on_boot"))
+        assertFalse(File(tempFolder.root, "app_prefs.json.tmp").exists())
+
+        // Toggling one field must not clobber the others.
+        fresh.setDeviceControlEnabled(false)
+        val afterToggle = AppPrefs(tempFolder.root).read()
+        assertFalse(afterToggle.deviceControlEnabled)
+        assertEquals(30, afterToggle.deviceControlTtlMinutes)
+        assertFalse(afterToggle.deviceControlRequireConfirmTier2)
+        assertFalse(afterToggle.deviceControlDisarmOnLock)
+        assertEquals(listOf("com.a", "com.bank.b", "com.c"), afterToggle.deviceControlCustomBlockedPackages)
+    }
+
+    @Test
+    fun `AppPrefs sanitizes device control ttl to allowed values`() {
+        assertEquals(listOf(5, 15, 30), AppPrefs.ALLOWED_DEVICE_CONTROL_TTL_MINUTES)
+        assertEquals(15, AppPrefs.DEFAULT_DEVICE_CONTROL_TTL_MINUTES)
+
+        val prefs = AppPrefs(tempFolder.root)
+        for (allowed in listOf(5, 15, 30)) {
+            prefs.setDeviceControlTtlMinutes(allowed)
+            assertEquals(allowed, AppPrefs(tempFolder.root).read().deviceControlTtlMinutes)
+        }
+        for (invalid in listOf(-10, 0, 1, 10, 14, 16, 29, 31, 60, 9_999)) {
+            prefs.setDeviceControlTtlMinutes(invalid)
+            assertEquals(
+                "TTL $invalid must sanitize to 15",
+                AppPrefs.DEFAULT_DEVICE_CONTROL_TTL_MINUTES,
+                AppPrefs(tempFolder.root).read().deviceControlTtlMinutes,
+            )
+        }
+
+        // Out-of-range values already persisted are sanitized on read.
+        File(tempFolder.root, "app_prefs.json").writeText(
+            """{"device_control_ttl_minutes":12}""",
+            Charsets.UTF_8,
+        )
+        assertEquals(15, AppPrefs(tempFolder.root).read().deviceControlTtlMinutes)
+    }
+
+    // --- TunnelIpc & TunnelStatus device control hooks ----------------------
+
+    @Test
+    fun `new ipc constants are distinct non-zero and preserve legacy values`() {
+        val codes = listOf(
+            "MSG_REGISTER_CLIENT" to TunnelIpc.MSG_REGISTER_CLIENT,
+            "MSG_UNREGISTER_CLIENT" to TunnelIpc.MSG_UNREGISTER_CLIENT,
+            "MSG_REQUEST_REFRESH_QUOTAS" to TunnelIpc.MSG_REQUEST_REFRESH_QUOTAS,
+            "MSG_SYNC_SCREEN_STATE" to TunnelIpc.MSG_SYNC_SCREEN_STATE,
+            "MSG_STOP_SERVICE" to TunnelIpc.MSG_STOP_SERVICE,
+            "MSG_ARM_DEVICE_CONTROL" to TunnelIpc.MSG_ARM_DEVICE_CONTROL,
+            "MSG_DISARM_DEVICE_CONTROL" to TunnelIpc.MSG_DISARM_DEVICE_CONTROL,
+            "MSG_APPROVE_TIER2" to TunnelIpc.MSG_APPROVE_TIER2,
+            "MSG_DENY_TIER2" to TunnelIpc.MSG_DENY_TIER2,
+            "MSG_SYNC_DEVICE_CONTROL_PREFS" to TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS,
+            "MSG_STATUS_UPDATE" to TunnelIpc.MSG_STATUS_UPDATE,
+            "MSG_QUOTAS_UPDATE" to TunnelIpc.MSG_QUOTAS_UPDATE,
+            "MSG_RUNNING_UPDATE" to TunnelIpc.MSG_RUNNING_UPDATE,
+            "MSG_DEVICE_CONTROL_UPDATE" to TunnelIpc.MSG_DEVICE_CONTROL_UPDATE,
+        )
+        assertEquals(14, codes.size)
+        for ((name, code) in codes) {
+            assertTrue("$name must be non-zero", code != 0)
+        }
+        assertEquals("Every IPC message code must be distinct", codes.size, codes.map { it.second }.toSet().size)
+
+        // Legacy constants unchanged.
+        assertEquals(1, TunnelIpc.MSG_REGISTER_CLIENT)
+        assertEquals(2, TunnelIpc.MSG_UNREGISTER_CLIENT)
+        assertEquals(3, TunnelIpc.MSG_REQUEST_REFRESH_QUOTAS)
+        assertEquals(4, TunnelIpc.MSG_SYNC_SCREEN_STATE)
+        assertEquals(5, TunnelIpc.MSG_STOP_SERVICE)
+        assertEquals(101, TunnelIpc.MSG_STATUS_UPDATE)
+        assertEquals(102, TunnelIpc.MSG_QUOTAS_UPDATE)
+        assertEquals(103, TunnelIpc.MSG_RUNNING_UPDATE)
+
+        // New constants match the wire contract.
+        assertEquals(6, TunnelIpc.MSG_ARM_DEVICE_CONTROL)
+        assertEquals(7, TunnelIpc.MSG_DISARM_DEVICE_CONTROL)
+        assertEquals(8, TunnelIpc.MSG_APPROVE_TIER2)
+        assertEquals(9, TunnelIpc.MSG_DENY_TIER2)
+        assertEquals(10, TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS)
+        assertEquals(104, TunnelIpc.MSG_DEVICE_CONTROL_UPDATE)
+
+        assertEquals("device_control_json", TunnelIpc.KEY_DEVICE_CONTROL_JSON)
+        assertEquals("approval_request_id", TunnelIpc.KEY_APPROVAL_REQUEST_ID)
+        assertEquals("arm_ttl_minutes", TunnelIpc.KEY_ARM_TTL_MINUTES)
+    }
+
+    @Test
+    fun `TunnelStatus parses device_control_armed and device_control channel`() {
+        assertEquals(49380, TunnelPorts.DEVICE_CONTROL)
+        assertEquals(49380, ChannelStatus.defaultPortFor("device_control"))
+        assertEquals(49380, ChannelStatus.defaultPortFor("DEVICE_CONTROL"))
+        assertEquals(0, ChannelStatus.defaultPortFor("unknown"))
+        assertEquals("device_control", TunnelStatus.KEY_DEVICE_CONTROL)
+
+        val defaults = TunnelStatus.fromJson("""{"state":"STANDBY"}""")
+        assertFalse(defaults.deviceControlArmed)
+        assertEquals(TunnelStatus.KEY_DEVICE_CONTROL, "device_control")
+        assertEquals(ChannelStatus(49380, false, 0, 0L, 0L), defaults.deviceControl)
+        // Adding the getter must not pollute channels.keys when absent from input JSON.
+        assertEquals(listOf("t3", "opencode", "socks5"), defaults.channels.keys.toList())
+
+        val armed = TunnelStatus.fromJson(
+            """
+            {
+              "state": "CONNECTED",
+              "device_control_armed": true,
+              "channels": {
+                "t3": {"port": 49378, "enabled": true, "active": 1, "tx_bytes": 1, "rx_bytes": 2},
+                "opencode": {"port": 49377, "enabled": true, "active": 0, "tx_bytes": 0, "rx_bytes": 0},
+                "socks5": {"port": 49379, "enabled": true, "active": 0, "tx_bytes": 0, "rx_bytes": 0},
+                "device_control": {
+                  "port": 49380,
+                  "enabled": true,
+                  "active": 2,
+                  "tx_bytes": 10,
+                  "rx_bytes": 20
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        assertTrue(armed.deviceControlArmed)
+        assertEquals(
+            listOf("t3", "opencode", "socks5", "device_control"),
+            armed.channels.keys.toList(),
+        )
+        assertEquals(ChannelStatus(49380, true, 2, 10L, 20L), armed.deviceControl)
+        assertEquals(ChannelStatus(49380, true, 2, 10L, 20L), armed.channels.getValue("device_control"))
+
+        val explicitFalse = TunnelStatus.fromJson(
+            """{"state":"STANDBY","device_control_armed":false,"channels":{"device_control":{"port":49380,"enabled":false,"active":0,"tx_bytes":0,"rx_bytes":0}}}""",
+        )
+        assertFalse(explicitFalse.deviceControlArmed)
+        assertEquals(49380, explicitFalse.deviceControl.port)
+        assertEquals(listOf("t3", "opencode", "socks5", "device_control"), explicitFalse.channels.keys.toList())
+    }
+
+    @Test
+    fun `notification text stays identical when disarmed and appends armed suffix when armed`() {
+        val expectedDisarmed = mapOf(
+            TunnelState.STOPPED to "Parado",
+            TunnelState.STANDBY to "Em espera (toque ou abra o T3)",
+            TunnelState.CONNECTING to "Conectando à VM Colab...",
+            TunnelState.CONNECTED to "Conectado · T3 :49378",
+            TunnelState.VM_RECYCLING to "VM reciclando (GitHub Actions)",
+            TunnelState.VM_STOPPED to "VM parada",
+            TunnelState.ERROR to "Erro: desconhecido",
+        )
+        for (state in TunnelState.entries) {
+            val disarmed = TunnelStatus(state = state)
+            val disarmedText = TunnelIpc.computeNotificationText(disarmed)
+            assertEquals("Disarmed text changed for $state", expectedDisarmed.getValue(state), disarmedText)
+
+            val armed = disarmed.copy(deviceControlArmed = true)
+            val armedText = TunnelIpc.computeNotificationText(armed)
+            assertEquals("$disarmedText · Controle armado", armedText)
+
+            val disarmedKey = TunnelIpc.computeNotificationKey("ColabTunnel", disarmed)
+            val armedKey = TunnelIpc.computeNotificationKey("ColabTunnel", armed)
+            assertNotEquals("Arming must change the notification key for $state", disarmedKey, armedKey)
+            assertTrue("Disarmed key must end with |false", disarmedKey.endsWith("|false"))
+            assertTrue("Armed key must end with |true", armedKey.endsWith("|true"))
+        }
+
+        // Detail/lastError still flow into the base text while armed.
+        val connectingArmed = TunnelStatus(
+            state = TunnelState.CONNECTING,
+            detail = "Limpando sessão antiga (1/4)...",
+            deviceControlArmed = true,
+        )
+        assertEquals(
+            "Limpando sessão antiga (1/4)... · Controle armado",
+            TunnelIpc.computeNotificationText(connectingArmed),
+        )
+        val errorArmed = TunnelStatus(
+            state = TunnelState.ERROR,
+            lastError = "ssh handshake timeout",
+            deviceControlArmed = true,
+        )
+        assertEquals("Erro: ssh handshake timeout · Controle armado", TunnelIpc.computeNotificationText(errorArmed))
+    }
+
+    @Test
+    fun `DeviceControlUiState json roundtrips and tolerates invalid input`() {
+        val defaults = DeviceControlUiState()
+        assertFalse(defaults.armed)
+        assertEquals(0, defaults.remainingSeconds)
+        assertFalse(defaults.accessibilityConnected)
+        assertTrue(defaults.tier2RequireConfirm)
+        assertTrue(defaults.disarmOnLock)
+        assertEquals(15, defaults.ttlMinutes)
+        assertEquals(defaults, DeviceControlUiState.fromJson(defaults.toJson()))
+        assertEquals(defaults, DeviceControlUiState.fromJson(null))
+        assertEquals(defaults, DeviceControlUiState.fromJson(""))
+        assertEquals(defaults, DeviceControlUiState.fromJson("   "))
+        assertEquals(defaults, DeviceControlUiState.fromJson("{not json"))
+        assertEquals(defaults, DeviceControlUiState.fromJson("[]"))
+
+        val state = DeviceControlUiState(
+            armed = true,
+            remainingSeconds = 42,
+            accessibilityConnected = true,
+            tier2RequireConfirm = false,
+            disarmOnLock = false,
+            ttlMinutes = 30,
+        )
+        val json = JSONObject(state.toJson())
+        assertTrue(json.getBoolean("armed"))
+        assertEquals(42, json.getInt("remaining_seconds"))
+        assertTrue(json.getBoolean("accessibility_connected"))
+        assertFalse(json.getBoolean("tier2_require_confirm"))
+        assertFalse(json.getBoolean("disarm_on_lock"))
+        assertEquals(30, json.getInt("ttl_minutes"))
+        assertEquals(state, DeviceControlUiState.fromJson(state.toJson()))
+
+        val partial = DeviceControlUiState.fromJson("""{"armed":true,"remaining_seconds":-5}""")
+        assertTrue(partial.armed)
+        assertEquals(0, partial.remainingSeconds)
+        assertFalse(partial.accessibilityConnected)
+        assertTrue(partial.tier2RequireConfirm)
+        assertTrue(partial.disarmOnLock)
+        assertEquals(15, partial.ttlMinutes)
+    }
+
+    private fun entry(index: Int): AuditEntry = AuditEntry(
+        timestampUnix = index.toLong(),
+        method = "GET",
+        path = "/v1/status",
+        targetPackage = "com.example.app",
+        summary = "entry $index",
+        outcome = AuditOutcome.OK,
+    )
+}

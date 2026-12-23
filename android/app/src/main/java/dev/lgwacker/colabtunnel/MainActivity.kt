@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,16 +30,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.AppPrefs
+import dev.lgwacker.colabtunnel.security.BiometricAuthHelper
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.DashboardScreen
+import dev.lgwacker.colabtunnel.ui.DeviceControlAuthenticator
 import dev.lgwacker.colabtunnel.ui.OnboardingScreen
 import dev.lgwacker.colabtunnel.ui.theme.ColabTunnelTheme
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
@@ -57,7 +59,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private lateinit var vault: Vault
     private lateinit var appPrefs: AppPrefs
@@ -79,12 +81,22 @@ class MainActivity : ComponentActivity() {
         appPrefs = AppPrefs(applicationContext)
         serviceClient = TunnelServiceClient(applicationContext)
         requestNotificationPermissionIfNeeded()
+        val onAuthenticate: DeviceControlAuthenticator = { title, subtitle, onSuccess, onError ->
+            BiometricAuthHelper.authenticate(
+                activity = this@MainActivity,
+                title = title,
+                subtitle = subtitle,
+                onSuccess = onSuccess,
+                onError = onError,
+            )
+        }
         setContent {
             ColabTunnelTheme {
                 ColabTunnelApp(
                     vault = vault,
                     appPrefs = appPrefs,
                     serviceClient = serviceClient,
+                    onAuthenticate = onAuthenticate,
                     onSecureFlagChange = { enabled -> setSecureWindow(enabled) },
                 )
             }
@@ -126,11 +138,13 @@ private fun ColabTunnelApp(
     vault: Vault,
     appPrefs: AppPrefs,
     serviceClient: TunnelServiceClient,
+    onAuthenticate: DeviceControlAuthenticator,
     onSecureFlagChange: (Boolean) -> Unit,
 ) {
     val status by serviceClient.statusFlow.collectAsState()
     val isServiceRunning by serviceClient.isRunningFlow.collectAsState()
     val quotasState by serviceClient.quotasFlow.collectAsState()
+    val deviceControlState by serviceClient.deviceControlFlow.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.LOADING) }
     var onboardingError by remember { mutableStateOf<String?>(null) }
@@ -409,6 +423,8 @@ private fun ColabTunnelApp(
             status = status,
             isServiceRunning = isServiceRunning,
             quotasState = quotasState,
+            deviceControlState = deviceControlState,
+            onAuthenticate = onAuthenticate,
             onRefreshQuotas = { refreshQuotas() },
             showOAuthDialog = showOAuthDialog,
             onShowOAuthDialogChange = { showOAuthDialog = it },

@@ -12,6 +12,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
 import android.util.Log
+import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
@@ -44,6 +45,9 @@ class TunnelServiceClient(context: Context) {
     private val _quotasFlow = MutableStateFlow(QuotasUiState())
     val quotasFlow: StateFlow<QuotasUiState> = _quotasFlow.asStateFlow()
 
+    private val _deviceControlFlow = MutableStateFlow(DeviceControlUiState())
+    val deviceControlFlow: StateFlow<DeviceControlUiState> = _deviceControlFlow.asStateFlow()
+
     @Volatile
     private var serviceMessenger: Messenger? = null
 
@@ -66,11 +70,22 @@ class TunnelServiceClient(context: Context) {
                     val data = msg.data ?: return
                     applyQuotasUpdate(data)
                 }
+                TunnelIpc.MSG_DEVICE_CONTROL_UPDATE -> {
+                    val raw = msg.data?.getString(TunnelIpc.KEY_DEVICE_CONTROL_JSON)
+                    _deviceControlFlow.value = DeviceControlUiState.fromJson(raw)
+                }
                 TunnelIpc.MSG_RUNNING_UPDATE -> {
                     val data = msg.data ?: return
                     val running = data.getBoolean(TunnelIpc.KEY_IS_RUNNING, false)
                     _isRunningFlow.value = running
                     if (!running) {
+                        _deviceControlFlow.update {
+                            it.copy(
+                                armed = false,
+                                remainingSeconds = 0,
+                                accessibilityConnected = false,
+                            )
+                        }
                         synchronized(bindGuard) {
                             if (!bindDesired) {
                                 releaseBindingLocked()
@@ -146,6 +161,9 @@ class TunnelServiceClient(context: Context) {
             releaseBindingLocked()
         }
         _isRunningFlow.value = false
+        _deviceControlFlow.update {
+            it.copy(armed = false, remainingSeconds = 0, accessibilityConnected = false)
+        }
     }
 
     fun startStandby() {
@@ -218,6 +236,76 @@ class TunnelServiceClient(context: Context) {
         }
     }
 
+    fun armDeviceControl(ttlMinutes: Int? = null) {
+        appPrefs.setExplicitlyStopped(false)
+        val messenger = serviceMessenger
+        val sentViaIpc = if (messenger != null && _isRunningFlow.value) {
+            try {
+                val data = Bundle().apply {
+                    if (ttlMinutes != null) {
+                        putInt(TunnelIpc.KEY_ARM_TTL_MINUTES, ttlMinutes)
+                    }
+                }
+                messenger.send(
+                    Message.obtain(null, TunnelIpc.MSG_ARM_DEVICE_CONTROL).apply {
+                        this.data = data
+                    },
+                )
+                true
+            } catch (_: RemoteException) {
+                serviceMessenger = null
+                _isRunningFlow.value = false
+                false
+            }
+        } else {
+            false
+        }
+        if (!sentViaIpc) {
+            TunnelForegroundService.armDeviceControl(appContext, ttlMinutes)
+        }
+        rebindIfStarted()
+    }
+
+    fun disarmDeviceControl() {
+        val wasRunning = _isRunningFlow.value
+        val messenger = serviceMessenger
+        val sentViaIpc = if (messenger != null && wasRunning) {
+            try {
+                messenger.send(Message.obtain(null, TunnelIpc.MSG_DISARM_DEVICE_CONTROL))
+                true
+            } catch (_: RemoteException) {
+                serviceMessenger = null
+                _isRunningFlow.value = false
+                false
+            }
+        } else {
+            false
+        }
+        if (!sentViaIpc && wasRunning) {
+            TunnelForegroundService.disarmDeviceControl(appContext)
+        }
+    }
+
+    fun syncDeviceControlPrefs() {
+        val wasRunning = _isRunningFlow.value
+        val messenger = serviceMessenger
+        val sentViaIpc = if (messenger != null && wasRunning) {
+            try {
+                messenger.send(Message.obtain(null, TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS))
+                true
+            } catch (_: RemoteException) {
+                serviceMessenger = null
+                _isRunningFlow.value = false
+                false
+            }
+        } else {
+            false
+        }
+        if (!sentViaIpc && wasRunning) {
+            TunnelForegroundService.syncDeviceControlPrefs(appContext)
+        }
+    }
+
     fun setOfflineStatus(status: TunnelStatus) {
         if (!_isRunningFlow.value) {
             _statusFlow.value = status
@@ -231,6 +319,7 @@ class TunnelServiceClient(context: Context) {
     fun resetOnVaultWiped() {
         _statusFlow.value = TunnelStatus()
         _quotasFlow.value = QuotasUiState()
+        _deviceControlFlow.value = DeviceControlUiState()
     }
 
     // ---------------------------------------------------------------------

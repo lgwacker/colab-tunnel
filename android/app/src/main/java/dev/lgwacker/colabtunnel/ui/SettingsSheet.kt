@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -81,6 +82,8 @@ fun SettingsSheet(
     onReimportBundle: () -> Unit,
     onVaultWiped: () -> Unit,
     onOpenOAuthReauth: () -> Unit,
+    onOpenDeviceControl: () -> Unit,
+    onDeviceControlEnabledChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,6 +93,7 @@ fun SettingsSheet(
     var opencodeEnabled by remember { mutableStateOf(true) }
     var socksEnabled by remember { mutableStateOf(true) }
     var autoStartOnBoot by remember { mutableStateOf(true) }
+    var deviceControlEnabled by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -112,7 +116,34 @@ fun SettingsSheet(
         autoStartOnBoot = withContext(Dispatchers.IO) {
             runCatching { appPrefs.isAutoStartOnBoot() }.getOrDefault(true)
         }
+        deviceControlEnabled = withContext(Dispatchers.IO) {
+            runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
+        }
         loading = false
+    }
+
+    fun updateDeviceControlEnabled(enabled: Boolean) {
+        if (deviceControlEnabled == enabled || saving) return
+        val previous = deviceControlEnabled
+        deviceControlEnabled = enabled
+        onDeviceControlEnabledChange(enabled)
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { appPrefs.setDeviceControlEnabled(enabled) }
+            }
+            if (result.isSuccess) {
+                if (!enabled) {
+                    serviceClient.disarmDeviceControl()
+                }
+                serviceClient.syncDeviceControlPrefs()
+            } else {
+                deviceControlEnabled = previous
+                onDeviceControlEnabledChange(previous)
+                errorMessage = "Falha ao salvar Controle Remoto (IA): ${
+                    result.exceptionOrNull()?.message ?: "erro desconhecido"
+                }"
+            }
+        }
     }
 
     fun save() {
@@ -227,6 +258,43 @@ fun SettingsSheet(
                 enabled = !loading && !saving,
                 onCheckedChange = { autoStartOnBoot = it },
             )
+
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
+
+            SettingsToggleRow(
+                title = "Controle Remoto (IA)",
+                subtitle = "Opt-in: permite que a IA controle o aparelho quando você armar (biometria/PIN, TTL curto e bloqueio de apps sensíveis).",
+                checked = deviceControlEnabled,
+                enabled = !loading && !saving,
+                onCheckedChange = { updateDeviceControlEnabled(it) },
+            )
+
+            OutlinedButton(
+                onClick = {
+                    serviceClient.syncDeviceControlPrefs()
+                    onOpenDeviceControl()
+                },
+                enabled = deviceControlEnabled && !saving,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = TunnelColors.TextPrimary,
+                    disabledContentColor = TunnelColors.TextMuted,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Security,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Abrir Controle Remoto (IA)",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
 
             errorMessage?.let { message ->
                 Surface(

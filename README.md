@@ -12,6 +12,7 @@ App Android nativo (núcleo Go + Kotlin/Compose) que substitui o túnel SSH do T
 - **Smart Idle Sleep** — sem conexões ativas/atividade por `idle_timeout_seconds` (padrão `300` s; `0` desliga), o engine fecha o SSH e libera o wake lock, voltando ao standby. Ajustável em Configurações: 1, 5, 10, 15 min ou Nunca.
 - **StrongBox Vault** — o `.ctbundle` é descriptografado pelo núcleo Go e regravado com AES-256-GCM em chave não exportável do Android Keystore (StrongBox quando disponível; fallback TEE). `allowBackup=false`, regras de extração bloqueando backup/transferência e `FLAG_SECURE` em onboarding/OAuth.
 - **SSRF-blocked Reverse SOCKS5** — `-R 127.0.0.1:49379` expõe na VM (somente no loopback dela) um SOCKS5 servido pelo telefone. O servidor só aceita `CONNECT`, sem autenticação, e bloqueia loopback, RFC 1918, link-local/metadata, CGNAT, multicast, reservado e ULA IPv6, com `Unmap()` de IPv4-mapeado e resolução única + dial por IP numérico (anti-DNS-rebinding).
+- **Controle Remoto do Dispositivo (Fase 2A, v0.3.0)** — segundo listener SSH reverso `-R 127.0.0.1:49380` na mesma sessão SSH, com gate fail-closed, arming biométrico/PIN, política Tier 0–3 e log de auditoria local; desarmado por padrão (ver seção abaixo).
 - **CPU-only enforcement** — o app só conecta a assignments `variant == 0` e `accelerator == "NONE"`; a API do Colab é usada apenas em leitura (`GET /tun/m/assignments`) e nunca chama `/tun/m/assign`.
 - **Atualizador no app (on-demand)** — consulta a API pública de Releases do GitHub (`https://api.github.com/repos/lgwacker/colab-tunnel/releases/latest`) somente sob demanda, sem polling em segundo plano e sem telemetria: no máximo 1 verificação a cada 6 horas ao abrir o Dashboard, além do botão **Verificar atualizações** em Configurações. Antes de instalar, exige HTTPS com allowlist de hosts, SHA-256 idêntico ao de `SHA256SUMS.txt` (fail-closed) e conta com a assinatura Android imposta pelo SO; a permissão `REQUEST_INSTALL_PACKAGES` só é solicitada no momento da instalação.
 
@@ -52,6 +53,34 @@ adb forward tcp:49377 tcp:49377   # OpenCode (se habilitado)
 
 Depois abra `http://127.0.0.1:49378` (T3) ou `http://127.0.0.1:49377` (OpenCode) no navegador do PC. O acesso é ao loopback do telefone encaminhado pelo `adb`; em standby a primeira requisição acorda o túnel. O cartão **PC via USB (ADB)** do dashboard traz os comandos prontos para copiar. Se o `idle_timeout_seconds` expirar sem atividade, o túnel dorme e a próxima requisição acorda de novo — ajuste ou desligue o timeout em Configurações.
 
+## Controle Remoto do Dispositivo (Fase 2A — v0.3.0)
+
+Controle nativo do telefone a partir da VM, **desarmado por padrão** e sem Termux, ADB ou porta TCP local no Android:
+
+- **Transporte** — segundo listener SSH reverso `-R 127.0.0.1:49380` na **mesma sessão SSH** do SOCKS5 (`49379`). O `.ctbundle` v1 aceita `device_control_port` opcional (padrão `49380`, 100% retrocompatível). No telefone, um `net/http.Server` da stdlib Go atende diretamente sobre o listener SSH, sem abrir porta local.
+- **Zero-Trust em 4 camadas** — (1) gate Go fail-closed: desarmado responde `403 DISARMED` sem tocar JNI/Kotlin/Accessibility, com corpo máximo de `256 KiB` (`413`); (2) arming por `BiometricPrompt` forte ou PIN/padrão/senha do dispositivo, TTL de `5m`/`15m`/`30m` (padrão `15m`), auto-disarm ao bloquear a tela (padrão ligado) e kill switch de 1 toque; (3) política Tier 0–3 com aprovação interativa para escritas sensíveis e blocklist inviolável; (4) log de auditoria local append-only.
+- **Tiers** — **Tier 0 (leitura):** `status`, `ui-tree` (podada em até 250 nós, senhas como `<redacted>`), `screenshot` (API 30+, JPEG reduzido para 720px em memória), `apps`, leitura de `clipboard`; **Tier 1 (ação):** `click`, `swipe`, `key`, `open-app`, `media`; **Tier 2 (escrita sensível):** `type` e escrita de `clipboard`, sempre precedidos de notificação heads-up `[Permitir]`/`[Negar]` (timeout de 30 s, fail-closed, padrão ligado); **Tier 3 (hard-deny):** 23 pacotes sensíveis (bancos, carteiras, autenticadores, gerenciadores de senha, Play Store, o próprio ColabTunnel), `com.samsung.knox.*`, telas críticas de `com.android.settings` (segurança/biometria/acessibilidade/senhas) e pacotes extras definidos pelo usuário. O anti-autoaprovação bloqueia qualquer ação em `dev.lgwacker.colabtunnel` ou em prompts de aprovação do `com.android.systemui`.
+- **Ghost Mode** — o `DeviceControlAccessibilityService` roda no processo `:tunnel` (nunca acorda a UI), retorna imediatamente quando desarmado e o idle sleep só é pausado enquanto o controle está explicitamente armado, retomando na hora ao desarmar.
+- **Kill switch de 1 toque** — Quick Settings Tile ou ação `[Parar controle]` na notificação persistente, sem biometria.
+- **Onboarding guiado em 3 passos** — (1) Permitir configurações restritas (Android 13+), (2) Ativar o Serviço de Acessibilidade, (3) Adicionar o Quick Settings Tile (1 toque no Android 13+).
+
+### Servidor MCP na VM (somente stdlib)
+
+[`mcp/colab_phone_mcp.py`](mcp/colab_phone_mcp.py) é um servidor MCP JSON-RPC 2.0 sobre stdio, em Python 3.11+ puro (sem dependências externas), que fala com `http://127.0.0.1:49380` e expõe as 11 ferramentas:
+
+| Ferramenta | Tier |
+| --- | --- |
+| `phone_status`, `phone_ui_tree`, `phone_screenshot`, `phone_list_apps`, `phone_clipboard` (leitura) | 0 |
+| `phone_click`, `phone_swipe`, `phone_key`, `phone_open_app`, `phone_media` | 1 |
+| `phone_type`, `phone_clipboard` (escrita; leitura no Tier 0) | 2 |
+
+```bash
+python3 mcp/colab_phone_mcp.py        # MCP stdio (para o cliente MCP)
+python3 mcp/colab_phone_mcp.py --cli  # depuração direta no terminal
+```
+
+No modo `--cli` as ferramentas podem ser chamadas diretamente no terminal, sem cliente MCP; qualquer chamada com o controle desarmado retorna `403 DISARMED`. O servidor não lê, edita nem limpa o log de auditoria (não há endpoint remoto para isso).
+
 ## Build e Release (GitHub Actions)
 
 O workflow [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml) roda em `push` para `main` e tags `v*`, em `pull_request` e em `workflow_dispatch` (com input opcional `version`, ex.: `v0.1.0` ou `0.1.0`, para builds de release):
@@ -91,4 +120,5 @@ Sem `ANDROID_KEYSTORE_B64`, `push` para `main` e `pull_request` continuam verdes
 - `core/` — núcleo Go: `internal/r2crypt`, `internal/bundle`, `internal/colab`, `internal/socks5`, `internal/sshclient`, `internal/tunnel` e o pacote `mobile/` ligado via `gomobile`.
 - `android/` — app Android Kotlin/Compose (`minSdk 29`, `compileSdk`/`targetSdk 35`, Java 17, AGP 8.7.3, Kotlin 2.0.21).
 - `docs/` — [arquitetura](docs/architecture.md) e [segurança](docs/security.md).
+- `mcp/` — servidor MCP stdio em Python 3.11+ (somente stdlib) para o controle remoto do dispositivo (`colab_phone_mcp.py`, com modo `--cli`).
 - `.github/workflows/build-apk.yml` — CI, artifacts e GitHub Release.

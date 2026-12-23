@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -24,12 +25,19 @@ import android.os.Message
 import android.os.Messenger
 import android.os.PowerManager
 import android.os.RemoteException
+import android.provider.Settings
+import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.lgwacker.colabtunnel.MainActivity
 import dev.lgwacker.colabtunnel.R
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlApprovalHost
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlBridge
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRouter
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRuntimeMarker
+import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelState
@@ -38,11 +46,13 @@ import dev.lgwacker.colabtunnel.mobile.Engine
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.mobile.StatusListener
 import dev.lgwacker.colabtunnel.security.AppPrefs
+import dev.lgwacker.colabtunnel.security.AppPrefsSnapshot
 import dev.lgwacker.colabtunnel.security.Vault
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -59,10 +69,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * (CONNECTING, or CONNECTED with the screen off) with a re-armed 30-minute timeout,
  * and released immediately otherwise.
  */
-class TunnelForegroundService : Service() {
+class TunnelForegroundService : Service(), DeviceControlApprovalHost {
 
     private lateinit var vault: Vault
     private lateinit var appPrefs: AppPrefs
+    private lateinit var deviceControlRuntimeMarker: DeviceControlRuntimeMarker
+    private lateinit var deviceControlRouter: DeviceControlRouter
 
     private val engineExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "colab-tunnel-engine").apply { isDaemon = false }
@@ -124,6 +136,40 @@ class TunnelForegroundService : Service() {
     @Volatile
     private var foregroundStarted = false
 
+    @Volatile
+    private var engineRequested = false
+
+    @Volatile
+    private var deviceControlPrefsCache: AppPrefsSnapshot = AppPrefsSnapshot()
+
+    private val approvalNotificationIds = ConcurrentHashMap<String, Int>()
+    private val nextApprovalNotificationId = AtomicInteger(APPROVAL_NOTIFICATION_ID_BASE)
+
+    private val deviceControlExpiryRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            if (!DeviceControlBridge.isArmed()) {
+                disarmDeviceControlInternal("expired")
+                return
+            }
+            val remaining = DeviceControlBridge.gate.remainingSeconds()
+            if (remaining <= 0) {
+                disarmDeviceControlInternal("expired")
+            } else {
+                scheduleDeviceControlExpiry(remaining)
+            }
+        }
+    }
+
+    private val deviceControlTickRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed || stopping || !uiObserverAttached) return
+            if (!DeviceControlBridge.isArmed()) return
+            pushDeviceControlStateToClients()
+            mainHandler.postDelayed(this, DEVICE_CONTROL_TICK_MS)
+        }
+    }
+
     private val serviceMessenger: Messenger by lazy { Messenger(ServiceMessageHandler()) }
 
     private inner class ServiceMessageHandler : Handler(Looper.getMainLooper()) {
@@ -138,6 +184,20 @@ class TunnelForegroundService : Service() {
                     appPrefs.setExplicitlyStopped(true)
                     submitStop()
                 }
+                TunnelIpc.MSG_ARM_DEVICE_CONTROL -> {
+                    val ttl = msg.data?.getInt(TunnelIpc.KEY_ARM_TTL_MINUTES, -1) ?: -1
+                    handleArmDeviceControl(if (ttl > 0) ttl else null)
+                }
+                TunnelIpc.MSG_DISARM_DEVICE_CONTROL -> disarmDeviceControlInternal("ipc_disarm")
+                TunnelIpc.MSG_APPROVE_TIER2 -> {
+                    val requestId = msg.data?.getString(TunnelIpc.KEY_APPROVAL_REQUEST_ID).orEmpty()
+                    handleApprovalAction(requestId, approved = true)
+                }
+                TunnelIpc.MSG_DENY_TIER2 -> {
+                    val requestId = msg.data?.getString(TunnelIpc.KEY_APPROVAL_REQUEST_ID).orEmpty()
+                    handleApprovalAction(requestId, approved = false)
+                }
+                TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS -> handleSyncDeviceControlPrefs()
                 else -> super.handleMessage(msg)
             }
         }
@@ -154,7 +214,12 @@ class TunnelForegroundService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON -> submitScreenState(true)
-                Intent.ACTION_SCREEN_OFF -> submitScreenState(false)
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (DeviceControlBridge.isArmed() && DeviceControlBridge.gate.shouldDisarmOnLock()) {
+                        disarmDeviceControlInternal("screen_off")
+                    }
+                    submitScreenState(false)
+                }
             }
         }
     }
@@ -163,6 +228,16 @@ class TunnelForegroundService : Service() {
         super.onCreate()
         vault = Vault(applicationContext)
         appPrefs = AppPrefs(applicationContext)
+        deviceControlRuntimeMarker = DeviceControlRuntimeMarker(applicationContext)
+        deviceControlRouter = DeviceControlRouter(applicationContext, this)
+        deviceControlPrefsCache = try {
+            appPrefs.read()
+        } catch (_: Throwable) {
+            AppPrefsSnapshot()
+        }
+        // A fresh service process always starts disarmed; clear any stale marker from a prior kill.
+        writeRuntimeMarker(armed = false, expiresElapsedMs = 0L)
+        requestTileListeningState()
         createNotificationChannel()
 
         val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
@@ -173,6 +248,10 @@ class TunnelForegroundService : Service() {
         statusFlow.value = initial
         lastStatusJson = statusToJson(initial)
         isRunningFlow.value = true
+
+        DeviceControlBridge.onAccessibilityConnectionChanged = { _ ->
+            runOnMain { pushDeviceControlStateToClients() }
+        }
 
         registerNetworkCallback()
         registerScreenReceiver()
@@ -220,6 +299,33 @@ class TunnelForegroundService : Service() {
                 }
                 START_STICKY
             }
+            ACTION_ARM_DEVICE_CONTROL -> {
+                appPrefs.setExplicitlyStopped(false)
+                if (stopping) {
+                    stopping = false
+                    stopGeneration.incrementAndGet()
+                }
+                val ttl = intent.getIntExtra(EXTRA_ARM_TTL_MINUTES, -1)
+                handleArmDeviceControl(if (ttl > 0) ttl else null)
+                stopServiceIfFresh()
+                if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_DISARM_DEVICE_CONTROL -> {
+                disarmDeviceControlInternal("user_action")
+                stopServiceIfFresh()
+                if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_APPROVE_TIER2, ACTION_DENY_TIER2 -> {
+                val requestId = intent.getStringExtra(EXTRA_APPROVAL_REQUEST_ID).orEmpty()
+                handleApprovalAction(requestId, approved = action == ACTION_APPROVE_TIER2)
+                stopServiceIfFresh()
+                if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_SYNC_DEVICE_CONTROL_PREFS -> {
+                handleSyncDeviceControlPrefs()
+                stopServiceIfFresh()
+                if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
+            }
             else -> {
                 Log.w(TAG, "Ação desconhecida: $action")
                 if (appPrefs.isExplicitlyStopped()) START_NOT_STICKY else START_STICKY
@@ -238,6 +344,16 @@ class TunnelForegroundService : Service() {
     override fun onDestroy() {
         destroyed = true
         stopping = true
+        DeviceControlBridge.onAccessibilityConnectionChanged = null
+        disarmDeviceControlInternal(
+            reason = "service_destroy",
+            updateEngine = false,
+            broadcastState = false,
+            writeMarker = true,
+            notifyTile = false,
+        )
+        mainHandler.removeCallbacks(deviceControlExpiryRunnable)
+        mainHandler.removeCallbacks(deviceControlTickRunnable)
         unregisterNetworkCallback()
         unregisterScreenReceiver()
         updateWakeLock(shouldHold = false)
@@ -290,6 +406,17 @@ class TunnelForegroundService : Service() {
         }
         val created = Mobile.newEngine(config, stateDir.absolutePath, statusListener)
         engine = created
+        engineRequested = true
+        try {
+            created.setDeviceControlHandler(deviceControlRouter)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao registrar handler de controle remoto no engine", t)
+        }
+        try {
+            created.setDeviceControlArmed(DeviceControlBridge.isArmed())
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao propagar estado de controle remoto ao engine", t)
+        }
         // O cache de cotas vive no stateDir e é lido sem rede; mostra dados instantâneos ao reabrir.
         val cachedQuotas = try {
             created.getCachedQuotasJSON()
@@ -348,6 +475,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitStartStandby() {
+        engineRequested = true
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
             try {
@@ -361,6 +489,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitWake() {
+        engineRequested = true
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
             try {
@@ -375,6 +504,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitSleep() {
+        engineRequested = true
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
             try {
@@ -388,6 +518,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitReconnect() {
+        engineRequested = true
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
             try {
@@ -421,6 +552,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitRefreshQuotas() {
+        engineRequested = true
         quotasFlow.update { it.copy(isLoading = true, errorMessage = null) }
         pushQuotasToClients()
         engineExecutor.execute {
@@ -469,6 +601,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitReloadConfig() {
+        engineRequested = true
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
             val previous = engine
@@ -490,6 +623,7 @@ class TunnelForegroundService : Service() {
     }
 
     private fun submitStop() {
+        disarmDeviceControlInternal("stop")
         stopping = true
         val token = stopGeneration.incrementAndGet()
         quotasFlow.update { it.copy(isLoading = false) }
@@ -542,6 +676,13 @@ class TunnelForegroundService : Service() {
             Bundle().apply { putString(TunnelIpc.KEY_STATUS_JSON, lastStatusJson) },
         )
         sendToClient(replyTo, TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle())
+        sendToClient(
+            replyTo,
+            TunnelIpc.MSG_DEVICE_CONTROL_UPDATE,
+            Bundle().apply {
+                putString(TunnelIpc.KEY_DEVICE_CONTROL_JSON, buildDeviceControlUiState().toJson())
+            },
+        )
     }
 
     private fun handleUnregisterClient(replyTo: Messenger?) {
@@ -598,6 +739,7 @@ class TunnelForegroundService : Service() {
         } catch (e: RejectedExecutionException) {
             Log.w(TAG, "Executor do engine já encerrado ao propagar observer de UI", e)
         }
+        runOnMain { updateDeviceControlTick() }
     }
 
     private fun buildQuotasBundle(): Bundle {
@@ -633,11 +775,18 @@ class TunnelForegroundService : Service() {
 
     private fun applyStatus(status: TunnelStatus, rawJson: String) {
         if (destroyed) return
-        statusFlow.value = status
-        lastStatusJson = rawJson
-        updateWakeLock(shouldHold = TunnelIpc.shouldHoldWakeLock(status))
-        notifyStatusIfChanged(status)
-        pushStatusToClients(rawJson)
+        val bridgeArmed = DeviceControlBridge.isArmed()
+        val synced = if (status.deviceControlArmed == bridgeArmed) {
+            status
+        } else {
+            status.copy(deviceControlArmed = bridgeArmed)
+        }
+        val effectiveJson = if (synced === status) rawJson else statusToJson(synced)
+        statusFlow.value = synced
+        lastStatusJson = effectiveJson
+        updateWakeLock(shouldHold = TunnelIpc.shouldHoldWakeLock(synced))
+        notifyStatusIfChanged(synced)
+        pushStatusToClients(effectiveJson)
     }
 
     private fun notifyStatusIfChanged(status: TunnelStatus) {
@@ -742,6 +891,17 @@ class TunnelForegroundService : Service() {
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         notificationManager.createNotificationChannel(channel)
+
+        val approvalChannel = NotificationChannel(
+            APPROVAL_NOTIFICATION_CHANNEL_ID,
+            getString(R.string.approval_notification_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = getString(R.string.approval_notification_channel_description)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+        notificationManager.createNotificationChannel(approvalChannel)
     }
 
     private fun buildNotification(
@@ -757,7 +917,7 @@ class TunnelForegroundService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tunnel_notification)
             .setContentTitle(title)
             .setContentText(text)
@@ -771,7 +931,18 @@ class TunnelForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+        if (status.deviceControlArmed) {
+            val disarmIntent = Intent(this, TunnelForegroundService::class.java)
+                .setAction(ACTION_DISARM_DEVICE_CONTROL)
+            val disarmPendingIntent = PendingIntent.getForegroundService(
+                this,
+                REQUEST_CODE_DISARM_ACTION,
+                disarmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, "Parar controle", disarmPendingIntent)
+        }
+        return builder.build()
     }
 
     private fun updateWakeLock(shouldHold: Boolean) {
@@ -815,6 +986,7 @@ class TunnelForegroundService : Service() {
             }
             root.put("channels", channels)
             root.put("last_error", status.lastError)
+            root.put("device_control_armed", status.deviceControlArmed)
             root.toString()
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao serializar status sintético", t)
@@ -1002,6 +1174,354 @@ class TunnelForegroundService : Service() {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Device control (armed session, Tier 2 approvals, notifications)
+    // ---------------------------------------------------------------------
+
+    override fun showTier2Approval(requestId: String, summary: String) {
+        runOnMain { showTier2ApprovalOnMain(requestId, summary) }
+    }
+
+    override fun cancelTier2Approval(requestId: String) {
+        runOnMain { cancelTier2ApprovalOnMain(requestId) }
+    }
+
+    private fun showTier2ApprovalOnMain(requestId: String, summary: String) {
+        if (destroyed || !DeviceControlBridge.isArmed()) return
+        if (!canPostNotifications()) {
+            Log.w(TAG, "Aprovação Tier 2 sem permissão de notificação")
+            return
+        }
+        val notificationId = approvalNotificationIds.getOrPut(requestId) {
+            nextApprovalNotificationId.incrementAndGet()
+        }
+        try {
+            notificationManager.notify(
+                notificationId,
+                buildApprovalNotification(requestId, notificationId, summary),
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao publicar notificação de aprovação Tier 2", t)
+        }
+    }
+
+    private fun cancelTier2ApprovalOnMain(requestId: String) {
+        val notificationId = approvalNotificationIds.remove(requestId) ?: return
+        try {
+            notificationManager.cancel(notificationId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao cancelar notificação de aprovação Tier 2", t)
+        }
+    }
+
+    private fun cancelAllApprovalNotificationsOnMain() {
+        if (approvalNotificationIds.isEmpty()) return
+        val ids = approvalNotificationIds.values.toList()
+        approvalNotificationIds.clear()
+        for (id in ids) {
+            try {
+                notificationManager.cancel(id)
+            } catch (_: Throwable) {
+                // Best-effort dismissal.
+            }
+        }
+    }
+
+    private fun buildApprovalNotification(
+        requestId: String,
+        notificationId: Int,
+        summary: String,
+    ): Notification {
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val approveIntent = Intent(this, TunnelForegroundService::class.java).apply {
+            action = ACTION_APPROVE_TIER2
+            putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
+        }
+        val denyIntent = Intent(this, TunnelForegroundService::class.java).apply {
+            action = ACTION_DENY_TIER2
+            putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
+        }
+        val approvePendingIntent = PendingIntent.getForegroundService(
+            this,
+            notificationId * 2,
+            approveIntent,
+            pendingFlags,
+        )
+        val denyPendingIntent = PendingIntent.getForegroundService(
+            this,
+            notificationId * 2 + 1,
+            denyIntent,
+            pendingFlags,
+        )
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            pendingFlags,
+        )
+        val text = "$summary · Confirmação expira em ${APPROVAL_TIMEOUT_MS / 1000L} s"
+        return NotificationCompat.Builder(this, APPROVAL_NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_tunnel_notification)
+            .setContentTitle("Permitir ação de controle remoto?")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(contentIntent)
+            .addAction(0, "Permitir", approvePendingIntent)
+            .addAction(0, "Negar", denyPendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setTimeoutAfter(APPROVAL_NOTIFICATION_TIMEOUT_MS)
+            .build()
+    }
+
+    private fun handleApprovalAction(requestId: String, approved: Boolean) {
+        if (requestId.isBlank()) return
+        val allow = approved && DeviceControlBridge.isArmed()
+        DeviceControlBridge.resolveApproval(requestId, allow)
+        cancelTier2ApprovalOnMain(requestId)
+    }
+
+    private fun handleArmDeviceControl(ttlMinutes: Int?) {
+        if (destroyed) return
+        if (!vault.hasConfig()) {
+            Log.w(TAG, "Armamento recusado: cofre sem configuração")
+            pushDeviceControlStateToClients()
+            return
+        }
+        val prefs = try {
+            appPrefs.read()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao ler preferências para armar controle", t)
+            return
+        }
+        deviceControlPrefsCache = prefs
+        if (!prefs.deviceControlEnabled) {
+            Log.w(TAG, "Armamento recusado: controle remoto desabilitado nas preferências")
+            pushDeviceControlStateToClients()
+            return
+        }
+        val requestedMinutes = ttlMinutes?.takeIf { it > 0 } ?: prefs.deviceControlTtlMinutes
+        val safeMinutes = requestedMinutes.coerceIn(1, MAX_ARM_TTL_MINUTES)
+        DeviceControlBridge.cancelAllPendingApprovals()
+        cancelAllApprovalNotificationsOnMain()
+        DeviceControlBridge.accessibilityService?.clearNodeCache()
+        val snapshot = DeviceControlBridge.gate.arm(
+            ttlSeconds = safeMinutes * 60,
+            requireConfirmTier2 = prefs.deviceControlRequireConfirmTier2,
+            disarmOnLock = prefs.deviceControlDisarmOnLock,
+        )
+        engineRequested = true
+        writeRuntimeMarker(armed = true, expiresElapsedMs = snapshot.expiresElapsedMs)
+        updateEngineDeviceControlArmed(true)
+        applyDeviceControlArmedToStatus(true)
+        scheduleDeviceControlExpiry(snapshot.remainingSeconds)
+        updateDeviceControlTick()
+        requestTileListeningState()
+        engineExecutor.execute {
+            if (destroyed || stopping) return@execute
+            try {
+                val eng = ensureEngineStarted()
+                syncScreenState(eng)
+                if (statusFlow.value.state == TunnelState.STANDBY) {
+                    eng.wakeNow()
+                }
+                syncStatusFromEngine(eng)
+            } catch (t: Throwable) {
+                handleEngineError("Falha ao ativar controle remoto", t)
+                runOnMain {
+                    if (DeviceControlBridge.isArmed()) {
+                        disarmDeviceControlInternal("wake_failed")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleSyncDeviceControlPrefs() {
+        val prefs = try {
+            appPrefs.read()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao sincronizar preferências de controle", t)
+            return
+        }
+        deviceControlPrefsCache = prefs
+        if (!prefs.deviceControlEnabled) {
+            if (DeviceControlBridge.isArmed() || DeviceControlBridge.hasPendingApprovals()) {
+                disarmDeviceControlInternal("prefs_disabled")
+            } else {
+                DeviceControlBridge.gate.updatePolicy(
+                    prefs.deviceControlRequireConfirmTier2,
+                    prefs.deviceControlDisarmOnLock,
+                )
+                pushDeviceControlStateToClients()
+            }
+            return
+        }
+        DeviceControlBridge.gate.updatePolicy(
+            prefs.deviceControlRequireConfirmTier2,
+            prefs.deviceControlDisarmOnLock,
+        )
+        if (DeviceControlBridge.isArmed() && prefs.deviceControlDisarmOnLock && !powerManager.isInteractive) {
+            disarmDeviceControlInternal("locked_after_prefs_sync")
+            return
+        }
+        pushDeviceControlStateToClients()
+    }
+
+    private fun disarmDeviceControlInternal(
+        reason: String,
+        updateEngine: Boolean = true,
+        broadcastState: Boolean = true,
+        writeMarker: Boolean = true,
+        notifyTile: Boolean = true,
+    ) {
+        val wasArmed = DeviceControlBridge.gate.snapshot().armed ||
+            statusFlow.value.deviceControlArmed
+        mainHandler.removeCallbacks(deviceControlExpiryRunnable)
+        mainHandler.removeCallbacks(deviceControlTickRunnable)
+        DeviceControlBridge.gate.disarm()
+        DeviceControlBridge.cancelAllPendingApprovals()
+        DeviceControlBridge.accessibilityService?.clearNodeCache()
+        if (writeMarker) {
+            writeRuntimeMarker(armed = false, expiresElapsedMs = 0L)
+        }
+        if (updateEngine) {
+            updateEngineDeviceControlArmed(false)
+        }
+        if (broadcastState) {
+            applyDeviceControlArmedToStatus(false)
+        } else {
+            val current = statusFlow.value
+            if (current.deviceControlArmed) {
+                val updated = current.copy(deviceControlArmed = false)
+                statusFlow.value = updated
+                lastStatusJson = statusToJson(updated)
+            }
+        }
+        runOnMain {
+            cancelAllApprovalNotificationsOnMain()
+            updateDeviceControlTick()
+        }
+        if (notifyTile && !destroyed) {
+            requestTileListeningState()
+        }
+        if (wasArmed) {
+            Log.i(TAG, "Controle remoto desarmado ($reason)")
+        }
+    }
+
+    private fun applyDeviceControlArmedToStatus(armed: Boolean) {
+        if (destroyed) return
+        val updated = statusFlow.value.copy(deviceControlArmed = armed)
+        statusFlow.value = updated
+        lastStatusJson = statusToJson(updated)
+        notifyStatusIfChanged(updated)
+        pushStatusToClients(lastStatusJson)
+        pushDeviceControlStateToClients()
+    }
+
+    private fun buildDeviceControlUiState(): DeviceControlUiState {
+        val snapshot = DeviceControlBridge.gate.snapshot()
+        val cached = deviceControlPrefsCache
+        val armed = snapshot.armed
+        val ttlMinutes = if (armed && snapshot.ttlSeconds > 0) {
+            (snapshot.ttlSeconds / 60).coerceAtLeast(1)
+        } else {
+            cached.deviceControlTtlMinutes.coerceAtLeast(1)
+        }
+        return DeviceControlUiState(
+            armed = armed,
+            remainingSeconds = if (armed) snapshot.remainingSeconds else 0,
+            accessibilityConnected = DeviceControlBridge.accessibilityService != null,
+            tier2RequireConfirm = if (armed) {
+                snapshot.requireConfirmTier2
+            } else {
+                cached.deviceControlRequireConfirmTier2
+            },
+            disarmOnLock = if (armed) snapshot.disarmOnLock else cached.deviceControlDisarmOnLock,
+            ttlMinutes = ttlMinutes,
+        )
+    }
+
+    private fun pushDeviceControlStateToClients() {
+        if (destroyed) return
+        val data = Bundle().apply {
+            putString(TunnelIpc.KEY_DEVICE_CONTROL_JSON, buildDeviceControlUiState().toJson())
+        }
+        runOnMain { broadcast(TunnelIpc.MSG_DEVICE_CONTROL_UPDATE, data) }
+    }
+
+    private fun scheduleDeviceControlExpiry(remainingSeconds: Int) {
+        mainHandler.removeCallbacks(deviceControlExpiryRunnable)
+        if (!DeviceControlBridge.isArmed()) return
+        val delayMs = remainingSeconds.coerceAtLeast(0).toLong() * 1000L + EXPIRY_GRACE_MS
+        mainHandler.postDelayed(deviceControlExpiryRunnable, delayMs)
+    }
+
+    private fun updateDeviceControlTick() {
+        mainHandler.removeCallbacks(deviceControlTickRunnable)
+        if (destroyed || stopping) return
+        if (uiObserverAttached && DeviceControlBridge.isArmed()) {
+            mainHandler.postDelayed(deviceControlTickRunnable, DEVICE_CONTROL_TICK_MS)
+        }
+    }
+
+    private fun updateEngineDeviceControlArmed(armed: Boolean) {
+        try {
+            engineExecutor.execute {
+                val eng = engine ?: return@execute
+                try {
+                    eng.setDeviceControlArmed(armed)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao propagar estado armado ao engine", t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Executor encerrado ao propagar controle armado", e)
+        }
+    }
+
+    private fun writeRuntimeMarker(armed: Boolean, expiresElapsedMs: Long) {
+        if (!::deviceControlRuntimeMarker.isInitialized) return
+        try {
+            deviceControlRuntimeMarker.write(armed, expiresElapsedMs, currentBootCount())
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao gravar marcador de runtime de controle", t)
+        }
+    }
+
+    private fun currentBootCount(): Int = try {
+        Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, 0)
+    } catch (_: Throwable) {
+        0
+    }
+
+    private fun requestTileListeningState() {
+        try {
+            val component = ComponentName(
+                packageName,
+                "$packageName.devicecontrol.DeviceControlTileService",
+            )
+            TileService.requestListeningState(applicationContext, component)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao solicitar atualização do tile de controle", t)
+        }
+    }
+
+    private fun stopServiceIfFresh() {
+        if (engineRequested) return
+        if (foregroundStarted) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            foregroundStarted = false
+        }
+        stopSelf()
+    }
+
     companion object {
         private const val TAG = "TunnelForegroundService"
         private const val NOTIFICATION_CHANNEL_ID = "colab_tunnel_status"
@@ -1025,13 +1545,32 @@ class TunnelForegroundService : Service() {
         const val ACTION_REFRESH_QUOTAS = "dev.lgwacker.colabtunnel.action.REFRESH_QUOTAS"
         const val ACTION_SYNC_SCREEN_STATE = "dev.lgwacker.colabtunnel.action.SYNC_SCREEN_STATE"
 
+        const val ACTION_ARM_DEVICE_CONTROL = "dev.lgwacker.colabtunnel.action.ARM_DEVICE_CONTROL"
+        const val ACTION_DISARM_DEVICE_CONTROL = "dev.lgwacker.colabtunnel.action.DISARM_DEVICE_CONTROL"
+        const val ACTION_APPROVE_TIER2 = "dev.lgwacker.colabtunnel.action.APPROVE_TIER2"
+        const val ACTION_DENY_TIER2 = "dev.lgwacker.colabtunnel.action.DENY_TIER2"
+        const val ACTION_SYNC_DEVICE_CONTROL_PREFS =
+            "dev.lgwacker.colabtunnel.action.SYNC_DEVICE_CONTROL_PREFS"
+        const val EXTRA_APPROVAL_REQUEST_ID = "approval_request_id"
+        const val EXTRA_ARM_TTL_MINUTES = "arm_ttl_minutes"
+        const val APPROVAL_NOTIFICATION_CHANNEL_ID = "colab_tunnel_approvals"
+
+        private const val APPROVAL_TIMEOUT_MS = 30_000L
+        private const val APPROVAL_NOTIFICATION_TIMEOUT_MS = APPROVAL_TIMEOUT_MS + 1_000L
+        private const val APPROVAL_NOTIFICATION_ID_BASE = 2000
+        private const val REQUEST_CODE_DISARM_ACTION = 2001
+        private const val DEVICE_CONTROL_TICK_MS = 1_000L
+        private const val EXPIRY_GRACE_MS = 250L
+        private const val MAX_ARM_TTL_MINUTES = 120
+
         private const val ENGINE_STATE_DIR_NAME = "engine-state"
         private const val QUOTAS_CACHE_FILE_NAME = "quotas_cache.json"
         private const val MAX_QUOTAS_CACHE_BYTES = 1024L * 1024L
 
         private fun sendAction(context: Context, action: String) {
-            val intent = Intent(context, TunnelForegroundService::class.java).setAction(action)
-            ContextCompat.startForegroundService(context, intent)
+            val appContext = context.applicationContext ?: context
+            val intent = Intent(appContext, TunnelForegroundService::class.java).setAction(action)
+            ContextCompat.startForegroundService(appContext, intent)
         }
 
         /**
@@ -1086,6 +1625,24 @@ class TunnelForegroundService : Service() {
 
         fun startOrReload(context: Context) {
             sendAction(context.applicationContext, ACTION_RELOAD_CONFIG)
+        }
+
+        fun armDeviceControl(context: Context, ttlMinutes: Int? = null) {
+            val appContext = context.applicationContext ?: context
+            val intent = Intent(appContext, TunnelForegroundService::class.java)
+                .setAction(ACTION_ARM_DEVICE_CONTROL)
+            if (ttlMinutes != null) {
+                intent.putExtra(EXTRA_ARM_TTL_MINUTES, ttlMinutes)
+            }
+            ContextCompat.startForegroundService(appContext, intent)
+        }
+
+        fun disarmDeviceControl(context: Context) {
+            sendAction(context.applicationContext ?: context, ACTION_DISARM_DEVICE_CONTROL)
+        }
+
+        fun syncDeviceControlPrefs(context: Context) {
+            sendAction(context.applicationContext ?: context, ACTION_SYNC_DEVICE_CONTROL_PREFS)
         }
     }
 }

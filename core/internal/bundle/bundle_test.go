@@ -427,6 +427,9 @@ func TestPayloadValidateEdgeCases(t *testing.T) {
 			},
 			func(p *Payload) { p.ReverseSocksPort = 0 },
 			func(p *Payload) { p.ReverseSocksPort = 65535 },
+			func(p *Payload) { p.DeviceControlPort = 0 },
+			func(p *Payload) { p.DeviceControlPort = 49380 },
+			func(p *Payload) { p.DeviceControlPort = 65535 },
 			func(p *Payload) { p.IdleTimeoutSeconds = 0 },
 			func(p *Payload) { p.Forwards = nil },
 			func(p *Payload) {
@@ -486,6 +489,8 @@ func TestPayloadValidateEdgeCases(t *testing.T) {
 		}},
 		{"reverse socks port negative", func(p *Payload) { p.ReverseSocksPort = -1 }},
 		{"reverse socks port too high", func(p *Payload) { p.ReverseSocksPort = 65536 }},
+		{"device control port negative", func(p *Payload) { p.DeviceControlPort = -1 }},
+		{"device control port too high", func(p *Payload) { p.DeviceControlPort = 65536 }},
 		{"idle timeout negative", func(p *Payload) { p.IdleTimeoutSeconds = -1 }},
 	}
 	for _, tc := range invalidCases {
@@ -497,4 +502,92 @@ func TestPayloadValidateEdgeCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPayloadDeviceControlPort(t *testing.T) {
+	if DefaultDeviceControlPort != 49380 {
+		t.Fatalf("DefaultDeviceControlPort = %d, want 49380", DefaultDeviceControlPort)
+	}
+
+	// Backward compatibility: an existing encrypted bundle without the
+	// device_control_port field decrypts to 0 (meaning the 49380 default) and
+	// remains valid.
+	t.Run("backward_compatible_zero_default", func(t *testing.T) {
+		passphrase := "legacy-bundle-passphrase"
+		legacyPayload := validPayload()
+		if legacyPayload.DeviceControlPort != 0 {
+			t.Fatalf("validPayload DeviceControlPort = %d, want zero default", legacyPayload.DeviceControlPort)
+		}
+		rawPayload, err := json.Marshal(legacyPayload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rawPayload, &rawMap); err != nil {
+			t.Fatalf("unmarshal payload map: %v", err)
+		}
+		if _, ok := rawMap["device_control_port"]; ok {
+			t.Fatal("zero DeviceControlPort should be omitted from JSON")
+		}
+		legacyBundle := sealEnvelope(t, rawPayload, passphrase, minIterations, BundleAAD)
+		decrypted, err := Decrypt(legacyBundle, passphrase)
+		if err != nil {
+			t.Fatalf("Decrypt(legacy bundle): %v", err)
+		}
+		if decrypted.DeviceControlPort != 0 {
+			t.Fatalf("decrypted DeviceControlPort = %d, want 0", decrypted.DeviceControlPort)
+		}
+		if err := decrypted.Validate(); err != nil {
+			t.Fatalf("legacy decrypted payload Validate: %v", err)
+		}
+	})
+
+	// Explicit valid port round-trips through encryption and JSON.
+	t.Run("valid_port_roundtrip", func(t *testing.T) {
+		payload := validPayload()
+		payload.DeviceControlPort = 49380
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"device_control_port":49380`) {
+			t.Fatalf("payload JSON missing device_control_port: %s", encoded)
+		}
+		bundleBytes, err := Encrypt(payload, "device-control-passphrase")
+		if err != nil {
+			t.Fatalf("Encrypt: %v", err)
+		}
+		decrypted, err := Decrypt(bundleBytes, "device-control-passphrase")
+		if err != nil {
+			t.Fatalf("Decrypt: %v", err)
+		}
+		if decrypted.DeviceControlPort != 49380 {
+			t.Fatalf("decrypted DeviceControlPort = %d, want 49380", decrypted.DeviceControlPort)
+		}
+		// Boundary valid values.
+		for _, port := range []int{1, 49380, 65535} {
+			p := validPayload()
+			p.DeviceControlPort = port
+			if err := p.Validate(); err != nil {
+				t.Fatalf("DeviceControlPort %d rejected: %v", port, err)
+			}
+		}
+	})
+
+	t.Run("invalid_ports_rejected", func(t *testing.T) {
+		for _, port := range []int{-1, -49380, 65536, 70000} {
+			p := validPayload()
+			p.DeviceControlPort = port
+			err := p.Validate()
+			if err == nil {
+				t.Fatalf("DeviceControlPort %d accepted, want error", port)
+			}
+			if !strings.Contains(err.Error(), "device_control_port") {
+				t.Fatalf("error %q does not mention device_control_port", err)
+			}
+			if _, encErr := Encrypt(p, "pw"); encErr == nil {
+				t.Fatalf("Encrypt accepted DeviceControlPort %d", port)
+			}
+		}
+	})
 }

@@ -55,6 +55,7 @@ const (
 	statusThrottleInterval            = 500 * time.Millisecond
 	minMemTrimInterval                = 30 * time.Second
 	relayBufSize                      = 32 * 1024
+	deviceControlMaxBodyBytes         = 256 * 1024
 )
 
 // defaultConflictRetryDelays is the production progression for automatic
@@ -75,6 +76,16 @@ type ChannelStats struct {
 	RxBytes int64 `json:"rx_bytes"`
 }
 
+// DeviceControlResponse is the response produced by a DeviceControlHandler.
+type DeviceControlResponse struct {
+	StatusCode  int
+	ContentType string
+	Body        []byte
+}
+
+// DeviceControlHandler handles one device control HTTP request while armed.
+type DeviceControlHandler func(ctx context.Context, method, path string, body []byte) (DeviceControlResponse, error)
+
 // Status is the full status snapshot exposed to Android. Its JSON encoding is
 // consumed by TunnelModels.kt (TunnelStatus.fromJson).
 type Status struct {
@@ -82,6 +93,7 @@ type Status struct {
 	Detail               string                  `json:"detail"`
 	SessionName          string                  `json:"session_name"`
 	ScreenOn             bool                    `json:"screen_on"`
+	DeviceControlArmed   bool                    `json:"device_control_armed"`
 	IdleTimeoutSeconds   int                     `json:"idle_timeout_seconds"`
 	IdleRemainingSeconds int                     `json:"idle_remaining_seconds"`
 	ActiveConnections    int                     `json:"active_connections"`
@@ -162,35 +174,40 @@ type Engine struct {
 
 	quotasCacheMu sync.Mutex
 
-	mu                 sync.Mutex
-	state              string
-	detail             string
-	screenOn           bool
-	idleTimeoutSeconds int
-	connectedSince     time.Time
-	lastActivity       time.Time
-	lastSleep          time.Time
-	noiseWindowStart   time.Time
-	noiseWindowBytes   int64
-	lastError          string
-	statusThrottleAt   time.Time
-	uiAttached         bool
-	idleSignal         chan struct{}
-	channels           map[string]*channelState
-	forwards           []forwardRuntime
-	localConns         map[net.Conn]struct{}
-	ssh                *sshclient.Client
-	connGen            uint64
-	connCancel         context.CancelFunc
-	socksLn            net.Listener
-	connectCancel      context.CancelFunc
-	connectGen         uint64
-	started            bool
-	stopped            bool
-	baseCtx            context.Context
-	baseCancel         context.CancelFunc
-	wg                 sync.WaitGroup
-	flight             flightGroup
+	mu                   sync.Mutex
+	state                string
+	detail               string
+	screenOn             bool
+	deviceControlArmed   bool
+	deviceControlHandler DeviceControlHandler
+	idleTimeoutSeconds   int
+	connectedSince       time.Time
+	lastActivity         time.Time
+	lastSleep            time.Time
+	noiseWindowStart     time.Time
+	noiseWindowBytes     int64
+	lastError            string
+	statusThrottleAt     time.Time
+	uiAttached           bool
+	idleSignal           chan struct{}
+	channels             map[string]*channelState
+	forwards             []forwardRuntime
+	localConns           map[net.Conn]struct{}
+	ssh                  *sshclient.Client
+	connGen              uint64
+	connCancel           context.CancelFunc
+	socksLn              net.Listener
+	deviceControlLn      net.Listener
+	deviceControlServer  *http.Server
+	deviceControlDone    chan struct{}
+	connectCancel        context.CancelFunc
+	connectGen           uint64
+	started              bool
+	stopped              bool
+	baseCtx              context.Context
+	baseCancel           context.CancelFunc
+	wg                   sync.WaitGroup
+	flight               flightGroup
 
 	memTrimMu   sync.Mutex
 	lastMemTrim time.Time
@@ -343,6 +360,10 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	}
 	e.channels["socks5"].port = cfg.ReverseSocksPort
 	e.channels["socks5"].enabled = cfg.ReverseSocksPort > 0
+	e.channels["device_control"] = &channelState{
+		port:    effectiveDeviceControlPort(cfg),
+		enabled: true,
+	}
 
 	socksOpts := opts.SocksOptions
 	userOnBytes := socksOpts.OnBytes
@@ -380,6 +401,16 @@ func validateConfig(cfg *bundle.Payload) error {
 		clone.Forwards[i] = rule
 	}
 	return clone.Validate()
+}
+
+// effectiveDeviceControlPort returns the configured reverse device control
+// port, defaulting to bundle.DefaultDeviceControlPort for legacy bundles whose
+// DeviceControlPort is 0.
+func effectiveDeviceControlPort(cfg *bundle.Payload) int {
+	if cfg != nil && cfg.DeviceControlPort > 0 {
+		return cfg.DeviceControlPort
+	}
+	return bundle.DefaultDeviceControlPort
 }
 
 // resolveListenHost normalizes ListenAddr to a strictly loopback host.
@@ -635,19 +666,14 @@ func (e *Engine) invalidateConn(client *sshclient.Client, gen uint64) {
 		e.mu.Unlock()
 		return
 	}
-	ssh, socksLn, cancel := e.detachActiveLocked()
+	res := e.detachActiveLocked()
 	e.state = StateError
 	e.detail = "Conexão SSH perdida"
 	e.lastError = "canal SSH indisponível"
 	e.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if socksLn != nil {
-		_ = socksLn.Close()
-	}
-	if ssh != nil {
-		_ = ssh.Close()
+	res.closeDeviceControlAndCancel()
+	if res.ssh != nil {
+		_ = res.ssh.Close()
 	}
 	e.emitStatus()
 }
@@ -1092,7 +1118,10 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 		return err
 	}
 
-	// Step F: reverse SOCKS5 listener over SSH (-R), when enabled.
+	// Step F: reverse SOCKS5 listener over SSH (-R), when enabled, and the
+	// reverse device control HTTP listener on the exact same SSH client. Both
+	// listeners live exclusively over SSH channels: zero local TCP port is
+	// bound on Android for device control.
 	var socksLn net.Listener
 	if e.cfg.ReverseSocksPort > 0 {
 		ln, listenErr := client.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", e.cfg.ReverseSocksPort))
@@ -1102,21 +1131,44 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 		}
 		socksLn = ln
 	}
+	deviceControlPort := effectiveDeviceControlPort(e.cfg)
+	deviceControlLn, listenErr := client.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", deviceControlPort))
+	if listenErr != nil {
+		if socksLn != nil {
+			_ = socksLn.Close()
+		}
+		_ = client.Close()
+		return fmt.Errorf("ativar device control HTTP: %w", listenErr)
+	}
+	deviceControlServer := &http.Server{
+		Handler:           http.HandlerFunc(e.handleDeviceControlHTTP),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       40 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	deviceControlDone := make(chan struct{})
 
 	// Step G: publish the connected state and start connection-scoped
-	// goroutines (idle monitor, drop watcher, reverse SOCKS accept loop).
+	// goroutines (idle monitor, drop watcher, reverse SOCKS accept loop and
+	// device control HTTP server).
 	e.mu.Lock()
 	if e.stopped || e.connectGen != gen {
 		e.mu.Unlock()
 		if socksLn != nil {
 			_ = socksLn.Close()
 		}
+		_ = deviceControlServer.Close()
+		_ = deviceControlLn.Close()
 		_ = client.Close()
 		return errConnectSuperseded
 	}
 	now := e.now()
 	e.ssh = client
 	e.socksLn = socksLn
+	e.deviceControlLn = deviceControlLn
+	e.deviceControlServer = deviceControlServer
+	e.deviceControlDone = deviceControlDone
 	e.connGen++
 	cgen := e.connGen
 	connCtx, connCancel := context.WithCancel(e.baseCtx)
@@ -1146,6 +1198,12 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 			e.socksAcceptLoop(connCtx, socksLn)
 		}()
 	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		defer close(deviceControlDone)
+		_ = deviceControlServer.Serve(deviceControlLn)
+	}()
 	e.mu.Unlock()
 
 	e.emitStatus()
@@ -1200,11 +1258,12 @@ func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen u
 			e.mu.Unlock()
 			return
 		}
-		if (e.screenOn && e.activeConnectionsLocked() > 0) || e.idleTimeoutSeconds <= 0 || e.state != StateConnected {
-			// Pause the idle timer only while the screen is on with active
-			// connections (traffic is user-visible), timeout is disabled, or
-			// outside CONNECTED. With screen on and zero active connections the
-			// idle countdown keeps running so a forgotten wake/idle UI sleeps.
+		if (e.screenOn && e.activeConnectionsLocked() > 0) || e.deviceControlArmed || e.idleTimeoutSeconds <= 0 || e.state != StateConnected {
+			// Pause the idle timer while the screen is on with active
+			// connections (traffic is user-visible), remote device control is
+			// explicitly armed, timeout is disabled, or outside CONNECTED.
+			// With screen on and zero active connections the idle countdown
+			// keeps running so a forgotten wake/idle UI sleeps.
 			e.mu.Unlock()
 			stopTimer()
 		} else {
@@ -1212,20 +1271,15 @@ func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen u
 			timeout := time.Duration(e.idleTimeoutSeconds) * time.Second
 			remaining := timeout - now.Sub(e.lastActivity)
 			if remaining <= 0 {
-				ssh, socksLn, cancel := e.detachActiveLocked()
+				res := e.detachActiveLocked()
 				e.state = StateStandby
 				e.detail = "Em espera (ocioso)"
 				e.lastSleep = now
 				e.lastError = ""
 				e.mu.Unlock()
-				if cancel != nil {
-					cancel()
-				}
-				if socksLn != nil {
-					_ = socksLn.Close()
-				}
-				if ssh != nil {
-					_ = ssh.Close()
+				res.closeDeviceControlAndCancel()
+				if res.ssh != nil {
+					_ = res.ssh.Close()
 				}
 				e.closeIdleHTTP()
 				e.scheduleMemoryTrim()
@@ -1264,7 +1318,7 @@ func (e *Engine) connWatcher(c *sshclient.Client, connCtx context.Context, gen u
 		e.mu.Unlock()
 		return
 	}
-	ssh, socksLn, cancel := e.detachActiveLocked()
+	res := e.detachActiveLocked()
 	e.state = StateError
 	e.detail = "Conexão SSH perdida"
 	if waitErr != nil {
@@ -1273,14 +1327,9 @@ func (e *Engine) connWatcher(c *sshclient.Client, connCtx context.Context, gen u
 		e.lastError = "conexão SSH encerrada inesperadamente"
 	}
 	e.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if socksLn != nil {
-		_ = socksLn.Close()
-	}
-	if ssh != nil {
-		_ = ssh.Close()
+	res.closeDeviceControlAndCancel()
+	if res.ssh != nil {
+		_ = res.ssh.Close()
 	}
 	e.emitStatus()
 }
@@ -1308,18 +1357,132 @@ func (e *Engine) socksAcceptLoop(connCtx context.Context, ln net.Listener) {
 	}
 }
 
+type deviceControlErrorBody struct {
+	Code  string `json:"code"`
+	Error string `json:"error"`
+}
+
+func writeDeviceControlJSON(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func writeDeviceControlError(w http.ResponseWriter, status int, err error) {
+	body, marshalErr := json.Marshal(deviceControlErrorBody{Code: "INTERNAL_ERROR", Error: err.Error()})
+	if marshalErr != nil {
+		body = []byte(`{"code":"INTERNAL_ERROR","error":"internal error"}`)
+	}
+	writeDeviceControlJSON(w, status, body)
+}
+
+// handleDeviceControlHTTP serves one request arriving over the SSH reverse
+// listener. It is fail-closed: while disarmed it returns 403 without touching
+// the handler, activity state or channel byte counters.
+func (e *Engine) handleDeviceControlHTTP(w http.ResponseWriter, r *http.Request) {
+	e.mu.Lock()
+	armed := e.deviceControlArmed
+	handler := e.deviceControlHandler
+	e.mu.Unlock()
+
+	if !armed || handler == nil {
+		writeDeviceControlJSON(w, http.StatusForbidden, []byte(`{"code":"DISARMED","error":"Controle remoto desarmado no dispositivo. Arme pelo Quick Settings Tile ou app."}`))
+		return
+	}
+
+	e.channelActive("device_control", 1)
+	defer e.channelActive("device_control", -1)
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, deviceControlMaxBodyBytes+1))
+	if err != nil {
+		writeDeviceControlError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if len(body) > deviceControlMaxBodyBytes {
+		writeDeviceControlJSON(w, http.StatusRequestEntityTooLarge, []byte(`{"code":"BODY_TOO_LARGE","error":"Request body exceeds 256 KiB limit"}`))
+		return
+	}
+
+	e.mu.Lock()
+	e.lastActivity = e.now()
+	e.mu.Unlock()
+
+	resp, err := handler(r.Context(), r.Method, r.URL.RequestURI(), body)
+	if err != nil {
+		errBody, marshalErr := json.Marshal(deviceControlErrorBody{Code: "INTERNAL_ERROR", Error: err.Error()})
+		if marshalErr != nil {
+			errBody = []byte(`{"code":"INTERNAL_ERROR","error":"internal error"}`)
+		}
+		e.addBytes("device_control", int64(len(errBody)), int64(len(body)))
+		writeDeviceControlJSON(w, http.StatusInternalServerError, errBody)
+		return
+	}
+	if resp.StatusCode <= 0 {
+		resp.StatusCode = http.StatusOK
+	}
+	if resp.ContentType == "" {
+		resp.ContentType = "application/json"
+	}
+	e.addBytes("device_control", int64(len(resp.Body)), int64(len(body)))
+	w.Header().Set("Content-Type", resp.ContentType)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(resp.Body)
+}
+
+// closeDeviceControl tears down the reverse device control HTTP server and
+// listener. It must be called outside e.mu so Serve/cancel-tcpip-forward and
+// in-flight handlers never hold the engine lock.
+func closeDeviceControl(server *http.Server, ln net.Listener, done <-chan struct{}) {
+	if server != nil {
+		_ = server.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+type activeResources struct {
+	ssh                 *sshclient.Client
+	socksLn             net.Listener
+	deviceControlLn     net.Listener
+	deviceControlServer *http.Server
+	deviceControlDone   chan struct{}
+	cancel              context.CancelFunc
+}
+
+func (r activeResources) closeDeviceControlAndCancel() {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	closeDeviceControl(r.deviceControlServer, r.deviceControlLn, r.deviceControlDone)
+	if r.socksLn != nil {
+		_ = r.socksLn.Close()
+	}
+}
+
 // detachActiveLocked clears the active connection under e.mu and returns the
 // resources the caller must close outside the lock.
-func (e *Engine) detachActiveLocked() (*sshclient.Client, net.Listener, context.CancelFunc) {
-	ssh := e.ssh
-	ln := e.socksLn
-	cancel := e.connCancel
+func (e *Engine) detachActiveLocked() activeResources {
+	res := activeResources{
+		ssh:                 e.ssh,
+		socksLn:             e.socksLn,
+		deviceControlLn:     e.deviceControlLn,
+		deviceControlServer: e.deviceControlServer,
+		deviceControlDone:   e.deviceControlDone,
+		cancel:              e.connCancel,
+	}
 	e.ssh = nil
 	e.socksLn = nil
+	e.deviceControlLn = nil
+	e.deviceControlServer = nil
+	e.deviceControlDone = nil
 	e.connCancel = nil
 	e.connGen++
 	e.connectedSince = time.Time{}
-	return ssh, ln, cancel
+	return res
 }
 
 // WakeNow forces an immediate connection attempt (deduplicated via singleflight).
@@ -1341,7 +1504,7 @@ func (e *Engine) SleepNow() error {
 		e.connectCancel = nil
 	}
 	wasActive := e.state == StateConnected || e.state == StateConnecting
-	ssh, socksLn, cancel := e.detachActiveLocked()
+	res := e.detachActiveLocked()
 	if e.started {
 		e.state = StateStandby
 		e.detail = "Em espera"
@@ -1352,14 +1515,9 @@ func (e *Engine) SleepNow() error {
 	e.lastError = ""
 	e.mu.Unlock()
 	e.closeIdleHTTP()
-	if cancel != nil {
-		cancel()
-	}
-	if socksLn != nil {
-		_ = socksLn.Close()
-	}
-	if ssh != nil {
-		_ = ssh.Close()
+	res.closeDeviceControlAndCancel()
+	if res.ssh != nil {
+		_ = res.ssh.Close()
 	}
 	e.scheduleMemoryTrim()
 	e.emitStatus()
@@ -1388,7 +1546,7 @@ func (e *Engine) NotifyNetworkChanged() {
 		e.connectCancel()
 		e.connectCancel = nil
 	}
-	ssh, socksLn, cancel := e.detachActiveLocked()
+	res := e.detachActiveLocked()
 	e.state = StateConnecting
 	e.detail = "Rede alterada — reconectando..."
 	e.lastError = ""
@@ -1398,22 +1556,49 @@ func (e *Engine) NotifyNetworkChanged() {
 
 	e.closeIdleHTTP()
 	e.emitStatus()
-	if cancel != nil {
-		cancel()
-	}
-	if socksLn != nil {
-		_ = socksLn.Close()
-	}
+	res.closeDeviceControlAndCancel()
 	go func() {
 		defer e.wg.Done()
-		if ssh != nil {
-			_ = ssh.Close()
+		if res.ssh != nil {
+			_ = res.ssh.Close()
 		}
 		if baseCtx.Err() != nil {
 			return
 		}
 		_ = e.ensureConnected()
 	}()
+}
+
+// SetDeviceControlHandler installs the handler invoked for armed device
+// control HTTP requests. Passing nil keeps requests fail-closed (403).
+func (e *Engine) SetDeviceControlHandler(h DeviceControlHandler) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.deviceControlHandler = h
+	e.mu.Unlock()
+}
+
+// SetDeviceControlArmed arms or disarms the reverse device control HTTP
+// server. Disarming resets the idle countdown to start from the disarm moment.
+func (e *Engine) SetDeviceControlArmed(armed bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	changed := e.deviceControlArmed != armed
+	e.deviceControlArmed = armed
+	if changed && !armed {
+		e.lastActivity = e.now()
+		e.noiseWindowStart = time.Time{}
+		e.noiseWindowBytes = 0
+	}
+	e.mu.Unlock()
+	if changed {
+		e.signalIdle()
+		e.emitStatus()
+	}
 }
 
 // SetUIObserverAttached controls whether activity (byte/connection counter)
@@ -1498,7 +1683,7 @@ func (e *Engine) Stop() error {
 		e.connectCancel()
 		e.connectCancel = nil
 	}
-	ssh, socksLn, cancel := e.detachActiveLocked()
+	res := e.detachActiveLocked()
 	listeners := make([]net.Listener, 0, len(e.forwards))
 	for i := range e.forwards {
 		if e.forwards[i].ln != nil {
@@ -1512,20 +1697,15 @@ func (e *Engine) Stop() error {
 	}
 	e.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	if socksLn != nil {
-		_ = socksLn.Close()
-	}
+	res.closeDeviceControlAndCancel()
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
 	for _, c := range localConns {
 		_ = c.Close()
 	}
-	if ssh != nil {
-		_ = ssh.Close()
+	if res.ssh != nil {
+		_ = res.ssh.Close()
 	}
 	e.wg.Wait()
 	e.closeIdleHTTP()
@@ -1644,6 +1824,7 @@ func (e *Engine) snapshotLocked() Status {
 		Detail:             e.detail,
 		SessionName:        e.cfg.SessionName,
 		ScreenOn:           e.screenOn,
+		DeviceControlArmed: e.deviceControlArmed,
 		IdleTimeoutSeconds: e.idleTimeoutSeconds,
 		LastError:          e.lastError,
 		Channels:           make(map[string]ChannelStats, len(e.channels)),

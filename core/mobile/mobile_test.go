@@ -39,18 +39,21 @@ var (
 	_ func(string) string                                   = BuildOAuthURL
 	_ func(string, string, string) (string, error)          = ExchangeOAuthCode
 
-	_ func(*Engine) error           = (*Engine).StartStandby
-	_ func(*Engine) error           = (*Engine).Stop
-	_ func(*Engine) error           = (*Engine).WakeNow
-	_ func(*Engine) error           = (*Engine).SleepNow
-	_ func(*Engine)                 = (*Engine).NotifyNetworkChanged
-	_ func(*Engine, bool)           = (*Engine).NotifyScreenState
-	_ func(*Engine, bool)           = (*Engine).SetUIObserverAttached
-	_ func(*Engine, int32)          = (*Engine).UpdateIdleTimeoutSeconds
-	_ func(*Engine) string          = (*Engine).GetStatusJSON
-	_ func(*Engine) string          = (*Engine).GetCachedQuotasJSON
-	_ func(*Engine) (string, error) = (*Engine).FetchQuotasJSON
-	_ StatusListener                = (*recordingListener)(nil)
+	_ func(*Engine) error                 = (*Engine).StartStandby
+	_ func(*Engine) error                 = (*Engine).Stop
+	_ func(*Engine) error                 = (*Engine).WakeNow
+	_ func(*Engine) error                 = (*Engine).SleepNow
+	_ func(*Engine)                       = (*Engine).NotifyNetworkChanged
+	_ func(*Engine, bool)                 = (*Engine).NotifyScreenState
+	_ func(*Engine, bool)                 = (*Engine).SetUIObserverAttached
+	_ func(*Engine, int32)                = (*Engine).UpdateIdleTimeoutSeconds
+	_ func(*Engine) string                = (*Engine).GetStatusJSON
+	_ func(*Engine) string                = (*Engine).GetCachedQuotasJSON
+	_ func(*Engine) (string, error)       = (*Engine).FetchQuotasJSON
+	_ func(*Engine, DeviceControlHandler) = (*Engine).SetDeviceControlHandler
+	_ func(*Engine, bool)                 = (*Engine).SetDeviceControlArmed
+	_ StatusListener                      = (*recordingListener)(nil)
+	_ DeviceControlHandler                = (*recordingDeviceControlHandler)(nil)
 )
 
 // ---------------------------------------------------------------------------
@@ -272,6 +275,32 @@ func (l *recordingListener) snapshot() []string {
 	return out
 }
 
+type recordingDeviceControlHandler struct {
+	mu    sync.Mutex
+	calls int
+	resp  *DeviceControlResponse
+	err   error
+}
+
+func (h *recordingDeviceControlHandler) HandleDeviceControl(method string, path string, body []byte) (*DeviceControlResponse, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls++
+	if h.err != nil {
+		return nil, h.err
+	}
+	if h.resp != nil {
+		cp := *h.resp
+		cp.Body = append([]byte(nil), h.resp.Body...)
+		return &cp, nil
+	}
+	return &DeviceControlResponse{
+		StatusCode:  200,
+		ContentType: "application/json",
+		Body:        []byte(`{"ok":true}`),
+	}, nil
+}
+
 type wireChannel struct {
 	Port    int   `json:"port"`
 	Enabled bool  `json:"enabled"`
@@ -285,6 +314,7 @@ type wireStatus struct {
 	Detail               string                 `json:"detail"`
 	SessionName          string                 `json:"session_name"`
 	ScreenOn             bool                   `json:"screen_on"`
+	DeviceControlArmed   bool                   `json:"device_control_armed"`
 	IdleTimeoutSeconds   int                    `json:"idle_timeout_seconds"`
 	IdleRemainingSeconds int                    `json:"idle_remaining_seconds"`
 	ActiveConnections    int                    `json:"active_connections"`
@@ -873,6 +903,103 @@ func TestMobileQuotasCacheAndFetch(t *testing.T) {
 	}
 }
 
+func TestMobileDeviceControlBridge(t *testing.T) {
+	// Nil/zero receivers must be safe no-ops.
+	var nilEng *Engine
+	nilEng.SetDeviceControlHandler(&recordingDeviceControlHandler{})
+	nilEng.SetDeviceControlHandler(nil)
+	nilEng.SetDeviceControlArmed(true)
+	nilEng.SetDeviceControlArmed(false)
+	nilJSON := nilEng.GetStatusJSON()
+	if !strings.Contains(nilJSON, `"device_control_armed":false`) {
+		t.Fatalf("nil GetStatusJSON = %q, want device_control_armed:false", nilJSON)
+	}
+	var nilDecoded map[string]any
+	if err := json.Unmarshal([]byte(nilJSON), &nilDecoded); err != nil {
+		t.Fatalf("nil GetStatusJSON invalid JSON: %v", err)
+	}
+	if v, ok := nilDecoded["device_control_armed"]; !ok || v != false {
+		t.Fatalf("nil GetStatusJSON device_control_armed = %v (present=%v), want false", v, ok)
+	}
+	zero := &Engine{}
+	zero.SetDeviceControlHandler(&recordingDeviceControlHandler{})
+	zero.SetDeviceControlHandler(nil)
+	zero.SetDeviceControlArmed(true)
+	zero.SetDeviceControlArmed(false)
+
+	payload := fixturePayload()
+	payload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	payload.ReverseSocksPort = 0
+	payload.R2Crypt.PasswordIsObscured = false
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	listener := &recordingListener{}
+	eng, err := NewEngine(string(configJSON), t.TempDir(), listener)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Stop()
+
+	if before := decodeWireStatus(t, eng.GetStatusJSON()); before.DeviceControlArmed {
+		t.Fatalf("initial device_control_armed = true, want false")
+	}
+	beforeEvents := len(listener.snapshot())
+
+	handler := &recordingDeviceControlHandler{
+		resp: &DeviceControlResponse{
+			StatusCode:  200,
+			ContentType: "application/json",
+			Body:        []byte(`{"ok":true}`),
+		},
+	}
+	eng.SetDeviceControlHandler(handler)
+	eng.SetDeviceControlArmed(true)
+
+	armedJSON := eng.GetStatusJSON()
+	if !strings.Contains(armedJSON, `"device_control_armed":true`) {
+		t.Fatalf("armed GetStatusJSON = %q, want device_control_armed:true", armedJSON)
+	}
+	if got := decodeWireStatus(t, armedJSON); !got.DeviceControlArmed {
+		t.Fatalf("decoded armed status = %+v, want device_control_armed=true", got)
+	}
+	var sawArmed bool
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		events := listener.snapshot()
+		for _, ev := range events[beforeEvents:] {
+			w := decodeWireStatus(t, ev)
+			if w.DeviceControlArmed {
+				sawArmed = true
+			}
+		}
+		if sawArmed || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawArmed {
+		t.Fatalf("listener never observed device_control_armed=true: %v", listener.snapshot())
+	}
+
+	eng.SetDeviceControlHandler(nil)
+	eng.SetDeviceControlArmed(false)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.DeviceControlArmed {
+		t.Fatalf("device_control_armed = true after SetDeviceControlArmed(false)")
+	}
+	handler.mu.Lock()
+	calls := handler.calls
+	handler.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("handler invoked %d times during bridge configuration, want 0", calls)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Static gomobile bind compatibility validation
 // ---------------------------------------------------------------------------
@@ -905,6 +1032,8 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 		"NotifyNetworkChanged":     "func(*mobile.Engine)",
 		"NotifyScreenState":        "func(*mobile.Engine, bool)",
 		"SetUIObserverAttached":    "func(*mobile.Engine, bool)",
+		"SetDeviceControlHandler":  "func(*mobile.Engine, mobile.DeviceControlHandler)",
+		"SetDeviceControlArmed":    "func(*mobile.Engine, bool)",
 		"UpdateIdleTimeoutSeconds": "func(*mobile.Engine, int32)",
 		"GetStatusJSON":            "func(*mobile.Engine) string",
 		"GetCachedQuotasJSON":      "func(*mobile.Engine) string",
@@ -1000,12 +1129,19 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 	}
 	checkExactSet("function", parsedExportedFuncs, expectedFuncs)
 	checkExactSet("method", parsedExportedMethods, expectedMethods)
-	checkExactSet("type", parsedExportedTypes, map[string]string{"Engine": "", "StatusListener": ""})
+	checkExactSet("type", parsedExportedTypes, map[string]string{
+		"Engine":                "",
+		"StatusListener":        "",
+		"DeviceControlResponse": "",
+		"DeviceControlHandler":  "",
+	})
 
 	// 3. Reflection validation of gomobile-supported types.
 	errorType := reflect.TypeOf((*error)(nil)).Elem()
 	mobilePkgPath := reflect.TypeOf(Engine{}).PkgPath()
 	statusListenerType := reflect.TypeOf((*StatusListener)(nil)).Elem()
+	deviceControlHandlerType := reflect.TypeOf((*DeviceControlHandler)(nil)).Elem()
+	deviceControlResponseType := reflect.TypeOf(DeviceControlResponse{})
 
 	var validateType func(rt reflect.Type, allowError bool, context string) error
 	validateType = func(rt reflect.Type, allowError bool, context string) error {
@@ -1015,11 +1151,14 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 			}
 			return fmt.Errorf("%s: error type not allowed here", context)
 		}
-		if rt.Kind() == reflect.Interface && rt.Name() == "StatusListener" && rt.PkgPath() == mobilePkgPath {
+		if rt.Kind() == reflect.Interface && rt.PkgPath() == mobilePkgPath &&
+			(rt.Name() == "StatusListener" || rt.Name() == "DeviceControlHandler") {
 			return nil
 		}
 		if rt.Kind() == reflect.Ptr {
-			if rt.Elem().Kind() != reflect.Struct || rt.Elem().Name() != "Engine" || rt.Elem().PkgPath() != mobilePkgPath {
+			elem := rt.Elem()
+			if elem.Kind() != reflect.Struct || elem.PkgPath() != mobilePkgPath ||
+				(elem.Name() != "Engine" && elem.Name() != "DeviceControlResponse") {
 				return fmt.Errorf("%s: unsupported pointer type %s", context, rt)
 			}
 			return nil
@@ -1114,6 +1253,55 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 	if err := validateFunc(method.Type, false, "StatusListener.OnStatusChanged"); err != nil {
 		t.Error(err)
 	}
+
+	// DeviceControlResponse must be a gomobile-compatible struct with the
+	// exact contract fields.
+	if deviceControlResponseType.Kind() != reflect.Struct {
+		t.Fatalf("DeviceControlResponse is %s, want struct", deviceControlResponseType.Kind())
+	}
+	wantDeviceControlFields := []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"StatusCode", reflect.TypeOf(int32(0))},
+		{"ContentType", reflect.TypeOf("")},
+		{"Body", reflect.TypeOf([]byte(nil))},
+	}
+	if deviceControlResponseType.NumField() != len(wantDeviceControlFields) {
+		t.Fatalf("DeviceControlResponse has %d fields, want %d", deviceControlResponseType.NumField(), len(wantDeviceControlFields))
+	}
+	for i, want := range wantDeviceControlFields {
+		field := deviceControlResponseType.Field(i)
+		if field.PkgPath != "" {
+			t.Errorf("DeviceControlResponse.%s is unexported", field.Name)
+		}
+		if field.Name != want.name || field.Type != want.typ {
+			t.Errorf("DeviceControlResponse field %d = %s %s, want %s %s", i, field.Name, field.Type, want.name, want.typ)
+		}
+		if err := validateType(field.Type, false, "DeviceControlResponse."+field.Name); err != nil {
+			t.Error(err)
+		}
+	}
+
+	// DeviceControlHandler must be a gomobile-compatible single-method
+	// interface.
+	if deviceControlHandlerType.Kind() != reflect.Interface {
+		t.Fatalf("DeviceControlHandler is %s, want interface", deviceControlHandlerType.Kind())
+	}
+	if deviceControlHandlerType.NumMethod() != 1 {
+		t.Fatalf("DeviceControlHandler has %d methods, want 1", deviceControlHandlerType.NumMethod())
+	}
+	deviceMethod, ok := deviceControlHandlerType.MethodByName("HandleDeviceControl")
+	if !ok {
+		t.Fatal("DeviceControlHandler missing HandleDeviceControl")
+	}
+	if got := deviceMethod.Type.String(); got != "func(string, string, []uint8) (*mobile.DeviceControlResponse, error)" {
+		t.Fatalf("DeviceControlHandler.HandleDeviceControl signature = %q", got)
+	}
+	if err := validateFunc(deviceMethod.Type, false, "DeviceControlHandler.HandleDeviceControl"); err != nil {
+		t.Error(err)
+	}
+
 	// Engine may not expose fields other than supported types (and currently none).
 	if engineType.NumField() != 1 {
 		t.Errorf("Engine has %d fields, expected 1 unexported inner field", engineType.NumField())

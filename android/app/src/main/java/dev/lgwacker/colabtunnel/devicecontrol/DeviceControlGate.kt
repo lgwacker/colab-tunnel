@@ -1,0 +1,426 @@
+package dev.lgwacker.colabtunnel.devicecontrol
+
+import java.text.Normalizer
+import java.util.Locale
+
+/** Endpoint sensitivity tiers enforced by the zero-trust device-control gate. */
+enum class DeviceControlTier {
+    TIER_0_READ,
+    TIER_1_ACTION,
+    TIER_2_SENSITIVE,
+}
+
+/** Snapshot of an armed device-control session. */
+data class ArmedSessionState(
+    val armed: Boolean,
+    val remainingSeconds: Int,
+    val requireConfirmTier2: Boolean,
+    val disarmOnLock: Boolean,
+    val ttlSeconds: Int,
+    val expiresElapsedMs: Long,
+)
+
+/** Result of a Tier 3 / sensitive-window policy check. */
+data class BlockCheckResult(
+    val blocked: Boolean,
+    val code: String = "",
+    val reason: String = "",
+)
+
+/**
+ * Pure-JVM zero-trust policy gate for device control: TTL-bounded arming on a
+ * monotonic clock, tier classification, immutable Tier 3 blocklists, sensitive
+ * Settings screen detection and anti-self-approval protections.
+ */
+class DeviceControlGate(
+    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val lock = Any()
+
+    private var armed: Boolean = false
+    private var armedUntilElapsedMs: Long = 0L
+    private var ttlSeconds: Int = 0
+    private var requireConfirmTier2: Boolean = true
+    private var disarmOnLock: Boolean = true
+
+    fun arm(ttlSeconds: Int, requireConfirmTier2: Boolean, disarmOnLock: Boolean): ArmedSessionState =
+        synchronized(lock) {
+            val clampedTtl = ttlSeconds.coerceIn(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
+            val now = elapsedRealtimeMs()
+            armed = true
+            this.ttlSeconds = clampedTtl
+            armedUntilElapsedMs = now + clampedTtl * 1000L
+            this.requireConfirmTier2 = requireConfirmTier2
+            this.disarmOnLock = disarmOnLock
+            snapshotLocked(now)
+        }
+
+    fun disarm(): ArmedSessionState = synchronized(lock) {
+        armed = false
+        armedUntilElapsedMs = 0L
+        ttlSeconds = 0
+        snapshotLocked(elapsedRealtimeMs())
+    }
+
+    fun isArmed(): Boolean = synchronized(lock) {
+        expireIfNeededLocked(elapsedRealtimeMs())
+        armed
+    }
+
+    fun remainingSeconds(): Int = synchronized(lock) {
+        val now = elapsedRealtimeMs()
+        expireIfNeededLocked(now)
+        if (!armed) {
+            0
+        } else {
+            val remainingMs = armedUntilElapsedMs - now
+            if (remainingMs <= 0L) {
+                0
+            } else {
+                ((remainingMs + 999L) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            }
+        }
+    }
+
+    fun snapshot(): ArmedSessionState = synchronized(lock) {
+        snapshotLocked(elapsedRealtimeMs())
+    }
+
+    fun updatePolicy(requireConfirmTier2: Boolean, disarmOnLock: Boolean) {
+        synchronized(lock) {
+            this.requireConfirmTier2 = requireConfirmTier2
+            this.disarmOnLock = disarmOnLock
+        }
+    }
+
+    fun shouldDisarmOnLock(): Boolean = synchronized(lock) { disarmOnLock }
+
+    fun requiresTier2Confirmation(): Boolean = synchronized(lock) { requireConfirmTier2 }
+
+    fun classifyEndpoint(method: String, path: String): DeviceControlTier? {
+        val normalizedMethod = method.trim().uppercase(Locale.US)
+        val normalizedPath = path.substringBefore('?').substringBefore('#').trim()
+        return when (normalizedMethod) {
+            "GET" -> when (normalizedPath) {
+                "/v1/status",
+                "/v1/ui-tree",
+                "/v1/screenshot",
+                "/v1/apps",
+                "/v1/clipboard" -> DeviceControlTier.TIER_0_READ
+                else -> null
+            }
+            "POST" -> when (normalizedPath) {
+                "/v1/click",
+                "/v1/swipe",
+                "/v1/key",
+                "/v1/open-app",
+                "/v1/media" -> DeviceControlTier.TIER_1_ACTION
+                "/v1/type",
+                "/v1/clipboard" -> DeviceControlTier.TIER_2_SENSITIVE
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    fun checkPackageBlocked(packageName: String?, customBlocked: Collection<String>): BlockCheckResult {
+        val trimmed = packageName?.trim().orEmpty()
+        if (trimmed.isEmpty()) return BlockCheckResult(false)
+        val normalized = trimmed.lowercase(Locale.US)
+        if (normalized in CORE_BLOCKED_PACKAGES_LOWER) {
+            return BlockCheckResult(true, CODE_BLOCKED_SENSITIVE_APP, "Pacote protegido: $trimmed")
+        }
+        if (CORE_BLOCKED_PREFIXES_LOWER.any { normalized.startsWith(it) }) {
+            return BlockCheckResult(true, CODE_BLOCKED_SENSITIVE_APP, "Pacote protegido: $trimmed")
+        }
+        if (customBlocked.any { it.trim().lowercase(Locale.US) == normalized }) {
+            return BlockCheckResult(true, CODE_BLOCKED_SENSITIVE_APP, "Pacote bloqueado pelo usuário: $trimmed")
+        }
+        return BlockCheckResult(false)
+    }
+
+    fun checkSensitiveSettingsScreen(
+        packageName: String?,
+        windowTitle: String?,
+        nodeTexts: Collection<String>,
+        viewIds: Collection<String>,
+    ): BlockCheckResult {
+        val normalizedPackage = packageName?.trim()?.lowercase(Locale.US).orEmpty()
+        if (normalizedPackage != SETTINGS_PACKAGE) return BlockCheckResult(false)
+        val combined = combineWindowText(windowTitle, nodeTexts, viewIds)
+        if (combined.isBlank()) return BlockCheckResult(false)
+        val normalized = normalizeMatchText(combined)
+        val matched = SENSITIVE_SETTINGS_KEYWORDS.any { keywordMatches(normalized, it) }
+        return if (matched) {
+            BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Tela sensível de configurações bloqueada em $SETTINGS_PACKAGE",
+            )
+        } else {
+            BlockCheckResult(false)
+        }
+    }
+
+    fun checkSelfApprovalBlocked(
+        targetPackage: String?,
+        windowTitle: String?,
+        nodeTexts: Collection<String>,
+        viewIds: Collection<String>,
+        hasPendingApproval: Boolean,
+    ): BlockCheckResult {
+        val normalizedPackage = targetPackage?.trim()?.lowercase(Locale.US).orEmpty()
+        if (normalizedPackage == SELF_PACKAGE) {
+            return BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Ação bloqueada no próprio aplicativo: $SELF_PACKAGE",
+            )
+        }
+        if (normalizedPackage != SYSTEM_UI_PACKAGE) return BlockCheckResult(false)
+        if (hasPendingApproval) {
+            return BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Autoaprovação bloqueada durante aprovação pendente",
+            )
+        }
+        val combined = combineWindowText(windowTitle, nodeTexts, viewIds)
+        if (combined.isBlank()) return BlockCheckResult(false)
+        val rawLower = combined.lowercase(Locale.US)
+        val normalized = normalizeMatchText(combined)
+        val hasApprovalMarker = rawLower.contains(APPROVAL_VIEW_MARKER) ||
+            normalized.contains(normalizeMatchText(APPROVAL_VIEW_MARKER))
+        val hasBrand = normalized.contains("colab tunnel") ||
+            normalized.contains("colabtunnel") ||
+            rawLower.contains("colab_tunnel") ||
+            rawLower.contains("colabtunnel")
+        val hasAction = SELF_APPROVAL_ACTION_KEYWORDS.any { keywordMatches(normalized, it) }
+        return if (hasApprovalMarker || (hasBrand && hasAction)) {
+            BlockCheckResult(
+                true,
+                CODE_BLOCKED_SENSITIVE_APP,
+                "Autoaprovação bloqueada em $SYSTEM_UI_PACKAGE",
+            )
+        } else {
+            BlockCheckResult(false)
+        }
+    }
+
+    fun evaluateWindowAccess(
+        packageName: String?,
+        windowTitle: String?,
+        nodeTexts: Collection<String>,
+        viewIds: Collection<String>,
+        customBlocked: Collection<String>,
+        hasPendingApproval: Boolean,
+        isAction: Boolean,
+    ): BlockCheckResult {
+        val packageCheck = checkPackageBlocked(packageName, customBlocked)
+        if (packageCheck.blocked) return packageCheck
+        val settingsCheck = checkSensitiveSettingsScreen(packageName, windowTitle, nodeTexts, viewIds)
+        if (settingsCheck.blocked) return settingsCheck
+        if (isAction) {
+            val selfApprovalCheck = checkSelfApprovalBlocked(
+                targetPackage = packageName,
+                windowTitle = windowTitle,
+                nodeTexts = nodeTexts,
+                viewIds = viewIds,
+                hasPendingApproval = hasPendingApproval,
+            )
+            if (selfApprovalCheck.blocked) return selfApprovalCheck
+        }
+        return BlockCheckResult(false)
+    }
+
+    private fun expireIfNeededLocked(now: Long) {
+        if (armed && now >= armedUntilElapsedMs) {
+            armed = false
+            armedUntilElapsedMs = 0L
+            ttlSeconds = 0
+        }
+    }
+
+    private fun snapshotLocked(now: Long): ArmedSessionState {
+        expireIfNeededLocked(now)
+        val remaining = if (armed) {
+            val remainingMs = armedUntilElapsedMs - now
+            if (remainingMs <= 0L) {
+                0
+            } else {
+                ((remainingMs + 999L) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            }
+        } else {
+            0
+        }
+        return ArmedSessionState(
+            armed = armed,
+            remainingSeconds = remaining,
+            requireConfirmTier2 = requireConfirmTier2,
+            disarmOnLock = disarmOnLock,
+            ttlSeconds = ttlSeconds,
+            expiresElapsedMs = armedUntilElapsedMs,
+        )
+    }
+
+    companion object {
+        const val SELF_PACKAGE = "dev.lgwacker.colabtunnel"
+        const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        const val SETTINGS_PACKAGE = "com.android.settings"
+
+        const val CODE_DISARMED = "DISARMED"
+        const val CODE_BLOCKED_SENSITIVE_APP = "BLOCKED_SENSITIVE_APP"
+        const val CODE_USER_DENIED = "USER_DENIED"
+        const val CODE_APPROVAL_TIMEOUT = "APPROVAL_TIMEOUT"
+
+        private const val MIN_TTL_SECONDS = 1
+        private const val MAX_TTL_SECONDS = 7200
+        private const val APPROVAL_VIEW_MARKER = "colab_tunnel_approvals"
+
+        /** Immutable Tier 3 core blocklist (23 sensitive packages). */
+        val CORE_BLOCKED_PACKAGES: List<String> = listOf(
+            "dev.lgwacker.colabtunnel",
+            "com.android.vending",
+            "com.google.android.apps.walletnfcrel",
+            "com.samsung.android.spay",
+            "com.samsung.android.samsungpass",
+            "com.nu.production",
+            "com.itau",
+            "br.com.intermedium",
+            "com.bradesco",
+            "com.bb.android",
+            "com.santander.app",
+            "br.com.gabba.Caixa",
+            "com.btg.pactual.digital.mobile",
+            "com.mercadopago.wallet",
+            "com.picpay",
+            "com.google.android.apps.authenticator2",
+            "com.beemdevelopment.aegis",
+            "com.authy.authy",
+            "io.ente.auth",
+            "com.x8bit.bitwarden",
+            "com.onepassword.android",
+            "com.kunzisoft.keepass.free",
+            "proton.android.pass",
+        )
+
+        /** Immutable Tier 3 core blocked package prefixes. */
+        val CORE_BLOCKED_PREFIXES: List<String> = listOf(
+            "com.samsung.knox.",
+        )
+
+        private val CORE_BLOCKED_PACKAGES_LOWER: Set<String> =
+            CORE_BLOCKED_PACKAGES.map { it.lowercase(Locale.US) }.toSet()
+
+        private val CORE_BLOCKED_PREFIXES_LOWER: List<String> =
+            CORE_BLOCKED_PREFIXES.map { it.lowercase(Locale.US) }
+
+        private val SHORT_MATCH_KEYWORDS: Set<String> = setOf("pin", "puk", "otp", "2fa", "iris")
+
+        private val SENSITIVE_SETTINGS_KEYWORDS: List<String> = listOf(
+            "biometric",
+            "biometria",
+            "fingerprint",
+            "impressao digital",
+            "face unlock",
+            "reconhecimento facial",
+            "iris",
+            "accessibility",
+            "acessibilidade",
+            "device admin",
+            "administrador do dispositivo",
+            "administradores do dispositivo",
+            "device administrator",
+            "password",
+            "senha",
+            "passcode",
+            "passkey",
+            "chave de acesso",
+            "chaves de acesso",
+            "screen lock",
+            "bloqueio de tela",
+            "lock screen",
+            "tela de bloqueio",
+            "pattern lock",
+            "padrao de desbloqueio",
+            "autofill",
+            "preenchimento automatico",
+            "privacy",
+            "privacidade",
+            "restricted settings",
+            "configuracoes restritas",
+            "security",
+            "seguranca",
+            "encryption",
+            "criptografia",
+            "credential",
+            "credencial",
+            "smart lock",
+            "trust agents",
+            "find my device",
+            "localizar meu dispositivo",
+            "unknown sources",
+            "fontes desconhecidas",
+            "usage access",
+            "acesso a uso",
+            "two-factor",
+            "2fa",
+            "verificacao em duas etapas",
+            "sim lock",
+            "bloqueio de sim",
+            "pin",
+            "puk",
+            "otp",
+        )
+
+        private val SELF_APPROVAL_ACTION_KEYWORDS: List<String> = listOf(
+            "permitir",
+            "negar",
+            "aprovar",
+            "parar controle",
+            "allow",
+            "deny",
+            "approve",
+        )
+
+        private fun combineWindowText(
+            windowTitle: String?,
+            nodeTexts: Collection<String>,
+            viewIds: Collection<String>,
+        ): String = buildString {
+            if (!windowTitle.isNullOrBlank()) {
+                append(windowTitle).append(' ')
+            }
+            for (text in nodeTexts) {
+                if (text.isNotBlank()) append(text).append(' ')
+            }
+            for (viewId in viewIds) {
+                if (viewId.isNotBlank()) append(viewId).append(' ')
+            }
+        }
+
+        private fun normalizeMatchText(raw: String): String {
+            val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
+            val withoutAccents = decomposed.replace(DIACRITICS_REGEX, "")
+            return withoutAccents
+                .lowercase(Locale.US)
+                .replace(NON_ALPHANUMERIC_REGEX, " ")
+                .trim()
+                .replace(MULTI_SPACE_REGEX, " ")
+        }
+
+        private fun keywordMatches(normalizedText: String, keyword: String): Boolean {
+            val normalizedKeyword = normalizeMatchText(keyword)
+            if (normalizedKeyword.isEmpty()) return false
+            if (normalizedKeyword in SHORT_MATCH_KEYWORDS) {
+                val pattern = Regex("(^| )${Regex.escape(normalizedKeyword)}( |$)")
+                return pattern.containsMatchIn(normalizedText)
+            }
+            return normalizedText.contains(normalizedKeyword)
+        }
+
+        private val DIACRITICS_REGEX = Regex("\\p{M}+")
+        private val NON_ALPHANUMERIC_REGEX = Regex("[^a-z0-9]+")
+        private val MULTI_SPACE_REGEX = Regex(" +")
+    }
+}
