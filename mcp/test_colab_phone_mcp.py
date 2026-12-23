@@ -44,6 +44,7 @@ EXPECTED_TOOL_NAMES = [
     "phone_media",
     "phone_clipboard",
     "phone_done",
+    "phone_run",
 ]
 
 
@@ -117,15 +118,19 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
         self._handle("POST")
 
     def _send(self, status, body, content_type, extra_headers=None) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        for key, value in (extra_headers or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
-        self.wfile.flush()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+            self.wfile.flush()
+        except OSError:
+            # Client may have timed out and closed the socket before we replied.
+            self.close_connection = True
 
     def _handle(self, method: str) -> None:
         state = self.server.state
@@ -164,6 +169,9 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
             ("*", self.path)
         )
         if override is not None:
+            delay = override.get("delay")
+            if isinstance(delay, (int, float)) and delay > 0:
+                time.sleep(delay)
             body = override.get("body", b"")
             if isinstance(body, (dict, list)):
                 raw = json.dumps(body).encode("utf-8")
@@ -232,6 +240,38 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
                     )
                 state.clipboard = parsed_body["text"]
                 return 200, {"ok": True, "text": state.clipboard}, "application/json"
+            if route_path == "/v1/batch":
+                if not isinstance(parsed_body, dict) or not isinstance(
+                    parsed_body.get("steps"), list
+                ):
+                    return (
+                        400,
+                        {
+                            "code": "INVALID_REQUEST",
+                            "error": "steps (array) is required",
+                        },
+                        "application/json",
+                    )
+                steps = parsed_body["steps"]
+                results = [
+                    {
+                        "index": position,
+                        "action": step.get("action")
+                        if isinstance(step, dict)
+                        else None,
+                        "ok": True,
+                    }
+                    for position, step in enumerate(steps)
+                ]
+                payload = {
+                    "ok": True,
+                    "completed_steps": len(steps),
+                    "failed_step": None,
+                    "results": results,
+                }
+                if parsed_body.get("return_ui_tree", True):
+                    payload["ui_tree"] = state.ui_tree_payload
+                return 200, payload, "application/json"
             if route_path in (
                 "/v1/click",
                 "/v1/type",
@@ -327,7 +367,7 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(response["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(response["result"]["capabilities"], {"tools": {}})
         self.assertEqual(
-            response["result"]["serverInfo"], {"name": "colab-phone", "version": "0.3.1"}
+            response["result"]["serverInfo"], {"name": "colab-phone", "version": "0.3.2"}
         )
 
         default_response = self.mcp.handle_message(
@@ -337,6 +377,14 @@ class TestMcpProtocol(unittest.TestCase):
 
         empty_version = self.request("initialize", {"protocolVersion": ""}, request_id=3)
         self.assertEqual(empty_version["result"]["protocolVersion"], "2024-11-05")
+
+    def test_server_version_batch_timeout_and_guidance_constants(self) -> None:
+        self.assertEqual(mod.SERVER_VERSION, "0.3.2")
+        self.assertEqual(mod.BATCH_HTTP_TIMEOUT_SECONDS, 90.0)
+        self.assertIn("NODE_NOT_FOUND", mod.ERROR_GUIDANCE)
+        self.assertIn("WAIT_TIMEOUT", mod.ERROR_GUIDANCE)
+        self.assertIn("phone_ui_tree", mod.ERROR_GUIDANCE["NODE_NOT_FOUND"])
+        self.assertIn("timeout_ms", mod.ERROR_GUIDANCE["WAIT_TIMEOUT"])
 
     def test_notifications_get_no_response(self) -> None:
         self.assertIsNone(
@@ -360,7 +408,7 @@ class TestMcpProtocol(unittest.TestCase):
     def test_tools_list_names_and_schemas(self) -> None:
         response = self.request("tools/list")
         tools = response["result"]["tools"]
-        self.assertEqual(len(tools), 12)
+        self.assertEqual(len(tools), 13)
         self.assertEqual([tool["name"] for tool in tools], EXPECTED_TOOL_NAMES)
 
         by_name = {tool["name"]: tool for tool in tools}
@@ -379,30 +427,63 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(set(ui_tree_props), {"window_package"})
         self.assertEqual(ui_tree_props["window_package"]["type"], "string")
         for name in EXPECTED_TOOL_NAMES:
-            if name not in ("phone_type", "phone_key", "phone_media"):
+            if name not in ("phone_type", "phone_key", "phone_media", "phone_run"):
                 self.assertNotIn("required", by_name[name]["inputSchema"])
 
         click_props = by_name["phone_click"]["inputSchema"]["properties"]
         self.assertEqual(
-            set(click_props), {"id", "x", "y", "long_click", "window_package"}
+            set(click_props),
+            {
+                "id",
+                "x",
+                "y",
+                "long_click",
+                "window_package",
+                "view_id",
+                "text",
+                "text_contains",
+                "content_desc",
+                "index",
+            },
         )
         self.assertEqual(click_props["id"]["type"], "string")
         self.assertEqual(click_props["x"]["type"], "integer")
         self.assertEqual(click_props["y"]["type"], "integer")
         self.assertEqual(click_props["long_click"]["type"], "boolean")
         self.assertEqual(click_props["window_package"]["type"], "string")
+        for key in ("view_id", "text", "text_contains", "content_desc"):
+            self.assertEqual(click_props[key]["type"], "string")
+        self.assertEqual(click_props["index"]["type"], "integer")
+        self.assertEqual(click_props["index"]["minimum"], 0)
 
         type_schema = by_name["phone_type"]["inputSchema"]
         self.assertEqual(type_schema["required"], ["text"])
         type_props = type_schema["properties"]
         self.assertEqual(
-            set(type_props), {"text", "id", "clear_first", "submit", "window_package"}
+            set(type_props),
+            {
+                "text",
+                "id",
+                "clear_first",
+                "submit",
+                "window_package",
+                "view_id",
+                "target_text",
+                "text_contains",
+                "content_desc",
+                "index",
+            },
         )
         self.assertEqual(type_props["text"]["type"], "string")
+        self.assertEqual(type_props["text"]["description"], "Text to type.")
         self.assertEqual(type_props["id"]["type"], "string")
         self.assertEqual(type_props["clear_first"]["type"], "boolean")
         self.assertEqual(type_props["submit"]["type"], "boolean")
         self.assertEqual(type_props["window_package"]["type"], "string")
+        for key in ("view_id", "target_text", "text_contains", "content_desc"):
+            self.assertEqual(type_props[key]["type"], "string")
+        self.assertEqual(type_props["index"]["type"], "integer")
+        self.assertEqual(type_props["index"]["minimum"], 0)
 
         swipe_props = by_name["phone_swipe"]["inputSchema"]["properties"]
         self.assertEqual(
@@ -459,6 +540,47 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(set(done_props), {"message", "return_to_package"})
         self.assertEqual(done_props["message"]["type"], "string")
         self.assertEqual(done_props["return_to_package"]["type"], "string")
+
+        run_schema = by_name["phone_run"]["inputSchema"]
+        self.assertEqual(run_schema["required"], ["steps"])
+        run_props = run_schema["properties"]
+        self.assertEqual(
+            set(run_props),
+            {"steps", "window_package", "return_ui_tree", "stop_on_error"},
+        )
+        steps_prop = run_props["steps"]
+        self.assertEqual(steps_prop["type"], "array")
+        self.assertEqual(steps_prop["minItems"], 1)
+        self.assertEqual(steps_prop["maxItems"], 25)
+        self.assertEqual(steps_prop["items"], {"type": "object"})
+        steps_description = steps_prop["description"]
+        for token in (
+            "open_app",
+            "wait_for",
+            "click",
+            "type",
+            "swipe",
+            "key",
+            "media",
+            "clipboard_set",
+            "done",
+            "ui_tree",
+            "sleep",
+            "id",
+            "view_id",
+            "text",
+            "target_text",
+            "text_contains",
+            "content_desc",
+            "index",
+            "window_package",
+            "timeout_ms",
+            "ms",
+        ):
+            self.assertIn(token, steps_description)
+        self.assertEqual(run_props["window_package"]["type"], "string")
+        self.assertEqual(run_props["return_ui_tree"]["type"], "boolean")
+        self.assertEqual(run_props["stop_on_error"]["type"], "boolean")
 
     def test_unknown_method_returns_32601(self) -> None:
         response = self.request("does/not/exist", request_id=7)
@@ -727,6 +849,88 @@ class TestTools(MockPhoneTestCase):
                 self.assertEqual(record["content_type"], "application/json")
                 self.assertEqual(record["body"], args)
 
+    def test_phone_click_semantic_selectors_forward(self) -> None:
+        cases = [
+            {"view_id": "com.example.app:id/search"},
+            {"text": "Search"},
+            {"text_contains": "Sear"},
+            {"content_desc": "Search field"},
+            {"view_id": "com.example.app:id/item", "index": 2},
+            {
+                "view_id": "com.example.app:id/row",
+                "text": "Settings",
+                "text_contains": "Setting",
+                "content_desc": "Settings row",
+                "index": 0,
+                "window_package": "com.example.app",
+            },
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                payload = self.payload_of(self.mcp.call_tool("phone_click", args))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["endpoint"], "/v1/click")
+                self.assertEqual(payload["received"], args)
+                record = self.state.requests[-1]
+                self.assertEqual(record["method"], "POST")
+                self.assertEqual(record["path"], "/v1/click")
+                self.assertEqual(record["body"], args)
+
+    def test_phone_type_semantic_selectors_forward(self) -> None:
+        cases = [
+            {"text": "hello", "view_id": "com.example.app:id/search"},
+            {"text": "hello", "target_text": "Search"},
+            {"text": "hello", "text_contains": "Sear"},
+            {"text": "hello", "content_desc": "Search field"},
+            {"text": "hello", "view_id": "com.example.app:id/search", "index": 1},
+            {
+                "text": "typed text",
+                "id": "node-1",
+                "target_text": "Search",
+                "view_id": "com.example.app:id/search",
+                "text_contains": "Sea",
+                "content_desc": "Search field",
+                "index": 0,
+                "clear_first": True,
+                "submit": True,
+                "window_package": "com.example.app",
+            },
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                payload = self.payload_of(self.mcp.call_tool("phone_type", args))
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["endpoint"], "/v1/type")
+                self.assertEqual(payload["received"], args)
+                record = self.state.requests[-1]
+                self.assertEqual(record["method"], "POST")
+                self.assertEqual(record["path"], "/v1/type")
+                self.assertEqual(record["body"], args)
+
+    def test_semantic_selector_validation(self) -> None:
+        cases = [
+            ("phone_click", {"index": -1}, "must be >= 0"),
+            ("phone_type", {"text": "hi", "index": -1}, "must be >= 0"),
+            ("phone_click", {"index": "1"}, "must be an integer"),
+            ("phone_click", {"index": True}, "must be an integer"),
+            ("phone_type", {"text": "hi", "index": 1.5}, "must be an integer"),
+            ("phone_click", {"view_id": 42}, "must be a string"),
+            ("phone_click", {"text": 42}, "must be a string"),
+            ("phone_click", {"text_contains": []}, "must be a string"),
+            ("phone_click", {"content_desc": False}, "must be a string"),
+            ("phone_type", {"text": "hi", "view_id": None}, "must be a string"),
+            ("phone_type", {"text": "hi", "target_text": 5}, "must be a string"),
+            ("phone_type", {"text": "hi", "text_contains": 1}, "must be a string"),
+            ("phone_type", {"text": "hi", "content_desc": []}, "must be a string"),
+            ("phone_type", {"target_text": "Search"}, "Missing required argument"),
+        ]
+        for tool_name, args, expected in cases:
+            with self.subTest(tool=tool_name, args=args):
+                text = self.error_text(self.mcp.call_tool(tool_name, args))
+                self.assertIn("INVALID_ARGUMENTS", text)
+                self.assertIn(expected, text)
+        self.assertEqual(self.state.requests, [])
+
     def test_phone_done(self) -> None:
         cases = [
             {},
@@ -748,6 +952,291 @@ class TestTools(MockPhoneTestCase):
                 self.assertEqual(record["path"], "/v1/done")
                 self.assertEqual(record["content_type"], "application/json")
                 self.assertEqual(record["body"], args)
+
+    def test_phone_run_success(self) -> None:
+        steps = [
+            {"action": "open_app", "package": "com.example.app"},
+            {"action": "wait_for", "text": "Welcome", "timeout_ms": 5000},
+            {"action": "click", "text_contains": "Continue", "index": 0},
+            {"action": "type", "target_text": "Search", "text": "hello"},
+            {"action": "sleep", "ms": 100},
+        ]
+        args = {
+            "steps": steps,
+            "window_package": "com.example.app",
+            "return_ui_tree": True,
+            "stop_on_error": True,
+        }
+        payload = self.payload_of(self.mcp.call_tool("phone_run", args))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["completed_steps"], len(steps))
+        self.assertIsNone(payload["failed_step"])
+        self.assertEqual(
+            [result["action"] for result in payload["results"]],
+            [step["action"] for step in steps],
+        )
+        self.assertEqual(payload["ui_tree"], self.state.ui_tree_payload)
+        record = self.state.requests[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/batch")
+        self.assertEqual(record["content_type"], "application/json")
+        self.assertEqual(record["body"], args)
+
+        # Minimal call forwards only steps; defaults come from the phone API.
+        minimal = {"steps": [{"action": "sleep", "ms": 1}]}
+        payload = self.payload_of(self.mcp.call_tool("phone_run", minimal))
+        self.assertIn("ui_tree", payload)
+        self.assertEqual(self.state.requests[-1]["body"], minimal)
+
+        # return_ui_tree=false is forwarded.
+        payload = self.payload_of(
+            self.mcp.call_tool(
+                "phone_run",
+                {"steps": [{"action": "sleep", "ms": 1}], "return_ui_tree": False},
+            )
+        )
+        self.assertNotIn("ui_tree", payload)
+        self.assertEqual(
+            self.state.requests[-1]["body"],
+            {"steps": [{"action": "sleep", "ms": 1}], "return_ui_tree": False},
+        )
+
+    def test_phone_run_structured_failure_preserves_payload(self) -> None:
+        failure_body = {
+            "code": "NODE_NOT_FOUND",
+            "error": "step 2 (click) failed: no node matched text='Continue'",
+            "completed_steps": 2,
+            "failed_step": 2,
+            "results": [
+                {"index": 0, "action": "open_app", "ok": True},
+                {"index": 1, "action": "wait_for", "ok": True},
+                {
+                    "index": 2,
+                    "action": "click",
+                    "ok": False,
+                    "error": "NODE_NOT_FOUND",
+                },
+            ],
+            "ui_tree": self.state.ui_tree_payload,
+        }
+        self.state.overrides[("POST", "/v1/batch")] = {
+            "status": 422,
+            "body": failure_body,
+        }
+        try:
+            result = self.mcp.call_tool(
+                "phone_run",
+                {
+                    "steps": [
+                        {"action": "open_app"},
+                        {"action": "wait_for"},
+                        {"action": "click", "text": "Continue"},
+                    ]
+                },
+            )
+            text = self.error_text(result)
+            self.assertIn("NODE_NOT_FOUND", text)
+            self.assertIn("HTTP 422", text)
+            self.assertIn("phone_ui_tree", text)
+            self.assertIn("step 2 (click) failed", text)
+            prefix, separator, payload_text = text.partition("\n\n")
+            self.assertEqual(separator, "\n\n")
+            self.assertTrue(prefix.startswith("NODE_NOT_FOUND (HTTP 422):"))
+            self.assertEqual(json.loads(payload_text), failure_body)
+            for token in ("completed_steps", "failed_step", "results", "ui_tree"):
+                self.assertIn(token, payload_text)
+        finally:
+            self.state.overrides.pop(("POST", "/v1/batch"), None)
+
+    def test_phone_run_wait_timeout_and_unstructured_error(self) -> None:
+        timeout_body = {
+            "code": "WAIT_TIMEOUT",
+            "error": "no node matched within 3000ms",
+            "completed_steps": 1,
+            "failed_step": 1,
+            "results": [
+                {
+                    "index": 1,
+                    "action": "wait_for",
+                    "ok": False,
+                    "error": "WAIT_TIMEOUT",
+                }
+            ],
+            "ui_tree": self.state.ui_tree_payload,
+        }
+        self.state.overrides[("POST", "/v1/batch")] = {
+            "status": 408,
+            "body": timeout_body,
+        }
+        try:
+            text = self.error_text(
+                self.mcp.call_tool(
+                    "phone_run", {"steps": [{"action": "wait_for"}]}
+                )
+            )
+            self.assertIn("WAIT_TIMEOUT", text)
+            self.assertIn("HTTP 408", text)
+            self.assertIn("timeout_ms", text)
+            self.assertIn("no node matched within 3000ms", text)
+            self.assertEqual(json.loads(text.partition("\n\n")[2]), timeout_body)
+
+            # No "results" key -> normal error mapping without JSON appendix.
+            self.state.overrides[("POST", "/v1/batch")] = {
+                "status": 403,
+                "body": {"code": "DISARMED", "error": "remote control is not armed"},
+            }
+            text = self.error_text(
+                self.mcp.call_tool(
+                    "phone_run", {"steps": [{"action": "sleep", "ms": 1}]}
+                )
+            )
+            self.assertIn("DISARMED", text)
+            self.assertIn("HTTP 403", text)
+            self.assertIn("Quick Settings Tile", text)
+            self.assertNotIn("\n\n", text)
+        finally:
+            self.state.overrides.pop(("POST", "/v1/batch"), None)
+
+    def test_phone_run_uses_batch_http_timeout(self) -> None:
+        self.assertEqual(mod.BATCH_HTTP_TIMEOUT_SECONDS, 90.0)
+        calls = []
+        original_request = self.mcp.client.request
+
+        def recording_request(method, path, json_body=None, timeout=None):
+            calls.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "json_body": json_body,
+                    "timeout": timeout,
+                }
+            )
+            return original_request(method, path, json_body, timeout=timeout)
+
+        with mock.patch.object(
+            self.mcp.client, "request", side_effect=recording_request
+        ):
+            result = self.mcp.call_tool(
+                "phone_run", {"steps": [{"action": "sleep", "ms": 10}]}
+            )
+        self.assertFalse(result["isError"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertEqual(calls[0]["path"], "/v1/batch")
+        self.assertEqual(
+            calls[0]["json_body"], {"steps": [{"action": "sleep", "ms": 10}]}
+        )
+        self.assertEqual(calls[0]["timeout"], mod.BATCH_HTTP_TIMEOUT_SECONDS)
+        self.assertEqual(calls[0]["timeout"], 90.0)
+
+    def test_phone_run_steps_validation(self) -> None:
+        cases = [
+            ("phone_run", {}, "Missing required argument"),
+            ("phone_run", {"steps": []}, "at least 1"),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep", "ms": 1}] * 26},
+                "at most 25",
+            ),
+            ("phone_run", {"steps": "click"}, "must be an array"),
+            ("phone_run", {"steps": {"action": "click"}}, "must be an array"),
+            ("phone_run", {"steps": None}, "must be an array"),
+            ("phone_run", {"steps": ["click"]}, "must be an object"),
+            ("phone_run", {"steps": [{"action": "sleep"}, 2]}, "steps[1]"),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep"}], "window_package": 42},
+                "must be a string",
+            ),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep"}], "return_ui_tree": "yes"},
+                "must be a boolean",
+            ),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep"}], "stop_on_error": 1},
+                "must be a boolean",
+            ),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep"}], "bogus": True},
+                "Unknown argument",
+            ),
+        ]
+        for tool_name, args, expected in cases:
+            with self.subTest(args=args):
+                text = self.error_text(self.mcp.call_tool(tool_name, args))
+                self.assertIn("INVALID_ARGUMENTS", text)
+                self.assertIn(expected, text)
+        self.assertEqual(self.state.requests, [])
+
+        # Exactly 25 steps is accepted (upper boundary).
+        steps_25 = [{"action": "sleep", "ms": 1} for _ in range(25)]
+        payload = self.payload_of(self.mcp.call_tool("phone_run", {"steps": steps_25}))
+        self.assertEqual(payload["completed_steps"], 25)
+        self.assertEqual(len(self.state.requests), 1)
+        self.assertEqual(self.state.requests[-1]["body"], {"steps": steps_25})
+
+    def test_client_timeout_override_applies_and_restores(self) -> None:
+        client = mod.PhoneClient(port=self.port, timeout=5.0)
+        try:
+            response = client.request("GET", "/v1/status", timeout=12.5)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(client.timeout, 5.0)
+            self.assertIsNotNone(client._conn)
+            self.assertEqual(client._conn.timeout, 5.0)
+            self.assertIsNotNone(client._conn.sock)
+            self.assertEqual(client._conn.sock.gettimeout(), 5.0)
+        finally:
+            client.close()
+
+        # A tiny base timeout is overridden for a slow batch request.
+        thin = mod.PhoneMCPServer(port=self.port, timeout=0.15)
+        try:
+            self.state.overrides[("POST", "/v1/batch")] = {
+                "status": 200,
+                "body": {
+                    "ok": True,
+                    "completed_steps": 1,
+                    "failed_step": None,
+                    "results": [{"index": 0, "action": "sleep", "ok": True}],
+                },
+                "delay": 0.35,
+            }
+            result = thin.call_tool(
+                "phone_run", {"steps": [{"action": "sleep", "ms": 1}]}
+            )
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(thin.client.timeout, 0.15)
+            self.assertEqual(thin.client._conn.timeout, 0.15)
+            self.assertEqual(thin.client._conn.sock.gettimeout(), 0.15)
+        finally:
+            self.state.overrides.pop(("POST", "/v1/batch"), None)
+            thin.close()
+
+    def test_client_timeout_override_reports_effective_timeout(self) -> None:
+        client = mod.PhoneClient(port=self.port, timeout=45.0)
+        self.assertEqual(
+            client._connection_detail(TimeoutError()), "timed out after 45s"
+        )
+        self.assertEqual(
+            client._connection_detail(TimeoutError(), 90.0), "timed out after 90s"
+        )
+        try:
+            self.state.overrides[("GET", "/v1/status")] = {
+                "status": 200,
+                "body": self.state.status_payload,
+                "delay": 0.4,
+            }
+            with self.assertRaises(mod.PhoneConnectionError) as ctx:
+                client.request("GET", "/v1/status", timeout=0.05)
+            self.assertIn("timed out after 0.05s", str(ctx.exception))
+            self.assertEqual(client.timeout, 45.0)
+            self.assertIsNone(client._conn)
+        finally:
+            self.state.overrides.pop(("GET", "/v1/status"), None)
+            client.close()
 
     def test_window_not_found_error_mapping(self) -> None:
         self.state.overrides[("GET", "/v1/ui-tree")] = {
@@ -1155,14 +1644,28 @@ class TestTools(MockPhoneTestCase):
 
 class TestCli(MockPhoneTestCase):
     def invoke_cli(
-        self, *args: str, extra_env: dict[str, str] | None = None
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
     ) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env.pop("COLAB_PHONE_PORT", None)
         if extra_env:
             env.update(extra_env)
+        command = [sys.executable, str(SCRIPT), *args]
+        if stdin_text is None:
+            return subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=env,
+            )
         return subprocess.run(
-            [sys.executable, str(SCRIPT), *args],
+            command,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=20,
@@ -1260,6 +1763,202 @@ class TestCli(MockPhoneTestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, "")
         self.assertIn("--cli", proc.stderr)
+
+    def test_cli_run_steps_json_array(self) -> None:
+        steps = [
+            {"action": "open_app", "package": "com.example.app"},
+            {"action": "click", "text": "Continue"},
+        ]
+        proc = self.invoke_cli(
+            "--port", str(self.port), "run", "--steps-json", json.dumps(steps)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["isError"])
+        payload = json.loads(result["content"][0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["completed_steps"], 2)
+        self.assertIn("ui_tree", payload)
+        record = self.state.requests[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/batch")
+        self.assertEqual(record["body"], {"steps": steps})
+
+    def test_cli_run_object_and_flag_overrides(self) -> None:
+        batch = {
+            "steps": [{"action": "click", "text": "Go"}],
+            "window_package": "com.old.app",
+            "return_ui_tree": True,
+            "stop_on_error": True,
+        }
+        proc = self.invoke_cli(
+            "--port",
+            str(self.port),
+            "run",
+            "--steps-json",
+            json.dumps(batch),
+            "--window-package",
+            "com.new.app",
+            "--no-ui-tree",
+            "--continue-on-error",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["isError"])
+        payload = json.loads(result["content"][0]["text"])
+        self.assertNotIn("ui_tree", payload)
+        self.assertEqual(
+            self.state.requests[-1]["body"],
+            {
+                "steps": batch["steps"],
+                "window_package": "com.new.app",
+                "return_ui_tree": False,
+                "stop_on_error": False,
+            },
+        )
+
+        # Without override flags, the object fields are forwarded unchanged.
+        proc = self.invoke_cli(
+            "--port", str(self.port), "run", "--steps-json", json.dumps(batch)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(json.loads(proc.stdout)["isError"])
+        self.assertEqual(self.state.requests[-1]["body"], batch)
+
+        # Flags also work when the object omits optional fields.
+        minimal = {"steps": [{"action": "sleep", "ms": 5}]}
+        proc = self.invoke_cli(
+            "--port",
+            str(self.port),
+            "run",
+            "--steps-json",
+            json.dumps(minimal),
+            "--window-package",
+            "com.example.app",
+            "--no-ui-tree",
+            "--continue-on-error",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.state.requests[-1]["body"],
+            {
+                "steps": minimal["steps"],
+                "window_package": "com.example.app",
+                "return_ui_tree": False,
+                "stop_on_error": False,
+            },
+        )
+
+    def test_cli_run_reads_stdin(self) -> None:
+        steps = [{"action": "key", "key": "home"}]
+        proc = self.invoke_cli(
+            "--port", str(self.port), "run", stdin_text=json.dumps(steps)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["isError"])
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(payload["completed_steps"], 1)
+        self.assertEqual(self.state.requests[-1]["body"], {"steps": steps})
+
+        batch = {
+            "steps": [{"action": "wait_for", "text": "Done", "timeout_ms": 1000}],
+            "window_package": "com.example.app",
+            "return_ui_tree": False,
+            "stop_on_error": False,
+        }
+        proc = self.invoke_cli(
+            "--port",
+            str(self.port),
+            "run",
+            "--window-package",
+            "com.override.app",
+            stdin_text=json.dumps(batch),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["isError"])
+        payload = json.loads(result["content"][0]["text"])
+        self.assertNotIn("ui_tree", payload)
+        expected = dict(batch)
+        expected["window_package"] = "com.override.app"
+        self.assertEqual(self.state.requests[-1]["body"], expected)
+
+    def test_cli_run_invalid_json_and_usage_exit_2(self) -> None:
+        cases = [
+            (["run", "--steps-json", "{bad"], None, "invalid JSON"),
+            (["run"], "{not valid json", "invalid JSON"),
+            (["run"], "", "invalid JSON"),
+            (
+                ["run", "--steps-json", "42"],
+                None,
+                "must be an array of steps or an object",
+            ),
+            (
+                ["run", "--steps-json", '"hello"'],
+                None,
+                "must be an array of steps or an object",
+            ),
+            (["run", "--steps-json", "{}"], None, "must contain a 'steps' array"),
+        ]
+        for extra_args, stdin_text, expected in cases:
+            with self.subTest(args=extra_args, stdin=stdin_text):
+                proc = self.invoke_cli(
+                    "--port", str(self.port), *extra_args, stdin_text=stdin_text
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn(expected, proc.stderr)
+        self.assertEqual(self.state.requests, [])
+
+    def test_cli_run_tool_error_exit_1(self) -> None:
+        failure_body = {
+            "code": "NODE_NOT_FOUND",
+            "error": "no node matched",
+            "completed_steps": 0,
+            "failed_step": 0,
+            "results": [
+                {
+                    "index": 0,
+                    "action": "click",
+                    "ok": False,
+                    "error": "NODE_NOT_FOUND",
+                }
+            ],
+            "ui_tree": self.state.ui_tree_payload,
+        }
+        self.state.overrides[("POST", "/v1/batch")] = {
+            "status": 400,
+            "body": failure_body,
+        }
+        try:
+            proc = self.invoke_cli(
+                "--port",
+                str(self.port),
+                "run",
+                "--steps-json",
+                json.dumps([{"action": "click", "text": "Missing"}]),
+            )
+            self.assertEqual(proc.returncode, 1)
+            result = json.loads(proc.stdout)
+            self.assertTrue(result["isError"])
+            text = result["content"][0]["text"]
+            self.assertIn("NODE_NOT_FOUND", text)
+            self.assertIn("HTTP 400", text)
+            self.assertIn('"failed_step": 0', text)
+            self.assertIn('"ui_tree"', text)
+            self.assertEqual(json.loads(text.partition("\n\n")[2]), failure_body)
+        finally:
+            self.state.overrides.pop(("POST", "/v1/batch"), None)
+
+        # Invalid steps also exit 1 through the normal tool error path.
+        proc = self.invoke_cli(
+            "--port", str(self.port), "run", "--steps-json", "[]"
+        )
+        self.assertEqual(proc.returncode, 1)
+        result = json.loads(proc.stdout)
+        self.assertTrue(result["isError"])
+        self.assertIn("INVALID_ARGUMENTS", result["content"][0]["text"])
 
     def test_cli_invalid_port_env_exit_2(self) -> None:
         proc = self.invoke_cli(
@@ -1407,7 +2106,7 @@ class TestStdioFraming(MockPhoneTestCase):
         init = by_id[1]["result"]
         self.assertEqual(init["protocolVersion"], "2025-03-26")
         self.assertEqual(init["capabilities"], {"tools": {}})
-        self.assertEqual(init["serverInfo"], {"name": "colab-phone", "version": "0.3.1"})
+        self.assertEqual(init["serverInfo"], {"name": "colab-phone", "version": "0.3.2"})
 
         self.assertEqual(by_id[2]["result"], {})
 

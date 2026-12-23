@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -68,6 +69,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     private val nodeCache = ConcurrentHashMap<String, CachedNodeRef>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val imeSuppressed = AtomicBoolean(false)
+    private val restoreImeRunnable = Runnable { restoreSoftKeyboard() }
+    private val eventWaiters = CopyOnWriteArrayList<CountDownLatch>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -88,19 +92,106 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         // Gestures are short lived; nothing to cancel beyond Android's own handling.
+        restoreSoftKeyboard()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!DeviceControlBridge.isArmed()) return
-        // Intentionally no per-event work: node cache is cleared on new snapshots,
-        // accessibility disconnect and disarm. The only event subscribed is window state change.
+        if (eventWaiters.isEmpty()) return
+        // O(1) wake-up for wait_for: node cache is still cleared on new snapshots,
+        // accessibility disconnect and disarm. Waiters only exist during active waits.
+        for (latch in eventWaiters) {
+            latch.countDown()
+        }
     }
 
     private fun unregisterFromBridge() {
         clearNodeCache()
+        restoreSoftKeyboard()
+        signalWaiters()
         if (DeviceControlBridge.accessibilityService === this) {
             DeviceControlBridge.accessibilityService = null
             DeviceControlBridge.onAccessibilityConnectionChanged?.invoke(false)
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // IME suppression & event-driven waits
+    // ---------------------------------------------------------------------
+
+    /** Restores the user's soft keyboard and cancels any pending restore. */
+    fun restoreSoftKeyboard() {
+        mainHandler.removeCallbacks(restoreImeRunnable)
+        if (imeSuppressed.getAndSet(false) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                softKeyboardController.showMode =
+                    AccessibilityService.SoftKeyboardController.SHOW_MODE_AUTO
+            } catch (_: Throwable) {
+                // Controller unavailable; keyboard state remains untouched.
+            }
+        }
+    }
+
+    /** Hides the soft keyboard for the duration of an agent-driven typing action. */
+    private fun suppressSoftKeyboard() {
+        mainHandler.removeCallbacks(restoreImeRunnable)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                softKeyboardController.showMode =
+                    AccessibilityService.SoftKeyboardController.SHOW_MODE_HIDDEN
+                imeSuppressed.set(true)
+            } catch (_: Throwable) {
+                // Controller unavailable; proceed without IME suppression.
+            }
+        }
+    }
+
+    /** Wakes every in-flight [awaitAccessibilityEvent] waiter immediately. */
+    fun signalWaiters() {
+        for (latch in eventWaiters) {
+            latch.countDown()
+        }
+    }
+
+    /**
+     * Blocks until the next armed accessibility event or [timeoutMs] elapses
+     * (clamped to 1..1000 ms). Returns whether an event woke the waiter.
+     */
+    fun awaitAccessibilityEvent(timeoutMs: Long): Boolean {
+        val latch = CountDownLatch(1)
+        eventWaiters.add(latch)
+        return try {
+            latch.await(timeoutMs.coerceIn(1L, 1_000L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } finally {
+            eventWaiters.remove(latch)
+        }
+    }
+
+    /**
+     * Polls [predicate] while waiting on accessibility events until it becomes true,
+     * device control disarms, or [timeoutMs] elapses (clamped to 100..10_000 ms).
+     */
+    fun waitForCondition(timeoutMs: Long, predicate: () -> Boolean): Boolean {
+        val clamped = timeoutMs.coerceIn(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS)
+        val deadline = SystemClock.elapsedRealtime() + clamped
+        while (true) {
+            if (!DeviceControlBridge.isArmed()) return false
+            if (predicate()) return true
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) return false
+            awaitAccessibilityEvent(minOf(remaining, WAIT_POLL_FALLBACK_MS))
+        }
+    }
+
+    /** True when any visible application window belongs to [packageName]. */
+    fun hasVisibleWindowPackage(packageName: String): Boolean {
+        val trimmed = packageName.trim()
+        if (trimmed.isEmpty()) return false
+        return collectVisibleAppWindows().any {
+            it.summary.packageName.equals(trimmed, ignoreCase = true)
         }
     }
 
@@ -473,30 +564,39 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     }
 
     private fun clickCachedNode(ref: CachedNodeRef, longClick: Boolean): Boolean {
-        val primary = if (longClick) {
-            AccessibilityNodeInfo.ACTION_LONG_CLICK
-        } else {
-            AccessibilityNodeInfo.ACTION_CLICK
+        if (ref.editable) {
+            suppressSoftKeyboard()
         }
-        var current: AccessibilityNodeInfo? = ref.node
-        var depth = 0
-        while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
-            try {
-                if (current.isEnabled && current.performAction(primary)) return true
-            } catch (_: Throwable) {
-                // Stale node; try parent or fall back to coordinate tap.
+        try {
+            val primary = if (longClick) {
+                AccessibilityNodeInfo.ACTION_LONG_CLICK
+            } else {
+                AccessibilityNodeInfo.ACTION_CLICK
             }
-            current = try {
-                current.parent
-            } catch (_: Throwable) {
-                null
+            var current: AccessibilityNodeInfo? = ref.node
+            var depth = 0
+            while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
+                try {
+                    if (current.isEnabled && current.performAction(primary)) return true
+                } catch (_: Throwable) {
+                    // Stale node; try parent or fall back to coordinate tap.
+                }
+                current = try {
+                    current.parent
+                } catch (_: Throwable) {
+                    null
+                }
+                depth++
             }
-            depth++
+            if (ref.bounds.width() > 0 && ref.bounds.height() > 0) {
+                return dispatchTap(ref.bounds.exactCenterX(), ref.bounds.exactCenterY(), longClick)
+            }
+            return false
+        } finally {
+            if (ref.editable) {
+                mainHandler.postDelayed(restoreImeRunnable, IME_RESTORE_AFTER_EDITABLE_CLICK_MS)
+            }
         }
-        if (ref.bounds.width() > 0 && ref.bounds.height() > 0) {
-            return dispatchTap(ref.bounds.exactCenterX(), ref.bounds.exactCenterY(), longClick)
-        }
-        return false
     }
 
     private fun dispatchTap(x: Float, y: Float, longClick: Boolean): Boolean {
@@ -522,28 +622,53 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             findFocusedEditableNode(windowPackage)
         }
         if (target == null) return false
+        suppressSoftKeyboard()
         try {
-            if (!target.isFocused) {
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            }
-        } catch (_: Throwable) {
-            // Focus is best-effort; ACTION_SET_TEXT may still succeed.
-        }
-        val existing = if (clear) {
-            ""
-        } else {
-            try {
-                target.text?.toString().orEmpty()
-            } catch (_: Throwable) {
+            val existing = if (clear) {
                 ""
+            } else if (isShowingHintTextCompat(target)) {
+                // Placeholder text is not user content; never concatenate it onto typed text.
+                ""
+            } else {
+                try {
+                    target.text?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
             }
+            val payload = existing + text
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, payload)
+            }
+            var applied = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (_: Throwable) {
+                false
+            }
+            if (!applied) {
+                try {
+                    if (!target.isFocused) {
+                        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    }
+                } catch (_: Throwable) {
+                    // Focus is best-effort; ACTION_SET_TEXT may still succeed.
+                }
+                applied = try {
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            return applied
+        } finally {
+            restoreSoftKeyboard()
         }
-        val payload = existing + text
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, payload)
-        }
+    }
+
+    private fun isShowingHintTextCompat(node: AccessibilityNodeInfo): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         return try {
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            node.isShowingHintText
         } catch (_: Throwable) {
             false
         }
@@ -611,6 +736,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     private fun performBackspaceKey(): Boolean {
         val target = findFocusedEditableNode() ?: return false
+        if (isShowingHintTextCompat(target)) return true
         val current = try {
             target.text?.toString().orEmpty()
         } catch (_: Throwable) {
@@ -1152,5 +1278,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         private const val SCREENSHOT_MAX_WIDTH = 720
         private const val SCREENSHOT_JPEG_QUALITY = 70
         private const val ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE = 6
+        private const val IME_RESTORE_AFTER_EDITABLE_CLICK_MS = 400L
+        private const val MIN_WAIT_TIMEOUT_MS = 100L
+        private const val MAX_WAIT_TIMEOUT_MS = 10_000L
+        private const val WAIT_POLL_FALLBACK_MS = 250L
     }
 }

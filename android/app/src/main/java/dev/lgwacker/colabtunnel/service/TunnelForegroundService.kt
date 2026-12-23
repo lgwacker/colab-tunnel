@@ -191,7 +191,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                 TunnelIpc.MSG_DISARM_DEVICE_CONTROL -> disarmDeviceControlInternal("ipc_disarm")
                 TunnelIpc.MSG_APPROVE_TIER2 -> {
                     val requestId = msg.data?.getString(TunnelIpc.KEY_APPROVAL_REQUEST_ID).orEmpty()
-                    handleApprovalAction(requestId, approved = true)
+                    val grantSession = msg.data?.getBoolean(EXTRA_APPROVAL_GRANT_SESSION, false) ?: false
+                    handleApprovalAction(requestId, approved = true, grantSession = grantSession)
                 }
                 TunnelIpc.MSG_DENY_TIER2 -> {
                     val requestId = msg.data?.getString(TunnelIpc.KEY_APPROVAL_REQUEST_ID).orEmpty()
@@ -315,9 +316,11 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                 stopServiceIfFresh()
                 if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
             }
-            ACTION_APPROVE_TIER2, ACTION_DENY_TIER2 -> {
+            ACTION_APPROVE_TIER2, ACTION_APPROVE_TIER2_SESSION, ACTION_DENY_TIER2 -> {
                 val requestId = intent.getStringExtra(EXTRA_APPROVAL_REQUEST_ID).orEmpty()
-                handleApprovalAction(requestId, approved = action == ACTION_APPROVE_TIER2)
+                val approved = action == ACTION_APPROVE_TIER2 || action == ACTION_APPROVE_TIER2_SESSION
+                val grantSession = action == ACTION_APPROVE_TIER2_SESSION
+                handleApprovalAction(requestId, approved = approved, grantSession = grantSession)
                 stopServiceIfFresh()
                 if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
             }
@@ -1306,19 +1309,29 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             action = ACTION_APPROVE_TIER2
             putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
         }
+        val approveSessionIntent = Intent(this, TunnelForegroundService::class.java).apply {
+            action = ACTION_APPROVE_TIER2_SESSION
+            putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
+        }
         val denyIntent = Intent(this, TunnelForegroundService::class.java).apply {
             action = ACTION_DENY_TIER2
             putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
         }
         val approvePendingIntent = PendingIntent.getForegroundService(
             this,
-            notificationId * 2,
+            notificationId * 3,
             approveIntent,
+            pendingFlags,
+        )
+        val approveSessionPendingIntent = PendingIntent.getForegroundService(
+            this,
+            notificationId * 3 + 1,
+            approveSessionIntent,
             pendingFlags,
         )
         val denyPendingIntent = PendingIntent.getForegroundService(
             this,
-            notificationId * 2 + 1,
+            notificationId * 3 + 2,
             denyIntent,
             pendingFlags,
         )
@@ -1338,6 +1351,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(contentIntent)
             .addAction(0, "Permitir", approvePendingIntent)
+            .addAction(0, "Nesta sessão", approveSessionPendingIntent)
             .addAction(0, "Negar", denyPendingIntent)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
@@ -1348,10 +1362,14 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             .build()
     }
 
-    private fun handleApprovalAction(requestId: String, approved: Boolean) {
+    private fun handleApprovalAction(
+        requestId: String,
+        approved: Boolean,
+        grantSession: Boolean = false,
+    ) {
         if (requestId.isBlank()) return
         val allow = approved && DeviceControlBridge.isArmed()
-        DeviceControlBridge.resolveApproval(requestId, allow)
+        DeviceControlBridge.resolveApproval(requestId, allow, grantSession = allow && grantSession)
         cancelTier2ApprovalOnMain(requestId)
     }
 
@@ -1456,6 +1474,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         DeviceControlBridge.gate.disarm()
         DeviceControlBridge.cancelAllPendingApprovals()
         DeviceControlBridge.accessibilityService?.clearNodeCache()
+        DeviceControlBridge.accessibilityService?.restoreSoftKeyboard()
+        DeviceControlBridge.accessibilityService?.signalWaiters()
         if (writeMarker) {
             writeRuntimeMarker(armed = false, expiresElapsedMs = 0L)
         }
@@ -1617,10 +1637,13 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         const val ACTION_ARM_DEVICE_CONTROL = "dev.lgwacker.colabtunnel.action.ARM_DEVICE_CONTROL"
         const val ACTION_DISARM_DEVICE_CONTROL = "dev.lgwacker.colabtunnel.action.DISARM_DEVICE_CONTROL"
         const val ACTION_APPROVE_TIER2 = "dev.lgwacker.colabtunnel.action.APPROVE_TIER2"
+        const val ACTION_APPROVE_TIER2_SESSION =
+            "dev.lgwacker.colabtunnel.action.APPROVE_TIER2_SESSION"
         const val ACTION_DENY_TIER2 = "dev.lgwacker.colabtunnel.action.DENY_TIER2"
         const val ACTION_SYNC_DEVICE_CONTROL_PREFS =
             "dev.lgwacker.colabtunnel.action.SYNC_DEVICE_CONTROL_PREFS"
         const val EXTRA_APPROVAL_REQUEST_ID = "approval_request_id"
+        const val EXTRA_APPROVAL_GRANT_SESSION = "approval_grant_session"
         const val EXTRA_ARM_TTL_MINUTES = "arm_ttl_minutes"
         const val APPROVAL_NOTIFICATION_CHANNEL_ID = "colab_tunnel_approvals"
         const val FEEDBACK_NOTIFICATION_CHANNEL_ID = "colab_tunnel_feedback"

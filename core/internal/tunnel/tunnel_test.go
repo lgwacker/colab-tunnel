@@ -2018,6 +2018,88 @@ func TestDeviceControlBodyLimitAndHandlerErrors(t *testing.T) {
 	}
 }
 
+func TestDeviceControlBatchPassthroughAndWriteTimeout(t *testing.T) {
+	if deviceControlWriteTimeout < 90*time.Second {
+		t.Fatalf("deviceControlWriteTimeout = %v, want >= 90s", deviceControlWriteTimeout)
+	}
+
+	env := newTestEnv(t, nil)
+	type receivedReq struct {
+		method string
+		path   string
+		body   string
+	}
+	var reqMu sync.Mutex
+	var received []receivedReq
+	const (
+		batchReqBody  = `{"batch":[{"tool":"tap","x":10},{"tool":"swipe","y":20}]}`
+		batchRespBody = `{"accepted":true,"queued":2}`
+		batchStatus   = http.StatusAccepted
+	)
+	env.engine.SetDeviceControlHandler(func(_ context.Context, method, path string, body []byte) (DeviceControlResponse, error) {
+		reqMu.Lock()
+		received = append(received, receivedReq{method: method, path: path, body: string(body)})
+		reqMu.Unlock()
+		return DeviceControlResponse{
+			StatusCode:  batchStatus,
+			ContentType: "application/json",
+			Body:        []byte(batchRespBody),
+		}, nil
+	})
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	env.engine.mu.Lock()
+	server := env.engine.deviceControlServer
+	env.engine.mu.Unlock()
+	if server == nil {
+		t.Fatal("active deviceControlServer is nil after connect")
+	}
+	if server.WriteTimeout != deviceControlWriteTimeout {
+		t.Fatalf("deviceControlServer.WriteTimeout = %v, want %v", server.WriteTimeout, deviceControlWriteTimeout)
+	}
+
+	env.engine.SetDeviceControlArmed(true)
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+	client := newDeviceControlHTTPClient(t)
+
+	resp, err := client.Post("http://"+dcAddr+"/v1/batch", "application/json", strings.NewReader(batchReqBody))
+	if err != nil {
+		t.Fatalf("POST /v1/batch: %v", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /v1/batch response: %v", err)
+	}
+	if resp.StatusCode != batchStatus {
+		t.Fatalf("/v1/batch status = %d, want %d (body=%s)", resp.StatusCode, batchStatus, respBody)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("/v1/batch Content-Type = %q, want application/json", got)
+	}
+	if string(respBody) != batchRespBody {
+		t.Fatalf("/v1/batch body = %q, want %q", respBody, batchRespBody)
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]receivedReq(nil), received...)
+	reqMu.Unlock()
+	if len(gotReqs) != 1 {
+		t.Fatalf("handler received %d requests, want 1", len(gotReqs))
+	}
+	want := receivedReq{method: http.MethodPost, path: "/v1/batch", body: batchReqBody}
+	if gotReqs[0] != want {
+		t.Fatalf("handler request = %+v, want %+v", gotReqs[0], want)
+	}
+}
+
 func TestDeviceControlCustomPort(t *testing.T) {
 	const customPort = 49412
 	env := newTestEnv(t, func(env *testEnv) {

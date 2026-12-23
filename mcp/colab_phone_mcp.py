@@ -22,8 +22,9 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 49380
 PORT_ENV_VAR = "COLAB_PHONE_PORT"
 HTTP_TIMEOUT_SECONDS = 45.0
+BATCH_HTTP_TIMEOUT_SECONDS = 90.0
 SERVER_NAME = "colab-phone"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.3.2"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 MAX_BODY_SNIPPET = 300
 
@@ -53,6 +54,17 @@ ERROR_GUIDANCE: dict[str, str] = {
         "No accessibility window matched the requested window_package. Call "
         "phone_ui_tree without window_package (or phone_status) to inspect the "
         "available windows/packages, then retry with the correct package."
+    ),
+    "NODE_NOT_FOUND": (
+        "No accessibility node matched the requested selector. Call "
+        "phone_ui_tree to inspect the current screen's node ids, view_ids, "
+        "text, content descriptions, and bounds, then retry with a selector "
+        "that matches."
+    ),
+    "WAIT_TIMEOUT": (
+        "Timed out waiting for the requested screen condition. Verify the "
+        "expected text, view_id, or package with phone_ui_tree, then retry "
+        "with a larger timeout_ms if the screen is just slow to appear."
     ),
 }
 
@@ -134,9 +146,12 @@ class PhoneClient:
             except Exception:  # pragma: no cover - defensive socket cleanup
                 pass
 
-    def _connection_detail(self, exc: BaseException) -> str:
+    def _connection_detail(
+        self, exc: BaseException, timeout: float | None = None
+    ) -> str:
+        effective_timeout = self.timeout if timeout is None else float(timeout)
         if isinstance(exc, TimeoutError):
-            return f"timed out after {self.timeout:g}s"
+            return f"timed out after {effective_timeout:g}s"
         if isinstance(exc, ConnectionRefusedError):
             return "connection refused"
         detail = getattr(exc, "strerror", None) or str(exc).strip()
@@ -144,8 +159,20 @@ class PhoneClient:
             detail = type(exc).__name__
         return detail
 
+    def _apply_connection_timeout(self, timeout: float) -> None:
+        conn = self._conn
+        if conn is None:
+            return
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+
     def request(
-        self, method: str, path: str, json_body: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> HttpResponse:
         body: bytes | None = None
         headers = {
@@ -156,38 +183,64 @@ class PhoneClient:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
-        for attempt in range(2):
-            conn = self._ensure_connection()
-            try:
-                conn.request(method, path, body=body, headers=headers)
-                response = conn.getresponse()
-                data = response.read()
-                result = HttpResponse(
-                    status=response.status,
-                    reason=response.reason or "",
-                    content_type=response.getheader("Content-Type") or "",
-                    body=data,
-                )
-                if response.will_close:
-                    self.close()
-                return result
-            except _RETRYABLE_EXCEPTIONS as exc:
-                self.close()
-                if attempt == 0:
-                    continue
-                raise PhoneConnectionError(
-                    self.host,
-                    self.port,
-                    f"connection closed by peer ({type(exc).__name__})",
-                ) from exc
-            except (OSError, http.client.HTTPException) as exc:
-                self.close()
-                raise PhoneConnectionError(
-                    self.host, self.port, self._connection_detail(exc)
-                ) from exc
+        override_timeout = timeout is not None
+        effective_timeout = float(timeout) if override_timeout else self.timeout
+        original_timeout = self.timeout
+        if override_timeout:
+            self.timeout = effective_timeout
+            self._apply_connection_timeout(effective_timeout)
 
-        # Unreachable: the loop either returns or raises on attempt 1.
-        raise PhoneConnectionError(self.host, self.port, "request failed")
+        try:
+            for attempt in range(2):
+                conn = self._ensure_connection()
+                if override_timeout:
+                    # Re-apply after reconnects or connection creation.
+                    conn.timeout = effective_timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(effective_timeout)
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                    response = conn.getresponse()
+                    data = response.read()
+                    result = HttpResponse(
+                        status=response.status,
+                        reason=response.reason or "",
+                        content_type=response.getheader("Content-Type") or "",
+                        body=data,
+                    )
+                    if response.will_close:
+                        self.close()
+                    return result
+                except _RETRYABLE_EXCEPTIONS as exc:
+                    self.close()
+                    if attempt == 0:
+                        continue
+                    raise PhoneConnectionError(
+                        self.host,
+                        self.port,
+                        f"connection closed by peer ({type(exc).__name__})",
+                    ) from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    self.close()
+                    raise PhoneConnectionError(
+                        self.host,
+                        self.port,
+                        self._connection_detail(exc, effective_timeout),
+                    ) from exc
+
+            # Unreachable: the loop either returns or raises on attempt 1.
+            raise PhoneConnectionError(self.host, self.port, "request failed")
+        finally:
+            if override_timeout:
+                self.timeout = original_timeout
+                conn = self._conn
+                if conn is not None:
+                    conn.timeout = original_timeout
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.settimeout(original_timeout)
+                        except OSError:  # pragma: no cover - defensive cleanup
+                            pass
 
 
 def text_result(text: str) -> dict[str, Any]:
@@ -308,8 +361,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_click",
         "description": (
-            "Tap (or long-click) a UI element by accessibility node id, or tap "
-            "screen coordinates x/y in pixels."
+            "Tap (or long-click) a UI element by accessibility node id, by a "
+            "semantic selector (view_id, text, text_contains, content_desc, "
+            "and optional index), or tap screen coordinates x/y in pixels."
         ),
         "inputSchema": _schema(
             {
@@ -335,6 +389,37 @@ TOOLS: list[dict[str, Any]] = [
                         "Optional Android package name of the window to target."
                     ),
                 },
+                "view_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android resource-id/view id selector for the "
+                        "target node."
+                    ),
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Optional exact text selector for the target node.",
+                },
+                "text_contains": {
+                    "type": "string",
+                    "description": (
+                        "Optional substring selector matched against node text."
+                    ),
+                },
+                "content_desc": {
+                    "type": "string",
+                    "description": (
+                        "Optional content description selector for the target node."
+                    ),
+                },
+                "index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Optional zero-based index when multiple nodes match the "
+                        "selector."
+                    ),
+                },
             }
         ),
     },
@@ -342,7 +427,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "phone_type",
         "description": (
             "Type text into the focused field or the UI element identified by "
-            "id. Optionally clear the field first and submit."
+            "id or a semantic selector (view_id, target_text, text_contains, "
+            "content_desc, and optional index). Optionally clear the field "
+            "first and submit."
         ),
         "inputSchema": _schema(
             {
@@ -363,6 +450,41 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": (
                         "Optional Android package name of the window to target."
+                    ),
+                },
+                "view_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android resource-id/view id selector for the "
+                        "target field."
+                    ),
+                },
+                "target_text": {
+                    "type": "string",
+                    "description": (
+                        "Optional exact text of the target node used to locate "
+                        "the field; 'text' remains the text to type."
+                    ),
+                },
+                "text_contains": {
+                    "type": "string",
+                    "description": (
+                        "Optional substring selector matched against target node "
+                        "text to locate the field."
+                    ),
+                },
+                "content_desc": {
+                    "type": "string",
+                    "description": (
+                        "Optional content description selector for the target field."
+                    ),
+                },
+                "index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": (
+                        "Optional zero-based index when multiple nodes match the "
+                        "selector."
                     ),
                 },
             },
@@ -546,6 +668,58 @@ TOOLS: list[dict[str, Any]] = [
             }
         ),
     },
+    {
+        "name": "phone_run",
+        "description": (
+            "Run a multi-step phone automation batch in one request "
+            "(POST /v1/batch). Each step runs in order and the response includes "
+            "per-step results, completed_steps, failed_step, and optionally the "
+            "final UI tree."
+        ),
+        "inputSchema": _schema(
+            {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 25,
+                    "items": {"type": "object"},
+                    "description": (
+                        "Ordered list of 1-25 step objects. Each step requires an "
+                        "'action' string; supported actions: open_app, wait_for, "
+                        "click, type, swipe, key, media, clipboard_set, done, "
+                        "ui_tree, sleep. Steps may use semantic selector fields: "
+                        "id, view_id, text, target_text, text_contains, "
+                        "content_desc, and index (zero-based match index). Steps "
+                        "may also include window_package, timeout_ms (wait_for "
+                        "timeout in milliseconds), and ms (sleep duration in "
+                        "milliseconds)."
+                    ),
+                },
+                "window_package": {
+                    "type": "string",
+                    "description": (
+                        "Optional Android package name to target for steps that "
+                        "do not set their own window_package."
+                    ),
+                },
+                "return_ui_tree": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (default), include the final ui_tree in the "
+                        "batch response."
+                    ),
+                },
+                "stop_on_error": {
+                    "type": "boolean",
+                    "description": (
+                        "If true (default), stop the batch on the first failing "
+                        "step; if false, continue with remaining steps."
+                    ),
+                },
+            },
+            required=["steps"],
+        ),
+    },
 ]
 
 TOOL_BY_NAME: dict[str, dict[str, Any]] = {tool["name"]: tool for tool in TOOLS}
@@ -582,6 +756,32 @@ def prepare_arguments(
                 value = int(value)
             elif not isinstance(value, int):
                 return None, f"Argument '{key}' for {tool_name} must be an integer."
+        elif expected_type == "array":
+            if not isinstance(value, list):
+                return None, f"Argument '{key}' for {tool_name} must be an array."
+            min_items = spec.get("minItems")
+            if isinstance(min_items, int) and len(value) < min_items:
+                return (
+                    None,
+                    f"Argument '{key}' for {tool_name} must contain at least "
+                    f"{min_items} item(s).",
+                )
+            max_items = spec.get("maxItems")
+            if isinstance(max_items, int) and len(value) > max_items:
+                return (
+                    None,
+                    f"Argument '{key}' for {tool_name} must contain at most "
+                    f"{max_items} item(s).",
+                )
+            items_spec = spec.get("items")
+            if isinstance(items_spec, dict) and items_spec.get("type") == "object":
+                for position, item in enumerate(value):
+                    if not isinstance(item, dict):
+                        return (
+                            None,
+                            f"Argument '{key}[{position}]' for {tool_name} must "
+                            f"be an object.",
+                        )
 
         if "enum" in spec and value not in spec["enum"]:
             allowed = ", ".join(str(item) for item in spec["enum"])
@@ -631,6 +831,7 @@ class PhoneMCPServer:
             "phone_media": self._tool_media,
             "phone_clipboard": self._tool_clipboard,
             "phone_done": self._tool_done,
+            "phone_run": self._tool_run,
         }
 
     def close(self) -> None:
@@ -738,6 +939,31 @@ class PhoneMCPServer:
 
     def _tool_done(self, args: dict[str, Any]) -> dict[str, Any]:
         return self._json_tool("POST", "/v1/done", dict(args))
+
+    def _tool_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        response = self.client.request(
+            "POST",
+            "/v1/batch",
+            dict(args),
+            timeout=BATCH_HTTP_TIMEOUT_SECONDS,
+        )
+        if 200 <= response.status < 300:
+            return text_result(pretty_json(_parse_json_body(response)))
+
+        error = _error_from_http_response(response)
+        parsed: Any = None
+        if response.body and response.body.strip():
+            try:
+                parsed = json.loads(response.body.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                parsed = None
+        if isinstance(parsed, dict) and "results" in parsed:
+            result = error_result(
+                error.code, error.message, http_status=error.http_status
+            )
+            result["content"][0]["text"] += "\n\n" + pretty_json(parsed)
+            return result
+        raise error
 
     # ----- MCP tool dispatch -----
 
@@ -928,7 +1154,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="colab_phone_mcp.py",
         description=(
             "MCP stdio server for the Colab Tunnel phone HTTP API. Use --cli "
-            "TOOL [JSON_ARGS] for direct terminal debugging."
+            "TOOL [JSON_ARGS] for direct terminal debugging, or the 'run' "
+            "subcommand to execute a phone_run batch from JSON."
         ),
     )
     parser.add_argument(
@@ -949,6 +1176,41 @@ def build_parser() -> argparse.ArgumentParser:
             "Direct CLI mode: --cli <tool_name> [json_args]. Prints the MCP "
             "tool result as JSON and exits non-zero on isError."
         ),
+    )
+    subparsers = parser.add_subparsers(dest="command")
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Execute a phone_run batch from JSON and print the MCP result.",
+        description=(
+            "Execute a phone_run batch (POST /v1/batch). Accepts a JSON array "
+            "of step objects or an object containing 'steps'; reads JSON from "
+            "stdin when --steps-json is omitted."
+        ),
+    )
+    run_parser.add_argument(
+        "--steps-json",
+        default=None,
+        metavar="JSON",
+        help=(
+            "JSON array of step objects or object with 'steps' (defaults to "
+            "reading from stdin)."
+        ),
+    )
+    run_parser.add_argument(
+        "--window-package",
+        default=None,
+        metavar="PKG",
+        help="Override or add window_package for the batch.",
+    )
+    run_parser.add_argument(
+        "--no-ui-tree",
+        action="store_true",
+        help="Set return_ui_tree=false to omit the final UI tree.",
+    )
+    run_parser.add_argument(
+        "--continue-on-error",
+        action="store_true",
+        help="Set stop_on_error=false to continue after a failing step.",
     )
     return parser
 
@@ -975,6 +1237,49 @@ def run_cli(server: PhoneMCPServer, cli_args: list[str]) -> int:
     return 1 if result.get("isError") else 0
 
 
+def run_batch_cli(
+    server: PhoneMCPServer,
+    steps_json: str | None = None,
+    window_package: str | None = None,
+    no_ui_tree: bool = False,
+    continue_on_error: bool = False,
+) -> int:
+    raw_json = steps_json if steps_json is not None else sys.stdin.read()
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        print(f"error: invalid JSON for run steps: {exc.msg}", file=sys.stderr)
+        return 2
+
+    if isinstance(parsed, list):
+        payload: dict[str, Any] = {"steps": parsed}
+    elif isinstance(parsed, dict):
+        if "steps" not in parsed:
+            print(
+                "error: run JSON object must contain a 'steps' array.",
+                file=sys.stderr,
+            )
+            return 2
+        payload = dict(parsed)
+    else:
+        print(
+            "error: run JSON must be an array of steps or an object with 'steps'.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if window_package is not None:
+        payload["window_package"] = window_package
+    if no_ui_tree:
+        payload["return_ui_tree"] = False
+    if continue_on_error:
+        payload["stop_on_error"] = False
+
+    result = server.call_tool("phone_run", payload)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result.get("isError") else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -987,6 +1292,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cli is not None:
             return run_cli(server, args.cli)
+        if args.command == "run":
+            return run_batch_cli(
+                server,
+                steps_json=args.steps_json,
+                window_package=args.window_package,
+                no_ui_tree=args.no_ui_tree,
+                continue_on_error=args.continue_on_error,
+            )
         try:
             if hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(encoding="utf-8", newline="\n")

@@ -56,6 +56,7 @@ const (
 	minMemTrimInterval                = 30 * time.Second
 	relayBufSize                      = 32 * 1024
 	deviceControlMaxBodyBytes         = 256 * 1024
+	deviceControlWriteTimeout         = 120 * time.Second
 )
 
 // defaultConflictRetryDelays is the production progression for automatic
@@ -1144,7 +1145,7 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 		Handler:           http.HandlerFunc(e.handleDeviceControlHTTP),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       40 * time.Second,
-		WriteTimeout:      45 * time.Second,
+		WriteTimeout:      deviceControlWriteTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 	deviceControlDone := make(chan struct{})

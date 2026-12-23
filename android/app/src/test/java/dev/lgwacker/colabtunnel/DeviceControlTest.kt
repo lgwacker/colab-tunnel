@@ -156,7 +156,7 @@ class DeviceControlTest {
     // --- DeviceControlGate: endpoint classification -------------------------
 
     @Test
-    fun `classifyEndpoint maps all 13 endpoints to the expected tiers`() {
+    fun `classifyEndpoint maps all 14 endpoints to the expected tiers`() {
         val gate = DeviceControlGate { 0L }
 
         val tier0 = listOf(
@@ -177,6 +177,7 @@ class DeviceControlTest {
             "/v1/open-app",
             "/v1/media",
             "/v1/done",
+            "/v1/batch",
         )
         for (path in tier1) {
             assertEquals("POST $path must be Tier 1", DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", path))
@@ -187,8 +188,10 @@ class DeviceControlTest {
             assertEquals("POST $path must be Tier 2", DeviceControlTier.TIER_2_SENSITIVE, gate.classifyEndpoint("POST", path))
         }
 
-        assertEquals(13, tier0.size + tier1.size + tier2.size)
+        assertEquals(14, tier0.size + tier1.size + tier2.size)
         assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", "/v1/done"))
+        assertEquals(DeviceControlTier.TIER_1_ACTION, gate.classifyEndpoint("POST", "/v1/batch"))
+        assertNull(gate.classifyEndpoint("GET", "/v1/batch"))
     }
 
     @Test

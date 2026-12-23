@@ -42,11 +42,13 @@ class DeviceControlGate(
     private var ttlSeconds: Int = 0
     private var requireConfirmTier2: Boolean = true
     private var disarmOnLock: Boolean = true
+    private val tier2SessionGrants = HashSet<String>()
 
     fun arm(ttlSeconds: Int, requireConfirmTier2: Boolean, disarmOnLock: Boolean): ArmedSessionState =
         synchronized(lock) {
             val clampedTtl = ttlSeconds.coerceIn(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
             val now = elapsedRealtimeMs()
+            tier2SessionGrants.clear()
             armed = true
             this.ttlSeconds = clampedTtl
             armedUntilElapsedMs = now + clampedTtl * 1000L
@@ -59,7 +61,42 @@ class DeviceControlGate(
         armed = false
         armedUntilElapsedMs = 0L
         ttlSeconds = 0
+        tier2SessionGrants.clear()
         snapshotLocked(elapsedRealtimeMs())
+    }
+
+    fun grantTier2ForSession(packageName: String, action: String) {
+        val normalizedPackage = packageName.trim().lowercase(Locale.US)
+        val normalizedAction = action.trim().lowercase(Locale.US)
+        if (normalizedPackage.isEmpty() || normalizedAction.isEmpty()) return
+        synchronized(lock) {
+            expireIfNeededLocked(elapsedRealtimeMs())
+            if (!armed) return
+            tier2SessionGrants.add("$normalizedPackage:$normalizedAction")
+        }
+    }
+
+    fun isTier2GrantedForSession(packageName: String, action: String): Boolean {
+        val normalizedPackage = packageName.trim().lowercase(Locale.US)
+        val normalizedAction = action.trim().lowercase(Locale.US)
+        if (normalizedPackage.isEmpty() || normalizedAction.isEmpty()) return false
+        return synchronized(lock) {
+            expireIfNeededLocked(elapsedRealtimeMs())
+            if (!armed) {
+                false
+            } else {
+                "$normalizedPackage:$normalizedAction" in tier2SessionGrants
+            }
+        }
+    }
+
+    fun listTier2SessionGrants(): List<String> = synchronized(lock) {
+        expireIfNeededLocked(elapsedRealtimeMs())
+        if (!armed) {
+            emptyList()
+        } else {
+            tier2SessionGrants.sorted()
+        }
     }
 
     fun isArmed(): Boolean = synchronized(lock) {
@@ -115,7 +152,8 @@ class DeviceControlGate(
                 "/v1/key",
                 "/v1/open-app",
                 "/v1/media",
-                "/v1/done" -> DeviceControlTier.TIER_1_ACTION
+                "/v1/done",
+                "/v1/batch" -> DeviceControlTier.TIER_1_ACTION
                 "/v1/type",
                 "/v1/clipboard" -> DeviceControlTier.TIER_2_SENSITIVE
                 else -> null
@@ -294,6 +332,7 @@ class DeviceControlGate(
             armed = false
             armedUntilElapsedMs = 0L
             ttlSeconds = 0
+            tier2SessionGrants.clear()
         }
     }
 

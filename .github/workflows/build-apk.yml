@@ -46,7 +46,6 @@ jobs:
 
   build-android:
     name: Build Android APK
-    needs: test-go
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -98,6 +97,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@v5
         with:
           go-version-file: core/go.mod
@@ -115,12 +115,24 @@ jobs:
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          GOMOBILE_BIN="$(go env GOPATH)/bin"
+          echo "GOMOBILE_BIN=${GOMOBILE_BIN}" >> "$GITHUB_ENV"
+          echo "${GOMOBILE_BIN}" >> "$GITHUB_PATH"
+
+      - name: Cache gomobile and gobind
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GOMOBILE_BIN }}
+          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-v1
 
       - name: Install gomobile and gobind
         run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
+          if ! command -v gomobile >/dev/null 2>&1 || ! command -v gobind >/dev/null 2>&1; then
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            go install golang.org/x/mobile/cmd/gobind@latest
+          else
+            echo "gomobile and gobind are already available; skipping go install."
+          fi
 
       - name: Build gomobile AAR
         working-directory: core
@@ -141,11 +153,245 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Run Android unit tests and assemble debug APK
-        run: gradle -p android testDebugUnitTest assembleDebug
+      - name: Run Layer 1 unit tests and assemble debug APK
+        id: layer1
+        run: |
+          set -euo pipefail
+          mkdir -p layer1-artifacts/local-s23-snapshots layer1-artifacts/reports/unit
+          gradle -p android testDebugUnitTest assembleDebug \
+            -DvisualSnapshotDir="$PWD/layer1-artifacts/local-s23-snapshots"
+
+      - name: Verify Layer 1 snapshots and generate report
+        if: always()
+        env:
+          LAYER1_OUTCOME: ${{ steps.layer1.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p layer1-artifacts/local-s23-snapshots layer1-artifacts/reports/unit
+          if [ -d android/app/build/test-results/testDebugUnitTest ]; then
+            find android/app/build/test-results/testDebugUnitTest \
+              -maxdepth 1 -type f -name '*.xml' \
+              -exec cp -f {} layer1-artifacts/reports/unit/ \;
+          fi
+
+          set +e
+          python3 - "$PWD/layer1-artifacts" "$LAYER1_OUTCOME" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          artifacts = Path(sys.argv[1])
+          gradle_outcome = sys.argv[2]
+
+          EXPECTED_SNAPSHOTS = [
+              "01-onboarding.png",
+              "02-dashboard-connected.png",
+              "03-dashboard-standby.png",
+              "04-settings-sheet.png",
+              "05-dashboard-device-control-armed.png",
+              "06-device-control-onboarding.png",
+              "07-device-control-security-audit.png",
+              "08-device-control-security-controls.png",
+          ]
+
+
+          def local_name(tag):
+              return tag.rsplit("}", 1)[-1]
+
+
+          def collect_junit(directory):
+              data = {
+                  "files": 0,
+                  "tests": 0,
+                  "failures": 0,
+                  "errors": 0,
+                  "skipped": 0,
+                  "failed_cases": [],
+                  "parse_errors": [],
+              }
+              if not directory.is_dir():
+                  return data
+              for xml_file in sorted(directory.glob("*.xml")):
+                  data["files"] += 1
+                  try:
+                      root = ET.parse(xml_file).getroot()
+                  except (ET.ParseError, OSError) as exc:
+                      data["parse_errors"].append(f"{xml_file.name}: {exc}")
+                      continue
+                  for suite in root.iter():
+                      if local_name(suite.tag) != "testsuite":
+                          continue
+                      for key in ("tests", "failures", "errors", "skipped"):
+                          try:
+                              data[key] += int(suite.attrib.get(key, "0") or "0")
+                          except ValueError:
+                              pass
+                  for case in root.iter():
+                      if local_name(case.tag) != "testcase":
+                          continue
+                      if any(local_name(child.tag) in ("failure", "error") for child in list(case)):
+                          classname = case.attrib.get("classname", "")
+                          name = case.attrib.get("name", "")
+                          data["failed_cases"].append(f"{classname}.{name}" if classname else name)
+              return data
+
+
+          unit = collect_junit(artifacts / "reports" / "unit")
+          snapshot_dir = artifacts / "local-s23-snapshots"
+          missing = [
+              name
+              for name in EXPECTED_SNAPSHOTS
+              if not (snapshot_dir / name).is_file() or (snapshot_dir / name).stat().st_size == 0
+          ]
+
+          lines = [
+              "# Android Layer 1 Report (Robolectric + S23 Snapshots)",
+              "",
+              f"- **Gradle outcome:** {gradle_outcome or 'unknown'}",
+              f"- **JUnit XML files:** {unit['files']}",
+              f"- **Tests:** {unit['tests']}",
+              f"- **Failures:** {unit['failures']}",
+              f"- **Errors:** {unit['errors']}",
+              f"- **Skipped:** {unit['skipped']}",
+              f"- **Expected S23 snapshots:** {len(EXPECTED_SNAPSHOTS) - len(missing)}/{len(EXPECTED_SNAPSHOTS)} present",
+              "",
+              "## Unit Test Notes",
+              "",
+          ]
+          if unit["files"] == 0:
+              lines.append("- No JUnit XML reports found in `reports/unit/`.")
+          for err in unit["parse_errors"]:
+              lines.append(f"- Failed to parse `{err}`")
+          for case in unit["failed_cases"]:
+              lines.append(f"- Failed test: `{case}`")
+          if unit["files"] > 0 and not unit["parse_errors"] and not unit["failed_cases"]:
+              lines.append("- All reported unit tests passed.")
+          lines.append("")
+          lines.append("## Local S23 Snapshots")
+          lines.append("")
+          if missing:
+              lines.append("Missing or empty expected snapshots: " + ", ".join(f"`{name}`" for name in missing))
+              lines.append("")
+          for name in EXPECTED_SNAPSHOTS:
+              stem = Path(name).stem
+              lines.append(f"![{stem}](local-s23-snapshots/{name})")
+              lines.append("")
+
+          report_path = artifacts / "layer1-report.md"
+          report_path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+
+          if gradle_outcome != "success":
+              print(
+                  f"Layer 1 Gradle step did not succeed (outcome: {gradle_outcome or 'unknown'}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if missing:
+              print(
+                  "Layer 1 completed but expected S23 snapshots are missing or empty: "
+                  + ", ".join(missing),
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          verification_status=$?
+          set -e
+
+          if [ -f layer1-artifacts/layer1-report.md ]; then
+            cat layer1-artifacts/layer1-report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "_Layer 1 report (layer1-artifacts/layer1-report.md) was not produced._" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$verification_status" -ne 0 ]; then
+            echo "::error::Layer 1 verification failed (Gradle outcome: ${LAYER1_OUTCOME}). See layer1-artifacts/layer1-report.md."
+            exit 1
+          fi
+
+      - name: Upload Android Layer 1 snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-layer1-snapshots
+          path: layer1-artifacts/
+          retention-days: 7
+
+      - name: Publish Layer 1 visual report to PR
+        if: always() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set +e
+          set -uo pipefail
+          if [ ! -f layer1-artifacts/layer1-report.md ]; then
+            echo "layer1-artifacts/layer1-report.md not found; skipping PR Layer 1 report publication."
+            exit 0
+          fi
+
+          cd layer1-artifacts
+          ATTACH_ARGS=()
+          if [ -d local-s23-snapshots ]; then
+            while IFS= read -r -d '' file; do
+              rel="${file#./}"
+              if [ -s "$rel" ]; then
+                ATTACH_ARGS+=(--attach "$rel")
+              fi
+            done < <(find local-s23-snapshots -maxdepth 1 -type f -name '*.png' -print0 | sort -z)
+          fi
+          echo "Collected ${#ATTACH_ARGS[@]} attach argument(s) from local-s23-snapshots/."
+
+          if ! gh extension install github/gh-pr-artifact; then
+            echo "::warning::gh extension install github/gh-pr-artifact failed; will attempt publish anyway."
+          fi
+
+          PUBLISH_OUTPUT="$(mktemp)"
+          gh pr-artifact publish "$PR_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "android-layer1-s23" \
+            --body-file layer1-report.md \
+            "${ATTACH_ARGS[@]}" 2>&1 | tee "$PUBLISH_OUTPUT"
+          PUBLISH_STATUS="${PIPESTATUS[0]}"
+          echo "gh-pr-artifact publish exit code: ${PUBLISH_STATUS}"
+          if [ "${PUBLISH_STATUS}" -eq 0 ]; then
+            echo "gh-pr-artifact publish succeeded."
+            exit 0
+          fi
+
+          echo "::warning::gh-pr-artifact publish failed with exit code ${PUBLISH_STATUS}; falling back to PR comment."
+          RUN_URL="${SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+          {
+            echo "## Android Layer 1 S23 Visual Report"
+            echo
+            echo "- Workflow run: ${RUN_URL}"
+            echo "- Artifact: \`android-layer1-snapshots\` (download from the workflow run page above)"
+            echo
+            echo "---"
+            echo
+            sed -E 's/^!\[([^]]*)\]\(([^)]*)\)$/- `\2`/' layer1-report.md
+          } > fallback-comment.md
+
+          if ! gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --edit-last --create-if-none --body-file fallback-comment.md; then
+            echo "::warning::gh pr comment --edit-last --create-if-none failed; retrying without edit flags."
+            if ! gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file fallback-comment.md; then
+              echo "::warning::Unable to publish fallback PR comment for android-layer1-snapshots."
+            fi
+          fi
+          exit 0
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: colabtunnel-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
       - name: Probe release signing secrets
         id: signing
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
         run: |
@@ -156,7 +402,7 @@ jobs:
           fi
 
       - name: Assemble signed release APK
-        if: steps.signing.outputs.enabled == 'true'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true'
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
@@ -188,18 +434,11 @@ jobs:
           ls -l release-assets
 
       - name: Remove decoded release keystore
-        if: ${{ always() && steps.signing.outputs.enabled == 'true' }}
+        if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true' }}
         run: rm -f "${{ runner.temp }}/release.keystore"
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: colabtunnel-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
       - name: Upload release APK
-        if: steps.signing.outputs.enabled == 'true'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: colabtunnel-release-apk
@@ -240,7 +479,6 @@ jobs:
 
   emulator-e2e:
     name: Android Emulator E2E
-    needs: test-go
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -266,6 +504,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Go
+        id: go
         uses: actions/setup-go@v5
         with:
           go-version-file: core/go.mod
@@ -283,12 +522,24 @@ jobs:
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${ANDROID_SDK}/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          GOMOBILE_BIN="$(go env GOPATH)/bin"
+          echo "GOMOBILE_BIN=${GOMOBILE_BIN}" >> "$GITHUB_ENV"
+          echo "${GOMOBILE_BIN}" >> "$GITHUB_PATH"
+
+      - name: Cache gomobile and gobind
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GOMOBILE_BIN }}
+          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-v1
 
       - name: Install gomobile and gobind
         run: |
-          go install golang.org/x/mobile/cmd/gomobile@latest
-          go install golang.org/x/mobile/cmd/gobind@latest
+          if ! command -v gomobile >/dev/null 2>&1 || ! command -v gobind >/dev/null 2>&1; then
+            go install golang.org/x/mobile/cmd/gomobile@latest
+            go install golang.org/x/mobile/cmd/gobind@latest
+          else
+            echo "gomobile and gobind are already available; skipping go install."
+          fi
 
       - name: Build fast x86_64 gomobile AAR
         working-directory: core
@@ -309,6 +560,12 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Cache Android system image
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_HOME }}/system-images
+          key: ${{ runner.os }}-android-sysimg-37.0-google_apis-x86_64-v1
+
       - name: Run Android emulator E2E
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -318,7 +575,7 @@ jobs:
           profile: pixel_6
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -camera-back none
           disable-animations: true
-          script: ./scripts/ci/run-emulator-e2e.sh
+          script: SKIP_UNIT_TESTS=1 ./scripts/ci/run-emulator-e2e.sh
 
       - name: Upload Android E2E evidence
         if: always()

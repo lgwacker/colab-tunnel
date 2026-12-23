@@ -7,8 +7,24 @@
 # Evidence (screenshots, screen recording, logcat, JUnit XML and visual-report.md)
 # is always collected from an EXIT trap, while the real non-zero exit status of
 # Layer 1 / Layer 2 failures (or missing expected evidence) is preserved.
+#
+# Set SKIP_UNIT_TESTS=1 (or pass --skip-unit-tests) to run Layer 2 only (used by
+# the CI emulator job, where Layer 1 runs in the Build Android APK job).
 
 set -euo pipefail
+
+SKIP_UNIT_TESTS="${SKIP_UNIT_TESTS:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --skip-unit-tests)
+      SKIP_UNIT_TESTS=1
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 ARTIFACTS_DIR="$PWD/e2e-artifacts"
 SNAPSHOT_DIR="$ARTIFACTS_DIR/local-s23-snapshots"
@@ -62,7 +78,7 @@ collect_evidence() {
   trap - EXIT
   set +e
 
-  echo "Collecting E2E evidence (script exit: ${exit_code}, unit exit: ${UNIT_EXIT}, e2e exit: ${E2E_EXIT})..."
+  echo "Collecting E2E evidence (script exit: ${exit_code}, unit exit: ${UNIT_EXIT}, e2e exit: ${E2E_EXIT}, skip unit tests: ${SKIP_UNIT_TESTS})..."
 
   # Stop screen recording cleanly so the MP4 moov atom is finalized before pull.
   if [[ -n "$SCREENRECORD_PID" ]]; then
@@ -115,9 +131,9 @@ collect_evidence() {
     "$android_build_dir/outputs/androidTest-results/connected/debug" \
     "$android_build_dir/outputs/androidTest-results/connected"
 
-  # Layer 2 must produce at least 3 test-generated screenshots when both layers passed.
+  # Layer 2 must produce at least 3 test-generated screenshots for a PASS verdict.
   local evidence_ok=true
-  if [[ "$UNIT_EXIT" -eq 0 && "$E2E_EXIT" -eq 0 ]]; then
+  if [[ "$E2E_EXIT" -eq 0 && ( "$SKIP_UNIT_TESTS" == "1" || "$UNIT_EXIT" -eq 0 ) ]]; then
     local test_screenshot_count
     test_screenshot_count="$(find "$EMULATOR_DIR" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' \) ! -name 'final-screen.png' | wc -l | tr -d ' ')"
     if [[ "${test_screenshot_count:-0}" -lt 3 ]]; then
@@ -127,13 +143,13 @@ collect_evidence() {
   fi
 
   local verdict="FAIL"
-  if [[ "$exit_code" -eq 0 && "$UNIT_EXIT" -eq 0 && "$E2E_EXIT" -eq 0 && "$evidence_ok" == "true" ]]; then
+  if [[ "$exit_code" -eq 0 && "$E2E_EXIT" -eq 0 && "$evidence_ok" == "true" && ( "$SKIP_UNIT_TESTS" == "1" || "$UNIT_EXIT" -eq 0 ) ]]; then
     verdict="PASS"
   fi
 
   local report_ok=true
   if ! python3 - "$ARTIFACTS_DIR" "$verdict" "$exit_code" "$UNIT_EXIT" "$E2E_EXIT" \
-      "$DEVICE_MODEL" "$DEVICE_RELEASE" "$DEVICE_API" "$DEVICE_ABI" "$DEVICE_WM_SIZE" <<'PY'
+      "$DEVICE_MODEL" "$DEVICE_RELEASE" "$DEVICE_API" "$DEVICE_ABI" "$DEVICE_WM_SIZE" "$SKIP_UNIT_TESTS" <<'PY'
 import os
 import sys
 import urllib.parse
@@ -146,6 +162,7 @@ script_exit = sys.argv[3]
 unit_exit = sys.argv[4]
 e2e_exit = sys.argv[5]
 device_model, device_release, device_api, device_abi, device_wm_size = sys.argv[6:11]
+skip_unit_tests = sys.argv[11] == "1"
 
 EXPECTED_SNAPSHOTS = [
     "01-onboarding.png",
@@ -223,11 +240,17 @@ def md_image(path):
     return f"![{md_escape(path.stem)}]({url})"
 
 
+layer1_summary = (
+    "- **Layer 1 (`testDebugUnitTest` + S23 snapshots):** skipped (SKIP_UNIT_TESTS=1; executed in Build Android APK)"
+    if skip_unit_tests
+    else f"- **Layer 1 (`testDebugUnitTest` + S23 snapshots) exit code:** {unit_exit}"
+)
+
 lines = [
     "# Android E2E Visual Report",
     "",
     f"- **Verdict:** {verdict}",
-    f"- **Layer 1 (`testDebugUnitTest` + S23 snapshots) exit code:** {unit_exit}",
+    layer1_summary,
     f"- **Layer 2 (`connectedDebugAndroidTest`) exit code:** {e2e_exit}",
     f"- **Script exit code:** {script_exit}",
     (
@@ -245,7 +268,9 @@ for label, data in (
     ("Unit (`testDebugUnitTest`)", unit),
     ("Instrumented E2E (`connectedDebugAndroidTest`)", connected),
 ):
-    if data["files"] > 0:
+    if skip_unit_tests and label.startswith("Unit"):
+        lines.append(f"| {label} | skipped | skipped | skipped | skipped | 0 |")
+    elif data["files"] > 0:
         lines.append(
             f"| {label} | {data['tests']} | {data['failures']} | {data['errors']} | "
             f"{data['skipped']} | {data['files']} |"
@@ -256,6 +281,8 @@ lines.append("")
 
 test_notes = []
 for label, data in (("Unit", unit), ("Instrumented E2E", connected)):
+    if skip_unit_tests and label == "Unit":
+        continue
     if data["files"] == 0:
         test_notes.append(f"- {label}: no JUnit XML reports found (counts unavailable).")
     for err in data["parse_errors"]:
@@ -270,14 +297,17 @@ lines.append("## Local S23 Snapshots")
 lines.append("")
 local_names = {p.name for p in local_pngs}
 missing_local = [name for name in EXPECTED_SNAPSHOTS if name not in local_names]
-if missing_local:
+if skip_unit_tests:
+    lines.append("skipped (SKIP_UNIT_TESTS=1; executed in Build Android APK — see `android-layer1-snapshots` artifact and `android-layer1-s23` PR report).")
+    lines.append("")
+elif missing_local:
     lines.append("Missing expected snapshots: " + ", ".join(f"`{name}`" for name in missing_local))
     lines.append("")
 if local_pngs:
     for png in local_pngs:
         lines.append(md_image(png))
         lines.append("")
-else:
+elif not skip_unit_tests:
     lines.append("_No local S23 snapshots were generated._")
     lines.append("")
 
@@ -352,33 +382,37 @@ rm -rf "$SNAPSHOT_DIR" "$EMULATOR_DIR" "$REPORTS_DIR"
 rm -f "$REPORT_MD"
 mkdir -p "$SNAPSHOT_DIR" "$EMULATOR_DIR" "$REPORTS_DIR"
 
-# 2. Layer 1: unit tests + S23 visual snapshots.
-echo "Running Layer 1: gradle -p android testDebugUnitTest -DvisualSnapshotDir=${SNAPSHOT_DIR}"
-if gradle -p android testDebugUnitTest -DvisualSnapshotDir="$SNAPSHOT_DIR"; then
-  UNIT_EXIT=0
+# 2. Layer 1: unit tests + S23 visual snapshots (unless skipped for Layer 2-only CI).
+if [[ "$SKIP_UNIT_TESTS" == "1" ]]; then
+  echo "Skipping Layer 1 (SKIP_UNIT_TESTS=1); unit tests and local S23 snapshots run in the Build Android APK job."
 else
-  UNIT_EXIT=$?
-  echo "::error::Layer 1 (testDebugUnitTest) failed with exit code ${UNIT_EXIT}." >&2
-fi
+  echo "Running Layer 1: gradle -p android testDebugUnitTest -DvisualSnapshotDir=${SNAPSHOT_DIR}"
+  if gradle -p android testDebugUnitTest -DvisualSnapshotDir="$SNAPSHOT_DIR"; then
+    UNIT_EXIT=0
+  else
+    UNIT_EXIT=$?
+    echo "::error::Layer 1 (testDebugUnitTest) failed with exit code ${UNIT_EXIT}." >&2
+  fi
 
-# Verify all expected S23 snapshots exist and are non-empty.
-if [[ "$UNIT_EXIT" -eq 0 ]]; then
-  png_count="$(find "$SNAPSHOT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l | tr -d ' ')"
-  missing_snapshots=0
-  for snapshot in "${EXPECTED_SNAPSHOTS[@]}"; do
-    if [[ ! -s "$SNAPSHOT_DIR/$snapshot" ]]; then
-      echo "::error::Expected S23 snapshot missing or empty: ${snapshot}" >&2
-      missing_snapshots=$((missing_snapshots + 1))
+  # Verify all expected S23 snapshots exist and are non-empty.
+  if [[ "$UNIT_EXIT" -eq 0 ]]; then
+    png_count="$(find "$SNAPSHOT_DIR" -maxdepth 1 -type f -name '*.png' | wc -l | tr -d ' ')"
+    missing_snapshots=0
+    for snapshot in "${EXPECTED_SNAPSHOTS[@]}"; do
+      if [[ ! -s "$SNAPSHOT_DIR/$snapshot" ]]; then
+        echo "::error::Expected S23 snapshot missing or empty: ${snapshot}" >&2
+        missing_snapshots=$((missing_snapshots + 1))
+      fi
+    done
+    if [[ "${png_count:-0}" -lt "${#EXPECTED_SNAPSHOTS[@]}" || "$missing_snapshots" -gt 0 ]]; then
+      echo "::error::Layer 1 visual snapshots incomplete: ${png_count:-0} PNG(s) in ${SNAPSHOT_DIR}, ${missing_snapshots} expected snapshot(s) missing or empty (expected at least ${#EXPECTED_SNAPSHOTS[@]})." >&2
+      UNIT_EXIT=1
     fi
-  done
-  if [[ "${png_count:-0}" -lt "${#EXPECTED_SNAPSHOTS[@]}" || "$missing_snapshots" -gt 0 ]]; then
-    echo "::error::Layer 1 visual snapshots incomplete: ${png_count:-0} PNG(s) in ${SNAPSHOT_DIR}, ${missing_snapshots} expected snapshot(s) missing or empty (expected at least ${#EXPECTED_SNAPSHOTS[@]})." >&2
-    UNIT_EXIT=1
   fi
 fi
 
-# 3. Emulator preparation and Layer 2 (only when Layer 1 passed).
-if [[ "$UNIT_EXIT" -eq 0 ]]; then
+# 3. Emulator preparation and Layer 2 (only when Layer 1 passed or was skipped).
+if [[ "$SKIP_UNIT_TESTS" == "1" || "$UNIT_EXIT" -eq 0 ]]; then
   echo "Preparing Android emulator for Layer 2..."
   device_ready=true
   if ! adb wait-for-device; then
