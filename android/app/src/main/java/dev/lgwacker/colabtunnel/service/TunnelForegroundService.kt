@@ -1,7 +1,6 @@
 package dev.lgwacker.colabtunnel.service
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,10 +16,14 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.PowerManager
+import android.os.RemoteException
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -29,32 +32,37 @@ import dev.lgwacker.colabtunnel.MainActivity
 import dev.lgwacker.colabtunnel.R
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
-import dev.lgwacker.colabtunnel.model.TunnelPorts
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.mobile.Engine
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.mobile.StatusListener
+import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.Vault
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground service hosting the Go tunnel [Engine].
+ * Foreground service hosting the Go tunnel [Engine] in the `:tunnel` process.
  *
  * All blocking gomobile calls run on a dedicated single-threaded executor, never on
- * the main thread. The wake lock is acquired only while CONNECTING/CONNECTED and
- * released immediately otherwise.
+ * the main thread. The UI process observes state exclusively through [Messenger]
+ * IPC ([TunnelIpc]); all state is instance-local to this service.
+ *
+ * The wake lock is held only while [TunnelIpc.shouldHoldWakeLock] is true
+ * (CONNECTING, or CONNECTED with the screen off) with a re-armed 30-minute timeout,
+ * and released immediately otherwise.
  */
 class TunnelForegroundService : Service() {
 
     private lateinit var vault: Vault
+    private lateinit var appPrefs: AppPrefs
 
     private val engineExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "colab-tunnel-engine").apply { isDaemon = false }
@@ -63,6 +71,27 @@ class TunnelForegroundService : Service() {
     private val stopGeneration = AtomicInteger(0)
     private val wakeLockGuard = Any()
     private val networkStateGuard = Any()
+    private val notifGuard = Any()
+
+    // Instance-local state (never shared statically across processes).
+    private val statusFlow: MutableStateFlow<TunnelStatus> = MutableStateFlow(TunnelStatus())
+    private val quotasFlow: MutableStateFlow<QuotasUiState> = MutableStateFlow(QuotasUiState())
+    private val isRunningFlow: MutableStateFlow<Boolean> = MutableStateFlow(false)
+
+    @Volatile
+    private var lastStatusJson: String = ""
+
+    @Volatile
+    private var quotasJson: String = ""
+
+    @Volatile
+    private var lastNotifKey: String? = null
+
+    @Volatile
+    private var uiObserverAttached: Boolean = false
+
+    // Main-thread confined set of registered UI clients.
+    private val clients = LinkedHashSet<Messenger>()
 
     private var hasObservedInitialNetwork: Boolean = false
     private var activeNetworkHandle: Long = NO_NETWORK_HANDLE
@@ -95,10 +124,29 @@ class TunnelForegroundService : Service() {
     @Volatile
     private var foregroundStarted = false
 
+    private val serviceMessenger: Messenger by lazy { Messenger(ServiceMessageHandler()) }
+
+    private inner class ServiceMessageHandler : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            if (destroyed) return
+            when (msg.what) {
+                TunnelIpc.MSG_REGISTER_CLIENT -> handleRegisterClient(msg.replyTo)
+                TunnelIpc.MSG_UNREGISTER_CLIENT -> handleUnregisterClient(msg.replyTo)
+                TunnelIpc.MSG_REQUEST_REFRESH_QUOTAS -> submitRefreshQuotas()
+                TunnelIpc.MSG_SYNC_SCREEN_STATE -> submitSyncScreenState()
+                TunnelIpc.MSG_STOP_SERVICE -> {
+                    appPrefs.setExplicitlyStopped(true)
+                    submitStop()
+                }
+                else -> super.handleMessage(msg)
+            }
+        }
+    }
+
     private val statusListener = object : StatusListener {
         override fun onStatusChanged(statusJSON: String) {
             if (destroyed) return
-            applyStatus(TunnelStatus.fromJson(statusJSON))
+            applyStatus(TunnelStatus.fromJson(statusJSON), statusJSON)
         }
     }
 
@@ -114,14 +162,17 @@ class TunnelForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         vault = Vault(applicationContext)
+        appPrefs = AppPrefs(applicationContext)
         createNotificationChannel()
 
         val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
         lock.setReferenceCounted(false)
         wakeLock = lock
 
-        statusFlow.value = TunnelStatus(state = TunnelState.STANDBY, detail = "Iniciando serviço...")
-        _isRunningFlow.value = true
+        val initial = TunnelStatus(state = TunnelState.STANDBY, detail = "Iniciando serviço...")
+        statusFlow.value = initial
+        lastStatusJson = statusToJson(initial)
+        isRunningFlow.value = true
 
         registerNetworkCallback()
         registerScreenReceiver()
@@ -129,12 +180,33 @@ class TunnelForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (destroyed) return START_NOT_STICKY
+        if (intent == null) {
+            // Reinício automático pelo sistema após kill (START_STICKY sem intent).
+            if (!vault.hasConfig() || appPrefs.isExplicitlyStopped()) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            if (!ensureForeground(statusFlow.value)) return START_NOT_STICKY
+            submitStartStandby()
+            return START_STICKY
+        }
         if (!ensureForeground(statusFlow.value)) return START_NOT_STICKY
-        when (val action = intent?.action) {
-            ACTION_STOP -> submitStop()
-            ACTION_REFRESH_QUOTAS -> submitRefreshQuotas()
-            ACTION_SYNC_SCREEN_STATE -> submitSyncScreenState()
-            ACTION_START_STANDBY, ACTION_WAKE, ACTION_SLEEP, ACTION_RECONNECT, ACTION_RELOAD_CONFIG, null, "" -> {
+        return when (val action = intent.action) {
+            ACTION_STOP -> {
+                appPrefs.setExplicitlyStopped(true)
+                submitStop()
+                START_NOT_STICKY
+            }
+            ACTION_SLEEP, ACTION_REFRESH_QUOTAS, ACTION_SYNC_SCREEN_STATE -> {
+                when (action) {
+                    ACTION_SLEEP -> submitSleep()
+                    ACTION_REFRESH_QUOTAS -> submitRefreshQuotas()
+                    else -> submitSyncScreenState()
+                }
+                if (appPrefs.isExplicitlyStopped()) START_NOT_STICKY else START_STICKY
+            }
+            ACTION_START_STANDBY, ACTION_WAKE, ACTION_RECONNECT, ACTION_RELOAD_CONFIG, "" -> {
+                appPrefs.setExplicitlyStopped(false)
                 // Uma nova solicitação explícita do usuário cancela um agendamento de parada ainda pendente.
                 if (stopping) {
                     stopping = false
@@ -142,18 +214,26 @@ class TunnelForegroundService : Service() {
                 }
                 when (action) {
                     ACTION_WAKE -> submitWake()
-                    ACTION_SLEEP -> submitSleep()
                     ACTION_RECONNECT -> submitReconnect()
                     ACTION_RELOAD_CONFIG -> submitReloadConfig()
                     else -> submitStartStandby()
                 }
+                START_STICKY
             }
-            else -> Log.w(TAG, "Ação desconhecida: $action")
+            else -> {
+                Log.w(TAG, "Ação desconhecida: $action")
+                if (appPrefs.isExplicitlyStopped()) START_NOT_STICKY else START_STICKY
+            }
         }
-        return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        clients.clear()
+        setUiObserverAttached(false)
+        return false
+    }
 
     override fun onDestroy() {
         destroyed = true
@@ -162,11 +242,13 @@ class TunnelForegroundService : Service() {
         unregisterScreenReceiver()
         updateWakeLock(shouldHold = false)
 
+        uiObserverAttached = false
         val currentEngine = engine
         engine = null
         engineExecutor.execute {
             if (currentEngine != null) {
                 try {
+                    currentEngine.setUIObserverAttached(false)
                     currentEngine.stop()
                 } catch (t: Throwable) {
                     Log.w(TAG, "Falha ao parar engine em onDestroy", t)
@@ -175,11 +257,23 @@ class TunnelForegroundService : Service() {
         }
         engineExecutor.shutdown()
 
-        _isRunningFlow.value = false
+        isRunningFlow.value = false
         quotasFlow.update { it.copy(isLoading = false) }
         if (statusFlow.value.state != TunnelState.STOPPED) {
             statusFlow.value = TunnelStatus(state = TunnelState.STOPPED)
         }
+        lastStatusJson = statusToJson(statusFlow.value)
+        // Avisa clientes ainda vinculados antes de encerrar o processo do serviço.
+        broadcast(
+            TunnelIpc.MSG_RUNNING_UPDATE,
+            Bundle().apply { putBoolean(TunnelIpc.KEY_IS_RUNNING, false) },
+        )
+        broadcast(
+            TunnelIpc.MSG_STATUS_UPDATE,
+            Bundle().apply { putString(TunnelIpc.KEY_STATUS_JSON, lastStatusJson) },
+        )
+        broadcast(TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle())
+        clients.clear()
         super.onDestroy()
     }
 
@@ -191,7 +285,7 @@ class TunnelForegroundService : Service() {
         engine?.let { return it }
         val config = vault.loadConfigJson()
             ?: throw IllegalStateException("Configuração não encontrada no cofre seguro")
-        val stateDir = File(filesDir, "engine-state").apply {
+        val stateDir = File(filesDir, ENGINE_STATE_DIR_NAME).apply {
             if (!exists()) mkdirs()
         }
         val created = Mobile.newEngine(config, stateDir.absolutePath, statusListener)
@@ -207,6 +301,7 @@ class TunnelForegroundService : Service() {
             applyCachedQuotas(cachedQuotas)
         }
         try {
+            created.setUIObserverAttached(uiObserverAttached)
             created.notifyScreenState(powerManager.isInteractive)
             created.startStandby()
             return created
@@ -245,7 +340,7 @@ class TunnelForegroundService : Service() {
         try {
             val raw = eng.getStatusJSON()
             if (raw.isNotBlank()) {
-                applyStatus(TunnelStatus.fromJson(raw))
+                applyStatus(TunnelStatus.fromJson(raw), raw)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao consultar status do engine", t)
@@ -310,16 +405,28 @@ class TunnelForegroundService : Service() {
     private fun applyCachedQuotas(raw: String) {
         if (raw.isBlank()) return
         val snapshot = QuotasSnapshot.fromJson(raw) ?: return
+        var adopted = false
         quotasFlow.update { current ->
-            if (current.snapshot == null) current.copy(snapshot = snapshot) else current
+            if (current.snapshot == null) {
+                adopted = true
+                current.copy(snapshot = snapshot)
+            } else {
+                current
+            }
+        }
+        if (adopted) {
+            quotasJson = raw
+            pushQuotasToClients()
         }
     }
 
     private fun submitRefreshQuotas() {
         quotasFlow.update { it.copy(isLoading = true, errorMessage = null) }
+        pushQuotasToClients()
         engineExecutor.execute {
             if (destroyed || stopping) {
                 quotasFlow.update { it.copy(isLoading = false) }
+                pushQuotasToClients()
                 return@execute
             }
             try {
@@ -328,6 +435,7 @@ class TunnelForegroundService : Service() {
                 val raw = eng.fetchQuotasJSON()
                 if (raw.isBlank()) {
                     quotasFlow.update { it.copy(isLoading = false, errorMessage = null) }
+                    pushQuotasToClients()
                     return@execute
                 }
                 val snapshot = QuotasSnapshot.fromJson(raw)
@@ -339,6 +447,7 @@ class TunnelForegroundService : Service() {
                         )
                     }
                 } else {
+                    quotasJson = raw
                     quotasFlow.value = QuotasUiState(
                         snapshot = snapshot,
                         isLoading = false,
@@ -355,6 +464,7 @@ class TunnelForegroundService : Service() {
                     )
                 }
             }
+            pushQuotasToClients()
         }
     }
 
@@ -383,6 +493,7 @@ class TunnelForegroundService : Service() {
         stopping = true
         val token = stopGeneration.incrementAndGet()
         quotasFlow.update { it.copy(isLoading = false) }
+        pushQuotasToClients()
         engineExecutor.execute {
             val eng = engine
             engine = null
@@ -414,18 +525,137 @@ class TunnelForegroundService : Service() {
     }
 
     // ---------------------------------------------------------------------
+    // IPC with the UI process
+    // ---------------------------------------------------------------------
+
+    private fun handleRegisterClient(replyTo: Messenger?) {
+        if (replyTo == null) return
+        clients.add(replyTo)
+        setUiObserverAttached(true)
+        val runningData = Bundle().apply {
+            putBoolean(TunnelIpc.KEY_IS_RUNNING, isRunningFlow.value)
+        }
+        if (!sendToClient(replyTo, TunnelIpc.MSG_RUNNING_UPDATE, runningData)) return
+        sendToClient(
+            replyTo,
+            TunnelIpc.MSG_STATUS_UPDATE,
+            Bundle().apply { putString(TunnelIpc.KEY_STATUS_JSON, lastStatusJson) },
+        )
+        sendToClient(replyTo, TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle())
+    }
+
+    private fun handleUnregisterClient(replyTo: Messenger?) {
+        if (replyTo == null) return
+        val removed = clients.remove(replyTo)
+        if (removed && clients.isEmpty()) {
+            setUiObserverAttached(false)
+        }
+    }
+
+    private fun sendToClient(client: Messenger, what: Int, data: Bundle): Boolean {
+        return try {
+            client.send(Message.obtain(null, what).apply { this.data = data })
+            true
+        } catch (e: RemoteException) {
+            Log.w(TAG, "Falha ao enviar mensagem IPC ao cliente; removendo", e)
+            clients.remove(client)
+            if (clients.isEmpty()) {
+                setUiObserverAttached(false)
+            }
+            false
+        }
+    }
+
+    private fun broadcast(what: Int, data: Bundle) {
+        if (clients.isEmpty()) return
+        var removedAny = false
+        val iterator = clients.iterator()
+        while (iterator.hasNext()) {
+            val client = iterator.next()
+            try {
+                client.send(Message.obtain(null, what).apply { this.data = data })
+            } catch (e: RemoteException) {
+                Log.w(TAG, "Falha ao enviar atualização IPC; removendo cliente", e)
+                iterator.remove()
+                removedAny = true
+            }
+        }
+        if (removedAny && clients.isEmpty()) {
+            setUiObserverAttached(false)
+        }
+    }
+
+    private fun setUiObserverAttached(attached: Boolean) {
+        uiObserverAttached = attached
+        try {
+            engineExecutor.execute {
+                try {
+                    engine?.setUIObserverAttached(attached)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao propagar observer de UI ao engine", t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Executor do engine já encerrado ao propagar observer de UI", e)
+        }
+    }
+
+    private fun buildQuotasBundle(): Bundle {
+        val state = quotasFlow.value
+        return Bundle().apply {
+            putString(TunnelIpc.KEY_QUOTAS_JSON, quotasJson)
+            putBoolean(TunnelIpc.KEY_QUOTAS_LOADING, state.isLoading)
+            putString(TunnelIpc.KEY_QUOTAS_ERROR, state.errorMessage ?: "")
+        }
+    }
+
+    private fun pushStatusToClients(rawJson: String) {
+        if (!uiObserverAttached) return
+        val data = Bundle().apply { putString(TunnelIpc.KEY_STATUS_JSON, rawJson) }
+        runOnMain { broadcast(TunnelIpc.MSG_STATUS_UPDATE, data) }
+    }
+
+    private fun pushQuotasToClients() {
+        runOnMain { broadcast(TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle()) }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Status, notification, wake lock, lifecycle
     // ---------------------------------------------------------------------
 
-    private fun applyStatus(status: TunnelStatus) {
+    private fun applyStatus(status: TunnelStatus, rawJson: String) {
         if (destroyed) return
         statusFlow.value = status
-        updateWakeLock(shouldHold = status.isActive)
-        if (foregroundStarted && canPostNotifications()) {
-            try {
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(status))
-            } catch (t: Throwable) {
-                Log.w(TAG, "Falha ao atualizar notificação do túnel", t)
+        lastStatusJson = rawJson
+        updateWakeLock(shouldHold = TunnelIpc.shouldHoldWakeLock(status))
+        notifyStatusIfChanged(status)
+        pushStatusToClients(rawJson)
+    }
+
+    private fun notifyStatusIfChanged(status: TunnelStatus) {
+        if (!foregroundStarted || !canPostNotifications()) return
+        val title = getString(R.string.app_name)
+        val key = TunnelIpc.computeNotificationKey(title, status, ongoing = true)
+        synchronized(notifGuard) {
+            if (key == lastNotifKey) return
+            lastNotifKey = key
+        }
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(status, title))
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao atualizar notificação do túnel", t)
+            synchronized(notifGuard) {
+                if (lastNotifKey == key) {
+                    lastNotifKey = null
+                }
             }
         }
     }
@@ -443,18 +673,27 @@ class TunnelForegroundService : Service() {
             detail = detail,
             lastError = message,
         )
-        applyStatus(failed)
+        applyStatus(failed, statusToJson(failed))
     }
 
     private fun ensureForeground(status: TunnelStatus): Boolean {
         return try {
+            val title = getString(R.string.app_name)
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
-                buildNotification(status),
+                buildNotification(status, title),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
             foregroundStarted = true
+            val key = TunnelIpc.computeNotificationKey(title, status, ongoing = true)
+            synchronized(notifGuard) {
+                lastNotifKey = key
+            }
+            val latest = statusFlow.value
+            if (latest != status) {
+                notifyStatusIfChanged(latest)
+            }
             true
         } catch (t: Throwable) {
             Log.e(TAG, "Falha ao entrar em primeiro plano", t)
@@ -467,8 +706,21 @@ class TunnelForegroundService : Service() {
         if (destroyed) return
         stopping = true
         updateWakeLock(shouldHold = false)
-        statusFlow.value = TunnelStatus(state = TunnelState.STOPPED)
-        _isRunningFlow.value = false
+        val stopped = TunnelStatus(state = TunnelState.STOPPED)
+        statusFlow.value = stopped
+        lastStatusJson = statusToJson(stopped)
+        isRunningFlow.value = false
+        quotasFlow.update { it.copy(isLoading = false) }
+        // Garante que clientes vinculados recebam o estado final antes do stopSelf().
+        broadcast(
+            TunnelIpc.MSG_RUNNING_UPDATE,
+            Bundle().apply { putBoolean(TunnelIpc.KEY_IS_RUNNING, false) },
+        )
+        broadcast(
+            TunnelIpc.MSG_STATUS_UPDATE,
+            Bundle().apply { putString(TunnelIpc.KEY_STATUS_JSON, lastStatusJson) },
+        )
+        broadcast(TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle())
         if (foregroundStarted) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             foregroundStarted = false
@@ -492,8 +744,11 @@ class TunnelForegroundService : Service() {
         notificationManager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(status: TunnelStatus): Notification {
-        val text = notificationText(status)
+    private fun buildNotification(
+        status: TunnelStatus,
+        title: String = getString(R.string.app_name),
+    ): Notification {
+        val text = TunnelIpc.computeNotificationText(status)
         val contentIntent = PendingIntent.getActivity(
             this,
             0,
@@ -504,7 +759,7 @@ class TunnelForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tunnel_notification)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(contentIntent)
@@ -519,35 +774,51 @@ class TunnelForegroundService : Service() {
             .build()
     }
 
-    private fun notificationText(status: TunnelStatus): String = when (status.state) {
-        TunnelState.STOPPED -> "Parado"
-        TunnelState.STANDBY -> "Em espera (toque ou abra o T3)"
-        TunnelState.CONNECTING -> status.detail.ifBlank { "Conectando à VM Colab..." }
-        TunnelState.CONNECTED -> "Conectado · T3 :${TunnelPorts.T3}"
-        TunnelState.VM_RECYCLING -> "VM reciclando (GitHub Actions)"
-        TunnelState.VM_STOPPED -> "VM parada"
-        TunnelState.ERROR -> {
-            val reason = status.lastError.ifBlank { status.detail }.ifBlank { "desconhecido" }
-            "Erro: $reason"
-        }
-    }
-
-    @SuppressLint("WakelockTimeout")
     private fun updateWakeLock(shouldHold: Boolean) {
         val lock = wakeLock ?: return
         synchronized(wakeLockGuard) {
             try {
                 if (shouldHold) {
-                    if (!lock.isHeld) {
-                        // Held only while CONNECTING/CONNECTED; always released on other states and onDestroy.
-                        lock.acquire()
-                    }
+                    // Re-arma o timeout de 30 min a cada atualização enquanto CONNECTING ou CONNECTED com tela apagada.
+                    lock.acquire(WAKE_LOCK_TIMEOUT_MS)
                 } else if (lock.isHeld) {
                     lock.release()
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Falha ao atualizar WakeLock", t)
             }
+        }
+    }
+
+    private fun statusToJson(status: TunnelStatus): String {
+        return try {
+            val root = JSONObject()
+            root.put("state", status.state.wireValue)
+            root.put("detail", status.detail)
+            root.put("session_name", status.sessionName)
+            root.put("screen_on", status.screenOn)
+            root.put("idle_timeout_seconds", status.idleTimeoutSeconds)
+            root.put("idle_remaining_seconds", status.idleRemainingSeconds)
+            root.put("active_connections", status.activeConnections)
+            root.put("connected_since_unix", status.connectedSinceUnix)
+            root.put("last_activity_unix", status.lastActivityUnix)
+            root.put("last_sleep_unix", status.lastSleepUnix)
+            val channels = JSONObject()
+            for ((name, channel) in status.channels) {
+                val item = JSONObject()
+                item.put("port", channel.port)
+                item.put("enabled", channel.enabled)
+                item.put("active", channel.active)
+                item.put("tx_bytes", channel.txBytes)
+                item.put("rx_bytes", channel.rxBytes)
+                channels.put(name, item)
+            }
+            root.put("channels", channels)
+            root.put("last_error", status.lastError)
+            root.toString()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Falha ao serializar status sintético", t)
+            "{\"state\":\"${status.state.wireValue}\",\"detail\":${JSONObject.quote(status.detail)},\"last_error\":${JSONObject.quote(status.lastError)}}"
         }
     }
 
@@ -736,6 +1007,7 @@ class TunnelForegroundService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "colab_tunnel_status"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "ColabTunnel:ActiveSSH"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
         private const val NETWORK_STABILIZE_DELAY_MS = 1_000L
         private const val NO_NETWORK_HANDLE = -1L
         private const val NO_TRANSPORT_SIGNATURE = -1
@@ -756,12 +1028,6 @@ class TunnelForegroundService : Service() {
         private const val ENGINE_STATE_DIR_NAME = "engine-state"
         private const val QUOTAS_CACHE_FILE_NAME = "quotas_cache.json"
         private const val MAX_QUOTAS_CACHE_BYTES = 1024L * 1024L
-
-        val statusFlow: MutableStateFlow<TunnelStatus> = MutableStateFlow(TunnelStatus())
-        val quotasFlow: MutableStateFlow<QuotasUiState> = MutableStateFlow(QuotasUiState())
-
-        private val _isRunningFlow = MutableStateFlow(false)
-        val isRunningFlow: StateFlow<Boolean> = _isRunningFlow.asStateFlow()
 
         private fun sendAction(context: Context, action: String) {
             val intent = Intent(context, TunnelForegroundService::class.java).setAction(action)
@@ -809,29 +1075,9 @@ class TunnelForegroundService : Service() {
             sendAction(context.applicationContext, ACTION_RECONNECT)
         }
 
-        /**
-         * Pede ao serviço em execução uma atualização de cotas (na thread do engine).
-         * Com o serviço parado, o chamador deve usar o caminho sob demanda da Activity.
-         */
-        fun refreshQuotas(context: Context) {
-            if (_isRunningFlow.value) {
-                sendAction(context.applicationContext, ACTION_REFRESH_QUOTAS)
-            }
-        }
-
-        /**
-         * Sincroniza o estado de tela com o engine já em execução (chamado ao voltar ao app).
-         * Não inicia o serviço nem cria engine quando o serviço está parado.
-         */
-        fun syncScreenState(context: Context) {
-            if (_isRunningFlow.value) {
-                sendAction(context.applicationContext, ACTION_SYNC_SCREEN_STATE)
-            }
-        }
-
-        fun stop(context: Context) {
+        fun stop(context: Context, isKnownRunning: Boolean = false) {
             val appContext = context.applicationContext
-            if (_isRunningFlow.value) {
+            if (isKnownRunning) {
                 sendAction(appContext, ACTION_STOP)
             } else {
                 appContext.stopService(Intent(appContext, TunnelForegroundService::class.java))
@@ -839,11 +1085,7 @@ class TunnelForegroundService : Service() {
         }
 
         fun startOrReload(context: Context) {
-            if (_isRunningFlow.value) {
-                reloadConfig(context)
-            } else {
-                startStandby(context)
-            }
+            sendAction(context.applicationContext, ACTION_RELOAD_CONFIG)
         }
     }
 }

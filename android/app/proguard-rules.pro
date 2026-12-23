@@ -7,6 +7,9 @@
 -keep class dev.lgwacker.colabtunnel.security.** { *; }
 -keep class dev.lgwacker.colabtunnel.updater.** { *; }
 
+# Keep service/foreground-service/Messenger IPC handlers (cross-process Bundle IPC).
+-keep class dev.lgwacker.colabtunnel.service.** { *; }
+
 # Keep AndroidX FileProvider used to share downloaded update APKs.
 -keep class androidx.core.content.FileProvider { *; }
 

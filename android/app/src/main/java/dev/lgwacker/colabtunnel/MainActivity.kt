@@ -36,8 +36,10 @@ import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.mobile.Mobile
+import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
+import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.DashboardScreen
 import dev.lgwacker.colabtunnel.ui.OnboardingScreen
 import dev.lgwacker.colabtunnel.ui.theme.ColabTunnelTheme
@@ -58,6 +60,8 @@ import java.io.File
 class MainActivity : ComponentActivity() {
 
     private lateinit var vault: Vault
+    private lateinit var appPrefs: AppPrefs
+    private lateinit var serviceClient: TunnelServiceClient
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -72,15 +76,29 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
         vault = Vault(applicationContext)
+        appPrefs = AppPrefs(applicationContext)
+        serviceClient = TunnelServiceClient(applicationContext)
         requestNotificationPermissionIfNeeded()
         setContent {
             ColabTunnelTheme {
                 ColabTunnelApp(
                     vault = vault,
+                    appPrefs = appPrefs,
+                    serviceClient = serviceClient,
                     onSecureFlagChange = { enabled -> setSecureWindow(enabled) },
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        serviceClient.bind()
+    }
+
+    override fun onStop() {
+        serviceClient.unbind()
+        super.onStop()
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -106,11 +124,13 @@ private enum class AppDestination { LOADING, ONBOARDING, DASHBOARD }
 @Composable
 private fun ColabTunnelApp(
     vault: Vault,
+    appPrefs: AppPrefs,
+    serviceClient: TunnelServiceClient,
     onSecureFlagChange: (Boolean) -> Unit,
 ) {
-    val status by TunnelForegroundService.statusFlow.collectAsState()
-    val isServiceRunning by TunnelForegroundService.isRunningFlow.collectAsState()
-    val quotasState by TunnelForegroundService.quotasFlow.collectAsState()
+    val status by serviceClient.statusFlow.collectAsState()
+    val isServiceRunning by serviceClient.isRunningFlow.collectAsState()
+    val quotasState by serviceClient.quotasFlow.collectAsState()
 
     var destination by remember { mutableStateOf(AppDestination.LOADING) }
     var onboardingError by remember { mutableStateOf<String?>(null) }
@@ -126,16 +146,15 @@ private fun ColabTunnelApp(
     val quotasRefreshToken = remember { intArrayOf(0) }
 
     fun refreshQuotas() {
-        if (TunnelForegroundService.isRunningFlow.value) {
-            TunnelForegroundService.refreshQuotas(appContext)
-            return
-        }
+        if (serviceClient.refreshQuotas()) return
         quotasRefreshToken[0] += 1
         val token = quotasRefreshToken[0]
-        TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
-            isLoading = true,
-            errorMessage = null,
-        )
+        serviceClient.updateOfflineQuotas { current ->
+            current.copy(
+                isLoading = true,
+                errorMessage = null,
+            )
+        }
         quotasScope.launch {
             try {
                 // Serviço parado: engine temporário sem listeners nem SSH, só para buscar cotas no R2.
@@ -163,23 +182,27 @@ private fun ColabTunnelApp(
                     }
                 }
                 if (quotasRefreshToken[0] != token) return@launch
-                TunnelForegroundService.quotasFlow.value = if (snapshot != null) {
-                    QuotasUiState(snapshot = snapshot, isLoading = false, errorMessage = null)
-                } else {
-                    TunnelForegroundService.quotasFlow.value.copy(
-                        isLoading = false,
-                        errorMessage = null,
-                    )
+                serviceClient.updateOfflineQuotas { current ->
+                    if (snapshot != null) {
+                        QuotasUiState(snapshot = snapshot, isLoading = false, errorMessage = null)
+                    } else {
+                        current.copy(
+                            isLoading = false,
+                            errorMessage = null,
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (quotasRefreshToken[0] != token) return@launch
-                TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
-                    isLoading = false,
-                    errorMessage = e.message?.trim()?.takeIf { it.isNotEmpty() }
-                        ?: "Não foi possível atualizar as cotas.",
-                )
+                serviceClient.updateOfflineQuotas { current ->
+                    current.copy(
+                        isLoading = false,
+                        errorMessage = e.message?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: "Não foi possível atualizar as cotas.",
+                    )
+                }
             }
         }
     }
@@ -313,10 +336,10 @@ private fun ColabTunnelApp(
             val cached = withContext(Dispatchers.IO) {
                 TunnelForegroundService.loadCachedQuotasFromDisk(appContext)
             }
-            if (cached != null && TunnelForegroundService.quotasFlow.value.snapshot == null) {
-                TunnelForegroundService.quotasFlow.value = TunnelForegroundService.quotasFlow.value.copy(
-                    snapshot = cached,
-                )
+            if (cached != null) {
+                serviceClient.updateOfflineQuotas { current ->
+                    if (current.snapshot == null) current.copy(snapshot = cached) else current
+                }
             }
             refreshQuotas()
         }
@@ -334,16 +357,18 @@ private fun ColabTunnelApp(
         }
         val config = loadResult.getOrNull()
         if (config != null) {
-            if (!TunnelForegroundService.isRunningFlow.value) {
+            if (!serviceClient.isRunningFlow.value) {
                 // Exibe o nome real da sessão mesmo com o serviço parado (antes do primeiro Conectar).
                 runCatching {
                     val parsed = JSONObject(config)
                     val timeout = parsed.optInt("idle_timeout_seconds", 300).coerceAtLeast(0)
-                    TunnelForegroundService.statusFlow.value = TunnelStatus(
-                        state = TunnelState.STOPPED,
-                        sessionName = parsed.optString("session_name", "work"),
-                        idleTimeoutSeconds = timeout,
-                        idleRemainingSeconds = timeout,
+                    serviceClient.setOfflineStatus(
+                        TunnelStatus(
+                            state = TunnelState.STOPPED,
+                            sessionName = parsed.optString("session_name", "work"),
+                            idleTimeoutSeconds = timeout,
+                            idleRemainingSeconds = timeout,
+                        )
                     )
                 }
             }
@@ -369,6 +394,7 @@ private fun ColabTunnelApp(
         AppDestination.ONBOARDING -> OnboardingScreen(
             vault = vault,
             initialError = onboardingError,
+            onStartOrReloadTunnel = { serviceClient.startOrReload() },
             onImported = {
                 onboardingError = null
                 showOAuthDialog = false
@@ -378,6 +404,8 @@ private fun ColabTunnelApp(
         )
         AppDestination.DASHBOARD -> DashboardScreen(
             vault = vault,
+            appPrefs = appPrefs,
+            serviceClient = serviceClient,
             status = status,
             isServiceRunning = isServiceRunning,
             quotasState = quotasState,
@@ -395,8 +423,7 @@ private fun ColabTunnelApp(
                 onboardingError = null
                 showOAuthDialog = false
                 showSettings = false
-                TunnelForegroundService.statusFlow.value = TunnelStatus()
-                TunnelForegroundService.quotasFlow.value = QuotasUiState()
+                serviceClient.resetOnVaultWiped()
                 destination = AppDestination.ONBOARDING
             },
             updateState = updateState,

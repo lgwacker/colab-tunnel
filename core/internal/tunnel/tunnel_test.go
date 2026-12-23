@@ -3162,3 +3162,445 @@ func TestSleepNowClosesIdleHTTPConnections(t *testing.T) {
 		t.Fatalf("CloseIdleConnections calls after SleepNow = %d, want > %d", after, before)
 	}
 }
+
+func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.IdleTimeoutSeconds = 1
+		env.opts.IdleCheckInterval = 0
+	})
+	if env.engine.opts.IdleCheckInterval != 0 {
+		t.Fatalf("IdleCheckInterval = %v, want 0 in production mode", env.engine.opts.IdleCheckInterval)
+	}
+	if statusThrottleInterval != 500*time.Millisecond {
+		t.Fatalf("statusThrottleInterval = %v, want 500ms", statusThrottleInterval)
+	}
+	if defaultKeepAliveInterval != 35*time.Second || defaultKeepAliveMaxCount != 2 {
+		t.Fatalf("keepalive defaults = %v/%d, want 35s/2", defaultKeepAliveInterval, defaultKeepAliveMaxCount)
+	}
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	// Screen on: no timer is armed, so the tunnel must stay CONNECTED well
+	// past the 1s idle timeout.
+	time.Sleep(1200 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state with screen on after 1.2s (timeout 1s) = %q, want CONNECTED", st.State)
+	}
+	if st := env.engine.GetStatus(); st.LastSleepUnix != 0 {
+		t.Fatalf("last_sleep_unix = %d with screen on, want 0", st.LastSleepUnix)
+	}
+
+	// Screen off: the event-driven timer must sleep accurately at ~1s, not
+	// immediately and not via a 5s polling fallback.
+	env.engine.NotifyScreenState(false)
+	offAt := time.Now()
+	time.Sleep(400 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state 400ms after screen off = %q, want CONNECTED", st.State)
+	}
+	st := waitForState(t, env.engine, StateStandby, 5*time.Second)
+	elapsed := time.Since(offAt)
+	if elapsed < 800*time.Millisecond || elapsed > 4*time.Second {
+		t.Fatalf("idle standby after %v, want ~1s", elapsed)
+	}
+	if st.ConnectedSinceUnix != 0 {
+		t.Fatalf("connected_since_unix = %d after idle sleep, want 0", st.ConnectedSinceUnix)
+	}
+	if st.LastSleepUnix == 0 {
+		t.Fatalf("last_sleep_unix = 0 after idle sleep, want > 0")
+	}
+	if dial, _, _, _ := env.counts(); dial != 1 {
+		t.Fatalf("dial calls after idle sleep = %d, want 1", dial)
+	}
+}
+
+func TestUIObserverDetachedSuppressesActivityStatus(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	env.engine.mu.Lock()
+	attached := env.engine.uiAttached
+	env.engine.mu.Unlock()
+	if attached {
+		t.Fatal("uiAttached default = true, want false")
+	}
+	env.engine.SetUIObserverAttached(false)
+
+	waitForCondition(t, 2*time.Second, "initial STANDBY status", func() bool {
+		sts := env.statusSnapshot()
+		return len(sts) > 0 && sts[len(sts)-1].State == StateStandby
+	})
+
+	st := env.engine.GetStatus()
+	t3Addr := localAddr(st.Channels["t3"].Port)
+	opencodeAddr := localAddr(st.Channels["opencode"].Port)
+
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	waitForCondition(t, 2*time.Second, "CONNECTED status emitted", func() bool {
+		sts := env.statusSnapshot()
+		return len(sts) > 0 && sts[len(sts)-1].State == StateConnected
+	})
+	beforeTransfers := len(env.statusSnapshot())
+
+	// Multiple transfers while the UI observer is detached must not emit any
+	// byte/activity OnStatus callbacks.
+	var t3Total, opencodeTotal int64
+	for i := 0; i < 5; i++ {
+		payload := []byte(fmt.Sprintf("detached-t3-%d:%s", i, strings.Repeat("a", 1500+i*137)))
+		if got := echoThrough(t, t3Addr, payload); !bytes.Equal(got, payload) {
+			t.Fatalf("t3 transfer %d echo mismatch", i)
+		}
+		t3Total += int64(len(payload))
+	}
+	for i := 0; i < 3; i++ {
+		payload := []byte(fmt.Sprintf("detached-opencode-%d:%s", i, strings.Repeat("b", 1700+i*89)))
+		if got := echoThrough(t, opencodeAddr, payload); !bytes.Equal(got, payload) {
+			t.Fatalf("opencode transfer %d echo mismatch", i)
+		}
+		opencodeTotal += int64(len(payload))
+	}
+
+	waitForCondition(t, 5*time.Second, "detached transfer byte accounting", func() bool {
+		cur := env.engine.GetStatus()
+		t3 := cur.Channels["t3"]
+		op := cur.Channels["opencode"]
+		return cur.ActiveConnections == 0 &&
+			t3.Active == 0 && t3.TxBytes == t3Total && t3.RxBytes == t3Total &&
+			op.Active == 0 && op.TxBytes == opencodeTotal && op.RxBytes == opencodeTotal
+	})
+	if after := len(env.statusSnapshot()); after != beforeTransfers {
+		t.Fatalf("detached UI received %d activity status updates during transfers, want 0", after-beforeTransfers)
+	}
+	cur := env.engine.GetStatus()
+	if cur.Channels["t3"].TxBytes != t3Total || cur.Channels["t3"].RxBytes != t3Total ||
+		cur.Channels["opencode"].TxBytes != opencodeTotal || cur.Channels["opencode"].RxBytes != opencodeTotal {
+		t.Fatalf("byte counters after detached transfers = %+v", cur.Channels)
+	}
+
+	// Lifecycle transitions still emit with the UI detached.
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "STANDBY status after SleepNow", func() bool {
+		sts := env.statusSnapshot()
+		return len(sts) > 0 && sts[len(sts)-1].State == StateStandby
+	})
+
+	want := []string{StateStandby, StateConnecting, StateConnected, StateStandby}
+	wi := 0
+	for _, s := range env.statusSnapshot() {
+		if wi < len(want) && s.State == want[wi] {
+			wi++
+		}
+	}
+	if wi != len(want) {
+		t.Fatalf("lifecycle status sequence %v; statuses=%+v", want, env.statusSnapshot())
+	}
+}
+
+func TestSetUIObserverAttachedTrueEmitsFreshSnapshotAndThrottles(t *testing.T) {
+	env := newTestEnv(t, nil)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	env.engine.SetUIObserverAttached(false)
+	waitForCondition(t, 2*time.Second, "initial STANDBY status", func() bool {
+		sts := env.statusSnapshot()
+		return len(sts) > 0 && sts[len(sts)-1].State == StateStandby
+	})
+	baseCount := len(env.statusSnapshot())
+
+	// Detached activity mutates counters but emits nothing.
+	env.engine.addBytes("t3", 10, 20)
+	env.engine.channelActive("t3", 1)
+	env.engine.channelActive("t3", -1)
+	if got := len(env.statusSnapshot()); got != baseCount {
+		t.Fatalf("detached observer received %d statuses, want 0", got-baseCount)
+	}
+
+	// Attaching emits one fresh snapshot immediately, including counters.
+	env.engine.SetUIObserverAttached(true)
+	attachCount := len(env.statusSnapshot())
+	if attachCount != baseCount+1 {
+		t.Fatalf("statuses after SetUIObserverAttached(true) = %d, want %d", attachCount, baseCount+1)
+	}
+	attachedSnap := env.statusSnapshot()[attachCount-1]
+	if attachedSnap.State != StateStandby {
+		t.Fatalf("attached snapshot state = %q, want STANDBY", attachedSnap.State)
+	}
+	if ch := attachedSnap.Channels["t3"]; ch.TxBytes != 10 || ch.RxBytes != 20 || ch.Active != 0 {
+		t.Fatalf("attached snapshot t3 = %+v, want tx=10 rx=20 active=0", ch)
+	}
+
+	// Rapid byte updates are throttled to one emission per 500ms window.
+	for i := 0; i < 25; i++ {
+		env.engine.addBytes("t3", 1, 0)
+	}
+	if got := len(env.statusSnapshot()); got != attachCount+1 {
+		t.Fatalf("rapid byte updates emitted %d statuses, want 1", got-attachCount)
+	}
+	firstByteSnap := env.statusSnapshot()[attachCount]
+	if ch := firstByteSnap.Channels["t3"]; ch.TxBytes != 11 || ch.RxBytes != 20 {
+		t.Fatalf("first throttled snapshot t3 = %+v, want tx=11 rx=20", ch)
+	}
+
+	// After the throttle window a new byte update emits with exact totals.
+	time.Sleep(600 * time.Millisecond)
+	env.engine.addBytes("t3", 5, 0)
+	waitForCondition(t, 2*time.Second, "throttled byte status after 500ms", func() bool {
+		sts := env.statusSnapshot()
+		if len(sts) < attachCount+2 {
+			return false
+		}
+		ch := sts[len(sts)-1].Channels["t3"]
+		return ch.TxBytes == 40 && ch.RxBytes == 20
+	})
+	afterWindowCount := len(env.statusSnapshot())
+
+	// Re-attaching resets the throttle and immediately emits a fresh snapshot.
+	env.engine.SetUIObserverAttached(true)
+	if got := len(env.statusSnapshot()); got != afterWindowCount+1 {
+		t.Fatalf("re-attach emitted %d statuses, want 1", got-afterWindowCount)
+	}
+	reattachSnap := env.statusSnapshot()[len(env.statusSnapshot())-1]
+	if ch := reattachSnap.Channels["t3"]; ch.TxBytes != 40 || ch.RxBytes != 20 {
+		t.Fatalf("re-attach snapshot t3 = %+v, want tx=40 rx=20", ch)
+	}
+
+	// Detaching again silences byte updates.
+	env.engine.SetUIObserverAttached(false)
+	detachedCount := len(env.statusSnapshot())
+	for i := 0; i < 10; i++ {
+		env.engine.addBytes("t3", 3, 4)
+	}
+	if got := len(env.statusSnapshot()); got != detachedCount {
+		t.Fatalf("re-detached observer received %d statuses, want 0", got-detachedCount)
+	}
+	if ch := env.engine.GetStatus().Channels["t3"]; ch.TxBytes != 70 || ch.RxBytes != 60 {
+		t.Fatalf("t3 counters after detached bytes = %+v, want tx=70 rx=60", ch)
+	}
+}
+
+func TestConcurrentRelayStreamAndReverseSOCKSBufferIntegrity(t *testing.T) {
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve reverse socks port: %v", err)
+	}
+	socksPort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.ReverseSocksPort = socksPort
+		env.opts.SocksOptions.LookupIP = func(_ context.Context, _, host string) ([]net.IP, error) {
+			if host == "example.com" {
+				return []net.IP{net.ParseIP("93.184.216.34")}, nil
+			}
+			return nil, fmt.Errorf("unexpected lookup %q", host)
+		}
+		env.opts.SocksOptions.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, env.echo.addr)
+		}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+	st := env.engine.GetStatus()
+	t3Addr := localAddr(st.Channels["t3"].Port)
+	opencodeAddr := localAddr(st.Channels["opencode"].Port)
+
+	makePayload := func(seed, size int) []byte {
+		b := make([]byte, size)
+		x := uint32(2463534242) + uint32(seed)*7919
+		for i := range b {
+			x ^= x << 13
+			x ^= x >> 17
+			x ^= x << 5
+			b[i] = byte(x)
+		}
+		return b
+	}
+
+	const forwardClients = 8
+	const socksClients = 4
+	forwardPayloads := make([][]byte, forwardClients)
+	for i := range forwardPayloads {
+		forwardPayloads[i] = makePayload(100+i, relayBufSize*3+101+i*13)
+	}
+	socksPayloads := make([][]byte, socksClients)
+	for i := range socksPayloads {
+		socksPayloads[i] = makePayload(200+i, relayBufSize*3+257+i*19)
+	}
+	var wantT3, wantOpen, wantSocks int64
+	for i, p := range forwardPayloads {
+		if i%2 == 0 {
+			wantT3 += int64(len(p))
+		} else {
+			wantOpen += int64(len(p))
+		}
+	}
+	for _, p := range socksPayloads {
+		wantSocks += int64(len(p))
+	}
+
+	exchange := func(conn net.Conn, payload []byte) error {
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := conn.Write(payload)
+			writeErr <- err
+		}()
+		got := make([]byte, len(payload))
+		_, readErr := io.ReadFull(conn, got)
+		wErr := <-writeErr
+		if wErr != nil {
+			return fmt.Errorf("write: %w", wErr)
+		}
+		if readErr != nil {
+			return fmt.Errorf("read: %w", readErr)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Errorf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
+			return errors.New("payload mismatch")
+		}
+		return nil
+	}
+
+	dialSocks := func() (net.Conn, error) {
+		conn, err := net.DialTimeout("tcp", vmForwardAddr, 5*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("dial: %w", err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("greeting write: %w", err)
+		}
+		method := make([]byte, 2)
+		if _, err := io.ReadFull(conn, method); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("greeting read: %w", err)
+		}
+		if method[0] != 0x05 || method[1] != 0x00 {
+			_ = conn.Close()
+			return nil, fmt.Errorf("unexpected method selection: %v", method)
+		}
+		domain := []byte("example.com")
+		req := append([]byte{0x05, 0x01, 0x00, 0x03, byte(len(domain))}, domain...)
+		req = append(req, 0x00, 0x50)
+		if _, err := conn.Write(req); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("connect write: %w", err)
+		}
+		hdr := make([]byte, 4)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("reply header read: %w", err)
+		}
+		if hdr[0] != 0x05 {
+			_ = conn.Close()
+			return nil, fmt.Errorf("unexpected reply version %d", hdr[0])
+		}
+		switch hdr[3] {
+		case 0x01:
+			buf := make([]byte, 4+2)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("reply ipv4 read: %w", err)
+			}
+		case 0x04:
+			buf := make([]byte, 16+2)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("reply ipv6 read: %w", err)
+			}
+		case 0x03:
+			lb := make([]byte, 1)
+			if _, err := io.ReadFull(conn, lb); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("reply domain len: %w", err)
+			}
+			buf := make([]byte, int(lb[0])+2)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("reply domain read: %w", err)
+			}
+		default:
+			_ = conn.Close()
+			return nil, fmt.Errorf("unexpected reply atyp %d", hdr[3])
+		}
+		if hdr[1] != 0x00 {
+			_ = conn.Close()
+			return nil, fmt.Errorf("CONNECT rep = 0x%02x", hdr[1])
+		}
+		return conn, nil
+	}
+
+	errCh := make(chan error, forwardClients+socksClients)
+	var wg sync.WaitGroup
+	for i := 0; i < forwardClients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			addr := t3Addr
+			if i%2 == 1 {
+				addr = opencodeAddr
+			}
+			conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+			if err != nil {
+				errCh <- fmt.Errorf("forward %d dial: %w", i, err)
+				return
+			}
+			defer conn.Close()
+			if err := exchange(conn, forwardPayloads[i]); err != nil {
+				errCh <- fmt.Errorf("forward %d: %w", i, err)
+			}
+		}(i)
+	}
+	for i := 0; i < socksClients; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			conn, err := dialSocks()
+			if err != nil {
+				errCh <- fmt.Errorf("socks %d dial: %w", i, err)
+				return
+			}
+			defer conn.Close()
+			if err := exchange(conn, socksPayloads[i]); err != nil {
+				errCh <- fmt.Errorf("socks %d: %w", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent transfer failed: %v", err)
+	}
+
+	waitForCondition(t, 10*time.Second, "concurrent relay exact byte accounting", func() bool {
+		cur := env.engine.GetStatus()
+		t3 := cur.Channels["t3"]
+		op := cur.Channels["opencode"]
+		sk := cur.Channels["socks5"]
+		return cur.State == StateConnected && cur.ActiveConnections == 0 &&
+			t3.Active == 0 && t3.TxBytes == wantT3 && t3.RxBytes == wantT3 &&
+			op.Active == 0 && op.TxBytes == wantOpen && op.RxBytes == wantOpen &&
+			sk.Active == 0 && sk.TxBytes == wantSocks && sk.RxBytes == wantSocks
+	})
+}

@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,9 +43,8 @@ const (
 
 const (
 	defaultListenAddr             = "127.0.0.1"
-	defaultKeepAliveInterval      = 20 * time.Second
+	defaultKeepAliveInterval      = 35 * time.Second
 	defaultKeepAliveMaxCount      = 2
-	defaultIdleCheckInterval      = 5 * time.Second
 	defaultConflictFastRetryDelay = 8 * time.Second
 	defaultConnectTimeout         = 90 * time.Second
 	defaultIdleNoiseWindow        = 30 * time.Second
@@ -51,7 +52,9 @@ const (
 	// distinguishes real traffic from tiny WebSocket keepalive frames while the
 	// screen is off.
 	defaultIdleActivityThresholdBytes = int64(2048)
-	statusThrottleInterval            = 200 * time.Millisecond
+	statusThrottleInterval            = 500 * time.Millisecond
+	minMemTrimInterval                = 30 * time.Second
+	relayBufSize                      = 32 * 1024
 )
 
 // defaultConflictRetryDelays is the production progression for automatic
@@ -171,6 +174,8 @@ type Engine struct {
 	noiseWindowBytes   int64
 	lastError          string
 	statusThrottleAt   time.Time
+	uiAttached         bool
+	idleSignal         chan struct{}
 	channels           map[string]*channelState
 	forwards           []forwardRuntime
 	localConns         map[net.Conn]struct{}
@@ -186,6 +191,9 @@ type Engine struct {
 	baseCancel         context.CancelFunc
 	wg                 sync.WaitGroup
 	flight             flightGroup
+
+	memTrimMu   sync.Mutex
+	lastMemTrim time.Time
 
 	emitMu sync.Mutex
 }
@@ -239,6 +247,7 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 		idleTimeoutSeconds: cfg.IdleTimeoutSeconds,
 		channels:           make(map[string]*channelState),
 		localConns:         make(map[net.Conn]struct{}),
+		idleSignal:         make(chan struct{}, 1),
 		state:              StateStopped,
 	}
 	e.opts.HTTPClient = httpClient
@@ -253,9 +262,8 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	if opts.KeepAliveMaxCount == 0 {
 		e.opts.KeepAliveMaxCount = defaultKeepAliveMaxCount
 	}
-	if opts.IdleCheckInterval <= 0 {
-		e.opts.IdleCheckInterval = defaultIdleCheckInterval
-	}
+	// IdleCheckInterval <= 0 is intentionally preserved: production relies on
+	// the event-driven idle timer (zero polling wakeups while screen is on).
 	if opts.IdleNoiseWindow <= 0 {
 		e.opts.IdleNoiseWindow = defaultIdleNoiseWindow
 	}
@@ -644,18 +652,33 @@ func (e *Engine) invalidateConn(client *sshclient.Client, gen uint64) {
 	e.emitStatus()
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, relayBufSize)
+		return &buf
+	},
+}
+
 func (e *Engine) relayStream(channel string, client, remote net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() {
-		defer func() { done <- struct{}{} }()
+		bufPtr := relayBufPool.Get().(*[]byte)
+		defer func() {
+			relayBufPool.Put(bufPtr)
+			done <- struct{}{}
+		}()
 		w := &countingWriter{w: remote, onBytes: func(n int64) { e.addBytes(channel, n, 0) }}
-		_, _ = io.Copy(w, client)
+		_, _ = io.CopyBuffer(w, client, *bufPtr)
 		closeWriteConn(remote)
 	}()
 	go func() {
-		defer func() { done <- struct{}{} }()
+		bufPtr := relayBufPool.Get().(*[]byte)
+		defer func() {
+			relayBufPool.Put(bufPtr)
+			done <- struct{}{}
+		}()
 		w := &countingWriter{w: client, onBytes: func(n int64) { e.addBytes(channel, 0, n) }}
-		_, _ = io.Copy(w, remote)
+		_, _ = io.CopyBuffer(w, remote, *bufPtr)
 		closeWriteConn(client)
 	}()
 	<-done
@@ -836,6 +859,26 @@ func (e *Engine) closeIdleHTTP() {
 		return
 	}
 	e.opts.HTTPClient.CloseIdleConnections()
+}
+
+// scheduleMemoryTrim runs a throttled asynchronous GC + OS memory release.
+// It uses real wall-clock time so fake clocks in tests do not disable it.
+func (e *Engine) scheduleMemoryTrim() {
+	if e == nil {
+		return
+	}
+	now := time.Now()
+	e.memTrimMu.Lock()
+	if !e.lastMemTrim.IsZero() && now.Sub(e.lastMemTrim) < minMemTrimInterval {
+		e.memTrimMu.Unlock()
+		return
+	}
+	e.lastMemTrim = now
+	e.memTrimMu.Unlock()
+	go func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
 }
 
 func (e *Engine) setConnectingDetail(gen uint64, detail string) {
@@ -1110,51 +1153,90 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 }
 
 func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen uint64) {
-	interval := e.opts.IdleCheckInterval
-	if interval <= 0 {
-		interval = defaultIdleCheckInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-connCtx.Done():
-			return
-		case <-c.Done():
-			return
-		case <-ticker.C:
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
 		}
+	}
+	armTimer := func(d time.Duration) {
+		if timer == nil {
+			timer = time.NewTimer(d)
+			timerCh = timer.C
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+		timerCh = timer.C
+	}
+	defer stopTimer()
+
+	for {
 		e.mu.Lock()
 		if e.stopped || e.connGen != gen || e.ssh != c {
 			e.mu.Unlock()
 			return
 		}
-		if e.screenOn || e.idleTimeoutSeconds <= 0 {
+		if e.screenOn || e.idleTimeoutSeconds <= 0 || e.state != StateConnected {
+			// Zero polling wakeups while screen is on, timeout disabled, or
+			// outside CONNECTED.
 			e.mu.Unlock()
-			continue
-		}
-		timeout := time.Duration(e.idleTimeoutSeconds) * time.Second
-		if e.now().Sub(e.lastActivity) < timeout {
+			stopTimer()
+		} else {
+			now := e.now()
+			timeout := time.Duration(e.idleTimeoutSeconds) * time.Second
+			remaining := timeout - now.Sub(e.lastActivity)
+			if remaining <= 0 {
+				ssh, socksLn, cancel := e.detachActiveLocked()
+				e.state = StateStandby
+				e.detail = "Em espera (ocioso)"
+				e.lastSleep = now
+				e.lastError = ""
+				e.mu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+				if socksLn != nil {
+					_ = socksLn.Close()
+				}
+				if ssh != nil {
+					_ = ssh.Close()
+				}
+				e.closeIdleHTTP()
+				e.scheduleMemoryTrim()
+				e.emitStatus()
+				return
+			}
+			wait := remaining
+			// Only cap the wait when an explicit test/legacy check interval was
+			// configured; production leaves IdleCheckInterval at 0.
+			if ci := e.opts.IdleCheckInterval; ci > 0 && ci < wait {
+				wait = ci
+			}
 			e.mu.Unlock()
-			continue
+			armTimer(wait)
 		}
-		ssh, socksLn, cancel := e.detachActiveLocked()
-		e.state = StateStandby
-		e.detail = "Em espera (ocioso)"
-		e.lastSleep = e.now()
-		e.lastError = ""
-		e.mu.Unlock()
-		if cancel != nil {
-			cancel()
+		select {
+		case <-connCtx.Done():
+			return
+		case <-c.Done():
+			return
+		case <-e.idleSignal:
+		case <-timerCh:
 		}
-		if socksLn != nil {
-			_ = socksLn.Close()
-		}
-		if ssh != nil {
-			_ = ssh.Close()
-		}
-		e.emitStatus()
-		return
 	}
 }
 
@@ -1267,6 +1349,7 @@ func (e *Engine) SleepNow() error {
 	if ssh != nil {
 		_ = ssh.Close()
 	}
+	e.scheduleMemoryTrim()
 	e.emitStatus()
 	return nil
 }
@@ -1321,6 +1404,25 @@ func (e *Engine) NotifyNetworkChanged() {
 	}()
 }
 
+// SetUIObserverAttached controls whether activity (byte/connection counter)
+// updates are emitted to OnStatus. Lifecycle transitions, screen changes and
+// timeout changes are always emitted. Attaching resets the throttle and emits
+// a fresh status snapshot immediately.
+func (e *Engine) SetUIObserverAttached(attached bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.uiAttached = attached
+	if attached {
+		e.statusThrottleAt = time.Time{}
+	}
+	e.mu.Unlock()
+	if attached {
+		e.emitStatus()
+	}
+}
+
 // NotifyScreenState records the Android screen state used by smart idle sleep.
 func (e *Engine) NotifyScreenState(screenOn bool) {
 	e.mu.Lock()
@@ -1337,6 +1439,7 @@ func (e *Engine) NotifyScreenState(screenOn bool) {
 	}
 	e.mu.Unlock()
 	if changed {
+		e.signalIdle()
 		e.emitStatus()
 	}
 }
@@ -1348,8 +1451,12 @@ func (e *Engine) UpdateIdleTimeoutSeconds(seconds int) {
 		seconds = 0
 	}
 	e.mu.Lock()
+	changed := e.idleTimeoutSeconds != seconds
 	e.idleTimeoutSeconds = seconds
 	e.mu.Unlock()
+	if changed {
+		e.signalIdle()
+	}
 	e.emitStatus()
 }
 
@@ -1400,6 +1507,8 @@ func (e *Engine) Stop() error {
 		_ = ssh.Close()
 	}
 	e.wg.Wait()
+	e.closeIdleHTTP()
+	e.scheduleMemoryTrim()
 
 	e.mu.Lock()
 	e.state = StateStopped
@@ -1491,6 +1600,7 @@ func (e *Engine) FetchQuotasJSON(ctx context.Context) (string, error) {
 	if e == nil || e.controlPlane == nil {
 		return "", errors.New("tunnel: control plane is not configured")
 	}
+	defer e.closeIdleHTTP()
 	data, err := e.controlPlane.ReadQuotas(ctx)
 	if err != nil {
 		if errors.Is(err, r2crypt.ErrNotFound) {
@@ -1566,6 +1676,7 @@ func (e *Engine) emitStatus() {
 func (e *Engine) addBytes(channel string, tx, rx int64) {
 	total := tx + rx
 	now := e.now()
+	advanced := false
 	e.mu.Lock()
 	if ch, ok := e.channels[channel]; ok {
 		ch.tx += tx
@@ -1576,6 +1687,9 @@ func (e *Engine) addBytes(channel string, tx, rx int64) {
 		case channel == "socks5":
 			// Never interrupt reverse SOCKS5 egress with idle sleep.
 			e.lastActivity = now
+			if !e.screenOn && e.idleTimeoutSeconds > 0 {
+				advanced = true
+			}
 		case e.screenOn:
 			e.lastActivity = now
 			e.noiseWindowStart = time.Time{}
@@ -1592,17 +1706,37 @@ func (e *Engine) addBytes(channel string, tx, rx int64) {
 				e.lastActivity = now
 				e.noiseWindowStart = now
 				e.noiseWindowBytes = 0
+				if e.idleTimeoutSeconds > 0 {
+					advanced = true
+				}
 			}
 		}
 	}
 	e.mu.Unlock()
 	if total > 0 {
+		if advanced {
+			e.signalIdle()
+		}
 		e.maybeEmitStatus(now)
+	}
+}
+
+func (e *Engine) signalIdle() {
+	if e == nil || e.idleSignal == nil {
+		return
+	}
+	select {
+	case e.idleSignal <- struct{}{}:
+	default:
 	}
 }
 
 func (e *Engine) maybeEmitStatus(now time.Time) {
 	e.mu.Lock()
+	if !e.uiAttached {
+		e.mu.Unlock()
+		return
+	}
 	if !e.statusThrottleAt.IsZero() && now.Sub(e.statusThrottleAt) < statusThrottleInterval {
 		e.mu.Unlock()
 		return
@@ -1614,6 +1748,7 @@ func (e *Engine) maybeEmitStatus(now time.Time) {
 
 func (e *Engine) channelActive(channel string, delta int) {
 	now := e.now()
+	advanced := false
 	e.mu.Lock()
 	if ch, ok := e.channels[channel]; ok {
 		ch.active += delta
@@ -1623,9 +1758,15 @@ func (e *Engine) channelActive(channel string, delta int) {
 	}
 	if delta > 0 && (e.screenOn || channel == "socks5") {
 		e.lastActivity = now
+		if !e.screenOn && e.idleTimeoutSeconds > 0 {
+			advanced = true
+		}
 	}
 	e.mu.Unlock()
-	e.emitStatus()
+	if advanced {
+		e.signalIdle()
+	}
+	e.maybeEmitStatus(now)
 }
 
 // Sentinel errors used internally.

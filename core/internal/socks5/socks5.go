@@ -403,6 +403,15 @@ func replyCodeForDialError(err error) byte {
 	return repHostUnreachable
 }
 
+const relayBufSize = 32 * 1024
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, relayBufSize)
+		return &buf
+	},
+}
+
 // relay copies bytes bidirectionally between client and upstream, propagating
 // half-closes where supported. It returns client->upstream bytes (tx) and
 // upstream->client bytes (rx) once both directions have finished.
@@ -414,12 +423,16 @@ func relay(client, upstream net.Conn) (tx, rx int64) {
 	rxDone := make(chan copyResult, 1)
 
 	go func() {
-		n, _ := io.Copy(upstream, client)
+		bufPtr := relayBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(upstream, client, *bufPtr)
+		relayBufPool.Put(bufPtr)
 		closeWrite(upstream)
 		txDone <- copyResult{n: n}
 	}()
 	go func() {
-		n, _ := io.Copy(client, upstream)
+		bufPtr := relayBufPool.Get().(*[]byte)
+		n, _ := io.CopyBuffer(client, upstream, *bufPtr)
+		relayBufPool.Put(bufPtr)
 		closeWrite(client)
 		rxDone <- copyResult{n: n}
 	}()

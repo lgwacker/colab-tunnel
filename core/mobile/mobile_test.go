@@ -45,6 +45,7 @@ var (
 	_ func(*Engine) error           = (*Engine).SleepNow
 	_ func(*Engine)                 = (*Engine).NotifyNetworkChanged
 	_ func(*Engine, bool)           = (*Engine).NotifyScreenState
+	_ func(*Engine, bool)           = (*Engine).SetUIObserverAttached
 	_ func(*Engine, int32)          = (*Engine).UpdateIdleTimeoutSeconds
 	_ func(*Engine) string          = (*Engine).GetStatusJSON
 	_ func(*Engine) string          = (*Engine).GetCachedQuotasJSON
@@ -456,6 +457,67 @@ func TestMobileEngineLifecycleAndStatusJSON(t *testing.T) {
 	}
 }
 
+func TestMobileSetUIObserverAttached(t *testing.T) {
+	payload := fixturePayload()
+	payload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	payload.ReverseSocksPort = 0
+	payload.R2Crypt.PasswordIsObscured = false
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	listener := &recordingListener{}
+	eng, err := NewEngine(string(configJSON), t.TempDir(), listener)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Stop()
+
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	before := len(listener.snapshot())
+
+	// Attaching a UI observer must emit an immediate fresh status JSON.
+	eng.SetUIObserverAttached(true)
+	deadline := time.Now().Add(2 * time.Second)
+	var events []string
+	for {
+		events = listener.snapshot()
+		if len(events) > before || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(events) <= before {
+		t.Fatalf("SetUIObserverAttached(true) emitted no status event (before=%d, now=%d)", before, len(events))
+	}
+	latest := events[len(events)-1]
+	got := decodeWireStatus(t, latest)
+	if got.State != "STANDBY" || got.SessionName != "work" {
+		t.Fatalf("fresh status after attach = %+v, want STANDBY/work", got)
+	}
+	want := decodeWireStatus(t, eng.GetStatusJSON())
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("attached status event = %+v, want GetStatusJSON %+v", got, want)
+	}
+
+	// Detaching works cleanly and does not panic.
+	eng.SetUIObserverAttached(false)
+
+	// Nil and zero-value receivers must be safe no-ops.
+	var nilEng *Engine
+	nilEng.SetUIObserverAttached(true)
+	nilEng.SetUIObserverAttached(false)
+	zero := &Engine{}
+	zero.SetUIObserverAttached(true)
+	zero.SetUIObserverAttached(false)
+}
+
 func TestBuildOAuthURL(t *testing.T) {
 	const clientID = "1234-abc.apps.googleusercontent.com"
 	raw := BuildOAuthURL(clientID)
@@ -842,6 +904,7 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 		"SleepNow":                 "func(*mobile.Engine) error",
 		"NotifyNetworkChanged":     "func(*mobile.Engine)",
 		"NotifyScreenState":        "func(*mobile.Engine, bool)",
+		"SetUIObserverAttached":    "func(*mobile.Engine, bool)",
 		"UpdateIdleTimeoutSeconds": "func(*mobile.Engine, int32)",
 		"GetStatusJSON":            "func(*mobile.Engine) string",
 		"GetCachedQuotasJSON":      "func(*mobile.Engine) string",

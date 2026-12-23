@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lgwacker/colab-tunnel/core/internal/bundle"
@@ -37,9 +39,23 @@ var (
 	exchangeTokenURI   = colab.DefaultTokenURI
 )
 
+var runtimeTuningOnce sync.Once
+
+func configureMobileRuntime() {
+	runtimeTuningOnce.Do(func() {
+		debug.SetGCPercent(35)
+		debug.SetMemoryLimit(20 << 20)
+	})
+}
+
+func init() {
+	configureMobileRuntime()
+}
+
 // NewEngine parses the decrypted bundle payload JSON, creates the engine and
 // forwards status snapshots to listener. The engine starts in STOPPED.
 func NewEngine(configJSON string, stateDir string, listener StatusListener) (*Engine, error) {
+	configureMobileRuntime()
 	if strings.TrimSpace(configJSON) == "" {
 		return nil, errors.New("configuração vazia")
 	}
@@ -111,6 +127,14 @@ func (e *Engine) NotifyNetworkChanged() {
 		return
 	}
 	e.inner.NotifyNetworkChanged()
+}
+
+// SetUIObserverAttached records whether a UI status observer is attached.
+func (e *Engine) SetUIObserverAttached(attached bool) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	e.inner.SetUIObserverAttached(attached)
 }
 
 // NotifyScreenState records whether the Android screen is on.

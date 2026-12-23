@@ -56,8 +56,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.lgwacker.colabtunnel.BuildConfig
 import dev.lgwacker.colabtunnel.model.formatBytes
+import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.Vault
-import dev.lgwacker.colabtunnel.service.TunnelForegroundService
+import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
@@ -70,6 +71,8 @@ import java.io.File
 @Composable
 fun SettingsSheet(
     vault: Vault,
+    appPrefs: AppPrefs,
+    serviceClient: TunnelServiceClient,
     updateState: UpdateUiState,
     onCheckUpdates: () -> Unit,
     onStartUpdate: (ReleaseInfo) -> Unit,
@@ -86,6 +89,7 @@ fun SettingsSheet(
     var idleTimeout by remember { mutableStateOf(300) }
     var opencodeEnabled by remember { mutableStateOf(true) }
     var socksEnabled by remember { mutableStateOf(true) }
+    var autoStartOnBoot by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -105,6 +109,9 @@ fun SettingsSheet(
                 result.exceptionOrNull()?.message ?: "erro desconhecido"
             }"
         }
+        autoStartOnBoot = withContext(Dispatchers.IO) {
+            runCatching { appPrefs.isAutoStartOnBoot() }.getOrDefault(true)
+        }
         loading = false
     }
 
@@ -120,11 +127,12 @@ fun SettingsSheet(
                         opencodeEnabled = opencodeEnabled,
                         socksEnabled = socksEnabled,
                     )
+                    appPrefs.setAutoStartOnBoot(autoStartOnBoot)
                 }
             }
             saving = false
             if (result.isSuccess) {
-                TunnelForegroundService.startOrReload(context.applicationContext)
+                serviceClient.startOrReload()
                 Toast.makeText(context, "Configurações aplicadas", Toast.LENGTH_SHORT).show()
                 onDismiss()
             } else {
@@ -208,6 +216,16 @@ fun SettingsSheet(
                 checked = socksEnabled,
                 enabled = !loading && !saving,
                 onCheckedChange = { socksEnabled = it },
+            )
+
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
+
+            SettingsToggleRow(
+                title = "Iniciar em espera ao reiniciar",
+                subtitle = "Sobe automaticamente após reiniciar ou atualizar o app",
+                checked = autoStartOnBoot,
+                enabled = !loading && !saving,
+                onCheckedChange = { autoStartOnBoot = it },
             )
 
             errorMessage?.let { message ->
@@ -445,7 +463,7 @@ fun SettingsSheet(
                         confirmWipe = false
                         saving = true
                         errorMessage = null
-                        TunnelForegroundService.stop(context.applicationContext)
+                        serviceClient.stop()
                         scope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 runCatching { vault.clear() }

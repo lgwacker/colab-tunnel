@@ -120,9 +120,10 @@ import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
 import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
 import dev.lgwacker.colabtunnel.mobile.Mobile
+import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.OAuthCredentials
 import dev.lgwacker.colabtunnel.security.Vault
-import dev.lgwacker.colabtunnel.service.TunnelForegroundService
+import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
 import dev.lgwacker.colabtunnel.ui.theme.quotaProjectedBarColor
 import dev.lgwacker.colabtunnel.ui.theme.quotaStatusColor
@@ -141,9 +142,16 @@ private val TabularMonoStyle = TextStyle(
     fontFeatureSettings = "tnum",
 )
 
+/** Números tabulares em fonte proporcional para linhas de status sem desperdício de largura. */
+private val TabularSansStyle = TextStyle(
+    fontFeatureSettings = "tnum",
+)
+
 @Composable
 fun DashboardScreen(
     vault: Vault,
+    appPrefs: AppPrefs,
+    serviceClient: TunnelServiceClient,
     status: TunnelStatus,
     isServiceRunning: Boolean,
     quotasState: QuotasUiState,
@@ -161,7 +169,6 @@ fun DashboardScreen(
     onRefreshUpdatePermission: () -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val context = LocalContext.current
     val currentOnRefreshUpdatePermission by rememberUpdatedState(onRefreshUpdatePermission)
     val currentIsServiceRunning by rememberUpdatedState(isServiceRunning)
 
@@ -172,7 +179,7 @@ fun DashboardScreen(
                     currentOnRefreshUpdatePermission()
                     if (currentIsServiceRunning) {
                         // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
-                        TunnelForegroundService.syncScreenState(context)
+                        serviceClient.syncScreenState()
                     }
                 }
             }
@@ -214,7 +221,11 @@ fun DashboardScreen(
                     onInstallReadyApk = onInstallReadyApk,
                 )
             }
-            StatusHeroCard(status = status, isServiceRunning = isServiceRunning)
+            StatusHeroCard(
+                serviceClient = serviceClient,
+                status = status,
+                isServiceRunning = isServiceRunning,
+            )
             ChannelsCard(status = status)
             QuotasCard(quotasState = quotasState, onRefreshQuotas = onRefreshQuotas)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -227,6 +238,8 @@ fun DashboardScreen(
     if (showSettings) {
         SettingsSheet(
             vault = vault,
+            appPrefs = appPrefs,
+            serviceClient = serviceClient,
             updateState = updateState,
             onCheckUpdates = onCheckUpdates,
             onStartUpdate = onStartUpdate,
@@ -250,6 +263,7 @@ fun DashboardScreen(
     if (showOAuthDialog) {
         OAuthReauthDialog(
             vault = vault,
+            serviceClient = serviceClient,
             onDismiss = { onShowOAuthDialogChange(false) },
             onSuccess = { onShowOAuthDialogChange(false) },
         )
@@ -527,10 +541,10 @@ private fun UpdateBannerCard(
 
 @Composable
 private fun StatusHeroCard(
+    serviceClient: TunnelServiceClient,
     status: TunnelStatus,
     isServiceRunning: Boolean,
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val accent = tunnelStateColor(status.state)
     val showingActiveState = status.state == TunnelState.CONNECTED || status.state == TunnelState.CONNECTING
@@ -599,7 +613,7 @@ private fun StatusHeroCard(
                         } else {
                             formatIdleCountdown(status.idleTimeoutSeconds, status.idleTimeoutSeconds)
                         }
-                        "Dorme após $timeoutLabel ocioso"
+                        "Ocioso $timeoutLabel"
                     } else {
                         "Sono automático desativado"
                     }
@@ -624,7 +638,7 @@ private fun StatusHeroCard(
             }
             Text(
                 text = subtitle,
-                style = TabularMonoStyle,
+                style = TabularSansStyle,
                 fontSize = 13.sp,
                 color = TunnelColors.TextSecondary,
             )
@@ -632,11 +646,10 @@ private fun StatusHeroCard(
                 Spacer(Modifier.height(3.dp))
                 Text(
                     text = secondaryLine,
-                    style = TabularMonoStyle,
+                    style = TabularSansStyle,
                     fontSize = 12.sp,
                     color = TunnelColors.TextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    maxLines = 2,
                 )
             }
 
@@ -655,9 +668,9 @@ private fun StatusHeroCard(
                     label = if (showingActiveState) "Dormir" else "Conectar",
                     onClick = {
                         if (showingActiveState) {
-                            TunnelForegroundService.sleep(context)
+                            serviceClient.sleep()
                         } else {
-                            TunnelForegroundService.wake(context)
+                            serviceClient.wake()
                         }
                     },
                 )
@@ -666,16 +679,16 @@ private fun StatusHeroCard(
                     icon = Icons.Rounded.Refresh,
                     label = "Reconectar",
                     enabled = isServiceRunning || status.state != TunnelState.STOPPED,
-                    onClick = { TunnelForegroundService.reconnect(context) },
+                    onClick = { serviceClient.reconnect() },
                 )
                 Spacer(Modifier.weight(1f))
                 PowerCircleButton(
                     active = runningOrActive,
                     onClick = {
                         if (isServiceRunning || status.isRunning) {
-                            TunnelForegroundService.stop(context)
+                            serviceClient.stop()
                         } else {
-                            TunnelForegroundService.startStandby(context)
+                            serviceClient.startStandby()
                         }
                     },
                 )
@@ -1356,6 +1369,7 @@ private fun AdbCommandRow(
 @Composable
 private fun OAuthReauthDialog(
     vault: Vault,
+    serviceClient: TunnelServiceClient,
     onDismiss: () -> Unit,
     onSuccess: () -> Unit,
 ) {
@@ -1419,7 +1433,7 @@ private fun OAuthReauthDialog(
             }
             busy = false
             if (result.isSuccess) {
-                TunnelForegroundService.startOrReload(context.applicationContext)
+                serviceClient.startOrReload()
                 onSuccess()
             } else {
                 errorMessage = "Falha ao trocar o código OAuth: ${

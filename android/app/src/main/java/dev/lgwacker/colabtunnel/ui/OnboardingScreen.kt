@@ -63,7 +63,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.Vault
-import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -78,6 +77,7 @@ private const val MAX_BUNDLE_BYTES = 8 * 1024 * 1024
 fun OnboardingScreen(
     vault: Vault,
     initialError: String?,
+    onStartOrReloadTunnel: () -> Unit,
     onImported: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -127,7 +127,7 @@ fun OnboardingScreen(
             busy = false
             if (result.isSuccess) {
                 passphrase = ""
-                TunnelForegroundService.startOrReload(context.applicationContext)
+                onStartOrReloadTunnel()
                 onImported()
             } else {
                 errorMessage = buildOnboardingError(result.exceptionOrNull())

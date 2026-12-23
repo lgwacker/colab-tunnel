@@ -28,6 +28,8 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
 
+        resourceConfigurations += listOf("pt", "en")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
