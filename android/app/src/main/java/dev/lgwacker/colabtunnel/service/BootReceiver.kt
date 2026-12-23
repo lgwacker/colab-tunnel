@@ -6,6 +6,8 @@ import android.content.Intent
 import android.util.Log
 import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.Vault
+import dev.lgwacker.colabtunnel.updater.AppUpdater
+import java.io.File
 
 /**
  * Restarts the tunnel in standby after boot / quickboot / package update when
@@ -16,6 +18,9 @@ class BootReceiver : BroadcastReceiver() {
         val action = intent.action ?: return
         if (action !in HANDLED_ACTIONS) return
         val appContext = context.applicationContext
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            cleanupCachedUpdateApks(appContext.cacheDir)
+        }
         val prefs = AppPrefs(appContext)
         if (!prefs.isAutoStartOnBoot()) return
         val vault = Vault(appContext)
@@ -52,5 +57,18 @@ class BootReceiver : BroadcastReceiver() {
             ACTION_HTC_QUICKBOOT_POWERON,
             Intent.ACTION_MY_PACKAGE_REPLACED,
         )
+
+        internal fun cleanupCachedUpdateApks(cacheDir: File?) {
+            if (cacheDir == null) return
+            val updatesDir = File(cacheDir, AppUpdater.UPDATES_CACHE_SUBDIR)
+            if (!updatesDir.exists()) return
+            try {
+                if (!updatesDir.deleteRecursively()) {
+                    Log.w(TAG, "Não foi possível limpar completamente o cache de atualizações")
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao limpar o cache de atualizações", t)
+            }
+        }
     }
 }

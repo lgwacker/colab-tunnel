@@ -1152,6 +1152,16 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 	return nil
 }
 
+// activeConnectionsLocked returns the total number of active proxied
+// connections across every channel. The caller must hold e.mu.
+func (e *Engine) activeConnectionsLocked() int {
+	total := 0
+	for _, ch := range e.channels {
+		total += ch.active
+	}
+	return total
+}
+
 func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen uint64) {
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -1190,9 +1200,11 @@ func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen u
 			e.mu.Unlock()
 			return
 		}
-		if e.screenOn || e.idleTimeoutSeconds <= 0 || e.state != StateConnected {
-			// Zero polling wakeups while screen is on, timeout disabled, or
-			// outside CONNECTED.
+		if (e.screenOn && e.activeConnectionsLocked() > 0) || e.idleTimeoutSeconds <= 0 || e.state != StateConnected {
+			// Pause the idle timer only while the screen is on with active
+			// connections (traffic is user-visible), timeout is disabled, or
+			// outside CONNECTED. With screen on and zero active connections the
+			// idle countdown keeps running so a forgotten wake/idle UI sleeps.
 			e.mu.Unlock()
 			stopTimer()
 		} else {
@@ -1430,11 +1442,20 @@ func (e *Engine) NotifyScreenState(screenOn bool) {
 	prev := e.screenOn
 	e.screenOn = screenOn
 	if changed {
-		e.noiseWindowStart = time.Time{}
-		e.noiseWindowBytes = 0
 		if prev && !screenOn {
-			// Start the full idle grace period cleanly from screen-off.
-			e.lastActivity = e.now()
+			if e.activeConnectionsLocked() > 0 {
+				// The idle timer was paused while connections were active; start
+				// a fresh full grace period from screen-off.
+				e.lastActivity = e.now()
+				e.noiseWindowStart = time.Time{}
+				e.noiseWindowBytes = 0
+			}
+			// Otherwise the idle countdown was already running while the screen
+			// was on with no active connections: preserve elapsed idle time.
+		} else {
+			// Screen turned on: discard any noise accumulation from screen-off.
+			e.noiseWindowStart = time.Time{}
+			e.noiseWindowBytes = 0
 		}
 	}
 	e.mu.Unlock()
@@ -1676,7 +1697,8 @@ func (e *Engine) emitStatus() {
 func (e *Engine) addBytes(channel string, tx, rx int64) {
 	total := tx + rx
 	now := e.now()
-	advanced := false
+	activityUpdated := false
+	shouldSignal := false
 	e.mu.Lock()
 	if ch, ok := e.channels[channel]; ok {
 		ch.tx += tx
@@ -1687,13 +1709,12 @@ func (e *Engine) addBytes(channel string, tx, rx int64) {
 		case channel == "socks5":
 			// Never interrupt reverse SOCKS5 egress with idle sleep.
 			e.lastActivity = now
-			if !e.screenOn && e.idleTimeoutSeconds > 0 {
-				advanced = true
-			}
+			activityUpdated = true
 		case e.screenOn:
 			e.lastActivity = now
 			e.noiseWindowStart = time.Time{}
 			e.noiseWindowBytes = 0
+			activityUpdated = true
 		default:
 			if e.noiseWindowStart.IsZero() ||
 				now.Sub(e.noiseWindowStart) >= e.opts.IdleNoiseWindow ||
@@ -1706,15 +1727,16 @@ func (e *Engine) addBytes(channel string, tx, rx int64) {
 				e.lastActivity = now
 				e.noiseWindowStart = now
 				e.noiseWindowBytes = 0
-				if e.idleTimeoutSeconds > 0 {
-					advanced = true
-				}
+				activityUpdated = true
 			}
+		}
+		if activityUpdated && !(e.screenOn && e.activeConnectionsLocked() > 0) && e.idleTimeoutSeconds > 0 {
+			shouldSignal = true
 		}
 	}
 	e.mu.Unlock()
 	if total > 0 {
-		if advanced {
+		if shouldSignal {
 			e.signalIdle()
 		}
 		e.maybeEmitStatus(now)
@@ -1748,22 +1770,35 @@ func (e *Engine) maybeEmitStatus(now time.Time) {
 
 func (e *Engine) channelActive(channel string, delta int) {
 	now := e.now()
-	advanced := false
+	shouldSignal := false
 	e.mu.Lock()
+	prevActive := e.activeConnectionsLocked()
 	if ch, ok := e.channels[channel]; ok {
 		ch.active += delta
 		if ch.active < 0 {
 			ch.active = 0
 		}
 	}
+	newActive := e.activeConnectionsLocked()
 	if delta > 0 && (e.screenOn || channel == "socks5") {
 		e.lastActivity = now
 		if !e.screenOn && e.idleTimeoutSeconds > 0 {
-			advanced = true
+			shouldSignal = true
 		}
 	}
+	if e.screenOn && prevActive > 0 && newActive == 0 {
+		// Last active connection just closed: start a fresh full idle grace
+		// period and discard screen-off noise accumulation.
+		e.lastActivity = now
+		e.noiseWindowStart = time.Time{}
+		e.noiseWindowBytes = 0
+		shouldSignal = true
+	} else if e.screenOn && prevActive == 0 && newActive > 0 {
+		// A connection became active while screen is on: stop the idle timer.
+		shouldSignal = true
+	}
 	e.mu.Unlock()
-	if advanced {
+	if shouldSignal {
 		e.signalIdle()
 	}
 	e.maybeEmitStatus(now)

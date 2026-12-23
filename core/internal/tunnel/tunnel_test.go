@@ -948,6 +948,38 @@ func echoThrough(t *testing.T, addr string, payload []byte) []byte {
 	return got
 }
 
+// holdActiveT3Conn opens a forwarded TCP connection through the t3 channel,
+// performs a 1-byte echo handshake, and waits until the engine accounts for the
+// expected number of active connections and handshake bytes. The caller owns
+// the returned conn and must close it.
+func holdActiveT3Conn(t *testing.T, env *testEnv, t3Addr string, wantActive int) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", t3Addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial active conn %s: %v", t3Addr, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := conn.Write([]byte("x")); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write active conn handshake: %v", err)
+	}
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(conn, one); err != nil {
+		_ = conn.Close()
+		t.Fatalf("read active conn handshake echo: %v", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	waitForCondition(t, 3*time.Second, "active connection accounting", func() bool {
+		st := env.engine.GetStatus()
+		ch := st.Channels["t3"]
+		return st.ActiveConnections == wantActive &&
+			ch.Active == wantActive &&
+			ch.TxBytes >= int64(wantActive) &&
+			ch.RxBytes >= int64(wantActive)
+	})
+	return conn
+}
+
 func waitForwardAddr(t *testing.T, srv *testSSHServer) string {
 	t.Helper()
 	var addr string
@@ -1539,7 +1571,11 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	}
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
 
-	// Screen on: stays connected past idle timeout.
+	// Hold an active TCP connection: screen on with active connections pauses
+	// the idle timer, so it stays connected past the idle timeout.
+	activeConn := holdActiveT3Conn(t, env, t3Addr, 1)
+	defer activeConn.Close()
+	t3Bytes := int64(1) // 1-byte echo handshake on activeConn
 	clk.Advance(600 * time.Second)
 	time.Sleep(120 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
@@ -1552,12 +1588,16 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 		t.Fatalf("dial calls = %d, want 1", dial)
 	}
 
-	// Screen off starts a fresh idleTimeout grace period: it must not sleep
-	// immediately even though the fake clock was already past idleTimeout.
+	// Screen off with an active connection starts a fresh idleTimeout grace
+	// period: it must not sleep immediately even though the fake clock was
+	// already past idleTimeout.
 	env.engine.NotifyScreenState(false)
 	time.Sleep(120 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected || st.ScreenOn {
 		t.Fatalf("state right after screen off = %+v, want CONNECTED with screen_on=false", st)
+	}
+	if st := env.engine.GetStatus(); st.LastActivityUnix != clk.Now().Unix() {
+		t.Fatalf("last_activity_unix = %d right after screen off, want %d", st.LastActivityUnix, clk.Now().Unix())
 	}
 	if st := env.engine.GetStatus(); st.LastSleepUnix != 0 {
 		t.Fatalf("last_sleep_unix = %d before any sleep, want 0", st.LastSleepUnix)
@@ -1577,8 +1617,14 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 		t.Fatalf("idle sleep dialed SSH again: %d", dial)
 	}
 
+	// Close the held connection cleanly before re-waking.
+	_ = activeConn.Close()
+	waitForCondition(t, 3*time.Second, "active connection released after idle sleep", func() bool {
+		s := env.engine.GetStatus()
+		return s.ActiveConnections == 0 && s.Channels["t3"].Active == 0
+	})
+
 	// Local listeners stay open; next TCP request re-wakes SSH transparently.
-	var t3Bytes int64
 	reWakePayload := []byte("rewake-after-idle-sleep")
 	if got := echoThrough(t, t3Addr, reWakePayload); !bytes.Equal(got, reWakePayload) {
 		t.Fatalf("rewake echo mismatch: %q", got)
@@ -1856,12 +1902,16 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		if err := env.engine.StartStandby(); err != nil {
 			t.Fatalf("StartStandby: %v", err)
 		}
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
 		if err := env.engine.WakeNow(); err != nil {
 			t.Fatalf("WakeNow: %v", err)
 		}
 		waitForState(t, env.engine, StateConnected, 2*time.Second)
 
-		// Screen on for 3x idleTimeout with zero traffic: never sleeps.
+		// Hold an active connection while screen on: the timer stays paused, so
+		// 3x idleTimeout with zero traffic never sleeps.
+		activeConn := holdActiveT3Conn(t, env, t3Addr, 1)
+		defer activeConn.Close()
 		clk.Advance(180 * time.Second)
 		time.Sleep(120 * time.Millisecond)
 		st := env.engine.GetStatus()
@@ -1872,7 +1922,9 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 			t.Fatalf("last_sleep_unix = %d with screen on, want 0", st.LastSleepUnix)
 		}
 
-		// Screen off starts a fresh full idleTimeout countdown.
+		// Screen off while the connection is active starts a fresh full
+		// idleTimeout countdown; with the screen off the idle timer runs even
+		// while a connection remains active.
 		env.engine.NotifyScreenState(false)
 		screenOffAt := clk.Now()
 		if st := env.engine.GetStatus(); st.LastActivityUnix != screenOffAt.Unix() {
@@ -1895,6 +1947,11 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		if st.LastSleepUnix <= screenOffAt.Unix() {
 			t.Fatalf("last_sleep_unix = %d, want after screen-off %d", st.LastSleepUnix, screenOffAt.Unix())
 		}
+		_ = activeConn.Close()
+		waitForCondition(t, 3*time.Second, "active connection released after sleep", func() bool {
+			s := env.engine.GetStatus()
+			return s.ActiveConnections == 0 && s.Channels["t3"].Active == 0
+		})
 	})
 
 	t.Run("e_reconnect_preserves_last_sleep_and_sleepnow_records_it", func(t *testing.T) {
@@ -1968,6 +2025,229 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		}
 		if st.LastSleepUnix != manualSleepAt.Unix() {
 			t.Fatalf("last_sleep_unix = %d after stopped SleepNow, want %d", st.LastSleepUnix, manualSleepAt.Unix())
+		}
+	})
+}
+
+func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
+	t.Run("a_screen_on_zero_active_sleeps_after_timeout", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		st := waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if !st.ScreenOn || st.ActiveConnections != 0 {
+			t.Fatalf("initial status = %+v, want screen on with 0 active connections", st)
+		}
+
+		clk.Advance(59 * time.Second)
+		time.Sleep(120 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state at 59s with screen on and 0 active = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d at 59s, want 0", st.LastSleepUnix)
+		}
+
+		clk.Advance(2 * time.Second) // 61s total
+		st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if !st.ScreenOn {
+			t.Fatal("screen_on = false after idle sleep, want true")
+		}
+		if st.ConnectedSinceUnix != 0 {
+			t.Fatalf("connected_since_unix = %d after idle sleep, want 0", st.ConnectedSinceUnix)
+		}
+		if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("idle sleep dialed SSH again: %d", dial)
+		}
+	})
+
+	t.Run("a2_screen_on_zero_active_event_driven_timer_fires_at_1s", func(t *testing.T) {
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 1
+			env.opts.IdleCheckInterval = 0
+		})
+		if env.engine.opts.IdleCheckInterval != 0 {
+			t.Fatalf("IdleCheckInterval = %v, want 0 in production mode", env.engine.opts.IdleCheckInterval)
+		}
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		st := waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if !st.ScreenOn || st.ActiveConnections != 0 {
+			t.Fatalf("initial status = %+v, want screen on with 0 active connections", st)
+		}
+		start := time.Now()
+		st = waitForState(t, env.engine, StateStandby, 4*time.Second)
+		elapsed := time.Since(start)
+		if elapsed < 800*time.Millisecond || elapsed > 3*time.Second {
+			t.Fatalf("idle standby after %v with screen on and 0 active, want ~1s", elapsed)
+		}
+		if !st.ScreenOn {
+			t.Fatal("screen_on = false after idle sleep, want true")
+		}
+		if st.ConnectedSinceUnix != 0 {
+			t.Fatalf("connected_since_unix = %d after idle sleep, want 0", st.ConnectedSinceUnix)
+		}
+		if st.LastSleepUnix <= 0 {
+			t.Fatalf("last_sleep_unix = %d after idle sleep, want > 0", st.LastSleepUnix)
+		}
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls after idle sleep = %d, want 1", dial)
+		}
+	})
+
+	t.Run("b_screen_on_active_pauses_then_grace_window_on_last_close", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		st := waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if !st.ScreenOn || st.ActiveConnections != 0 {
+			t.Fatalf("initial status = %+v, want screen on with 0 active connections", st)
+		}
+
+		// Advance mid-countdown with 0 active connections, then open conn 1:
+		// opening an active connection pauses the timer immediately.
+		clk.Advance(40 * time.Second)
+		conn1 := holdActiveT3Conn(t, env, t3Addr, 1)
+		defer conn1.Close()
+		clk.Advance(180 * time.Second)
+		time.Sleep(120 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state after 180s with 1 active conn = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d with 1 active conn, want 0", st.LastSleepUnix)
+		}
+
+		// A second connection and closing the first (2 -> 1) must keep the
+		// timer paused for another 180s.
+		conn2 := holdActiveT3Conn(t, env, t3Addr, 2)
+		defer conn2.Close()
+		_ = conn1.Close()
+		waitForCondition(t, 3*time.Second, "active connections drop from 2 to 1", func() bool {
+			s := env.engine.GetStatus()
+			return s.ActiveConnections == 1 && s.Channels["t3"].Active == 1
+		})
+		clk.Advance(180 * time.Second)
+		time.Sleep(120 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state after 180s with 1 active conn remaining = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d with 1 active conn remaining, want 0", st.LastSleepUnix)
+		}
+
+		// Closing the last connection (1 -> 0) resets lastActivity to now and
+		// starts a fresh idleTimeout grace period: it must never sleep
+		// immediately.
+		closeAt := clk.Now()
+		_ = conn2.Close()
+		waitForCondition(t, 3*time.Second, "active connections drop to 0", func() bool {
+			s := env.engine.GetStatus()
+			return s.ActiveConnections == 0 && s.Channels["t3"].Active == 0
+		})
+		st = env.engine.GetStatus()
+		if st.LastActivityUnix != closeAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after last close, want %d", st.LastActivityUnix, closeAt.Unix())
+		}
+		if st.State != StateConnected || st.LastSleepUnix != 0 {
+			t.Fatalf("state right after last close = %+v, want CONNECTED with last_sleep_unix=0", st)
+		}
+		time.Sleep(120 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected || st.LastSleepUnix != 0 {
+			t.Fatalf("state 120ms after last close = %+v, want CONNECTED with last_sleep_unix=0", st)
+		}
+		clk.Advance(59 * time.Second)
+		time.Sleep(100 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state 59s after last close = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d 59s after last close, want 0", st.LastSleepUnix)
+		}
+		clk.Advance(2 * time.Second) // 61s after last close
+		st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+	})
+
+	t.Run("c_screen_on_zero_active_screen_off_preserves_countdown", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		st := waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if !st.ScreenOn || st.ActiveConnections != 0 {
+			t.Fatalf("initial status = %+v, want screen on with 0 active connections", st)
+		}
+		wakeAt := clk.Now()
+		if st.LastActivityUnix != wakeAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after wake, want %d", st.LastActivityUnix, wakeAt.Unix())
+		}
+
+		// With 0 active connections, turning the screen off preserves the
+		// elapsed idle countdown rather than resetting it.
+		clk.Advance(40 * time.Second)
+		env.engine.NotifyScreenState(false)
+		st = env.engine.GetStatus()
+		if st.LastActivityUnix != wakeAt.Unix() {
+			t.Fatalf("last_activity_unix = %d after screen off with 0 active, want preserved %d", st.LastActivityUnix, wakeAt.Unix())
+		}
+		if st.ScreenOn {
+			t.Fatal("screen_on = true after NotifyScreenState(false)")
+		}
+		if st.State != StateConnected || st.LastSleepUnix != 0 {
+			t.Fatalf("state right after screen off = %+v, want CONNECTED with last_sleep_unix=0", st)
+		}
+		clk.Advance(19 * time.Second) // 59s total since wake, 19s after screen off
+		time.Sleep(100 * time.Millisecond)
+		st = env.engine.GetStatus()
+		if st.State != StateConnected {
+			t.Fatalf("state 19s after screen off (59s total) = %q, want CONNECTED", st.State)
+		}
+		if st.LastSleepUnix != 0 {
+			t.Fatalf("last_sleep_unix = %d at 59s total, want 0", st.LastSleepUnix)
+		}
+		clk.Advance(2 * time.Second) // 61s total since wake, 21s after screen off
+		st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+			t.Fatalf("last_sleep_unix = %d, want %d", st.LastSleepUnix, clk.Now().Unix())
+		}
+		if st.ConnectedSinceUnix != 0 {
+			t.Fatalf("connected_since_unix = %d after idle sleep, want 0", st.ConnectedSinceUnix)
 		}
 	})
 }
@@ -3181,13 +3461,17 @@ func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
 	if err := env.engine.StartStandby(); err != nil {
 		t.Fatalf("StartStandby: %v", err)
 	}
+	t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
 	if err := env.engine.WakeNow(); err != nil {
 		t.Fatalf("WakeNow: %v", err)
 	}
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
 
-	// Screen on: no timer is armed, so the tunnel must stay CONNECTED well
-	// past the 1s idle timeout.
+	// Hold an active connection: screen on with active connections pauses the
+	// event-driven idle timer, so the tunnel must stay CONNECTED well past the
+	// 1s idle timeout.
+	activeConn := holdActiveT3Conn(t, env, t3Addr, 1)
+	defer activeConn.Close()
 	time.Sleep(1200 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
 		t.Fatalf("state with screen on after 1.2s (timeout 1s) = %q, want CONNECTED", st.State)
@@ -3196,7 +3480,8 @@ func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
 		t.Fatalf("last_sleep_unix = %d with screen on, want 0", st.LastSleepUnix)
 	}
 
-	// Screen off: the event-driven timer must sleep accurately at ~1s, not
+	// Screen off with the active connection still open resets the grace period:
+	// the event-driven timer must sleep accurately at ~1s after screen off, not
 	// immediately and not via a 5s polling fallback.
 	env.engine.NotifyScreenState(false)
 	offAt := time.Now()
@@ -3218,6 +3503,11 @@ func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
 	if dial, _, _, _ := env.counts(); dial != 1 {
 		t.Fatalf("dial calls after idle sleep = %d, want 1", dial)
 	}
+	_ = activeConn.Close()
+	waitForCondition(t, 3*time.Second, "active connection released after sleep", func() bool {
+		s := env.engine.GetStatus()
+		return s.ActiveConnections == 0 && s.Channels["t3"].Active == 0
+	})
 }
 
 func TestUIObserverDetachedSuppressesActivityStatus(t *testing.T) {
