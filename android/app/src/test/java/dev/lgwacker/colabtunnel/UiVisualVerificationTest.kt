@@ -4,11 +4,13 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.ViewTreeObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
@@ -24,7 +26,11 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
+import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
+import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
+import dev.lgwacker.colabtunnel.devicecontrol.AuditOutcome
 import dev.lgwacker.colabtunnel.model.ChannelStatus
+import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.QuotaStatus
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
@@ -36,6 +42,8 @@ import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.DashboardScreen
+import dev.lgwacker.colabtunnel.ui.DeviceControlCard
+import dev.lgwacker.colabtunnel.ui.DeviceControlSheet
 import dev.lgwacker.colabtunnel.ui.OnboardingScreen
 import dev.lgwacker.colabtunnel.ui.theme.ColabTunnelTheme
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
@@ -57,6 +65,7 @@ import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.io.FileOutputStream
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -112,6 +121,28 @@ class UiVisualVerificationTest {
 
     private fun epochForLocalTime(hour: Int, minute: Int): Long =
         ZonedDateTime.of(2026, 4, 10, hour, minute, 0, 0, ZoneId.systemDefault()).toEpochSecond()
+
+    private fun waitForUiCondition(
+        description: String,
+        timeoutMillis: Long = 30_000L,
+        condition: () -> Boolean,
+    ) {
+        try {
+            composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                if (condition()) {
+                    true
+                } else {
+                    Thread.sleep(15L)
+                    Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
+                    composeTestRule.mainClock.advanceTimeByFrame()
+                    false
+                }
+            }
+        } catch (e: ComposeTimeoutException) {
+            throw AssertionError("Timed out waiting for: $description", e)
+        }
+    }
 
     private fun connectedStatus(): TunnelStatus {
         val nowUnix = System.currentTimeMillis() / 1000L
@@ -292,6 +323,8 @@ class UiVisualVerificationTest {
                     status = status,
                     isServiceRunning = true,
                     quotasState = quotasState,
+                    deviceControlState = DeviceControlUiState(),
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
                     onRefreshQuotas = {},
                     showOAuthDialog = false,
                     onShowOAuthDialogChange = {},
@@ -350,6 +383,8 @@ class UiVisualVerificationTest {
                     status = status,
                     isServiceRunning = true,
                     quotasState = quotasState,
+                    deviceControlState = DeviceControlUiState(),
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
                     onRefreshQuotas = {},
                     showOAuthDialog = false,
                     onShowOAuthDialogChange = {},
@@ -411,6 +446,8 @@ class UiVisualVerificationTest {
                     status = status,
                     isServiceRunning = true,
                     quotasState = quotasState,
+                    deviceControlState = DeviceControlUiState(),
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
                     onRefreshQuotas = {},
                     showOAuthDialog = false,
                     onShowOAuthDialogChange = {},
@@ -429,8 +466,7 @@ class UiVisualVerificationTest {
 
         composeTestRule.onNodeWithContentDescription("Configurações").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition("settings sheet open") {
             composeTestRule.onAllNodesWithText("Timeout de ociosidade")
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -442,8 +478,7 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar").assertIsDisplayed()
 
         // Wait for the sheet's initial vault/prefs load to settle so the captured frame is deterministic.
-        composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+        waitForUiCondition("settings sheet initial load") {
             composeTestRule.onAllNodes(hasText("Salvar e aplicar") and isEnabled())
                 .fetchSemanticsNodes()
                 .isNotEmpty()
@@ -464,6 +499,328 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Verificar atualizações").performClick()
         composeTestRule.waitForIdle()
         assertEquals(1, checkUpdatesClicks)
+    }
+
+    @Test
+    fun dashboardScreen_deviceControlArmed_rendersCardCountdownAndKillSwitch() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vault = Vault(application)
+        val appPrefs = AppPrefs(application)
+        val serviceClient = TunnelServiceClient(application)
+        val status = connectedStatus()
+        val quotasState = quotasUiState()
+        val armedState = DeviceControlUiState(
+            armed = true,
+            remainingSeconds = 14 * 60,
+            accessibilityConnected = true,
+            tier2RequireConfirm = true,
+            disarmOnLock = true,
+            ttlMinutes = 15,
+        )
+        var showCardOnly by mutableStateOf(false)
+        var authCalled = false
+        var armClicks = 0
+        var disarmClicks = 0
+        var sheetClicks = 0
+
+        appPrefs.setDeviceControlEnabled(true)
+        Settings.Secure.putInt(
+            application.contentResolver,
+            Settings.Secure.ACCESSIBILITY_ENABLED,
+            1,
+        )
+        Settings.Secure.putString(
+            application.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "${application.packageName}/dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService",
+        )
+
+        composeTestRule.setContent {
+            ColabTunnelTheme {
+                if (!showCardOnly) {
+                    DashboardScreen(
+                        vault = vault,
+                        appPrefs = appPrefs,
+                        serviceClient = serviceClient,
+                        status = status,
+                        isServiceRunning = true,
+                        quotasState = quotasState,
+                        deviceControlState = armedState,
+                        onAuthenticate = { _, _, _, _ -> authCalled = true },
+                        onRefreshQuotas = {},
+                        showOAuthDialog = false,
+                        onShowOAuthDialogChange = {},
+                        showSettings = false,
+                        onShowSettingsChange = {},
+                        onReimportBundle = {},
+                        onVaultWiped = {},
+                        updateState = UpdateUiState.Idle,
+                        onCheckUpdates = {},
+                        onStartUpdate = {},
+                        onInstallReadyApk = { _, _ -> },
+                        onRefreshUpdatePermission = {},
+                    )
+                } else {
+                    DeviceControlCard(
+                        state = armedState,
+                        accessibilityEnabled = true,
+                        onArm = { armClicks += 1 },
+                        onDisarm = { disarmClicks += 1 },
+                        onOpenSheet = { sheetClicks += 1 },
+                    )
+                }
+            }
+        }
+
+        waitForUiCondition("device control card armed") {
+            composeTestRule.onAllNodesWithText("Controle Remoto (IA)")
+                .fetchSemanticsNodes()
+                .isNotEmpty() &&
+                composeTestRule.onAllNodesWithText("Parar")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithText("Controle Remoto (IA)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Armado").assertIsDisplayed()
+        composeTestRule.onNodeWithText("14m", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Parar").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Acessibilidade inativa", substring = true).assertDoesNotExist()
+
+        val armedBitmap = withRobolectricFrameCommit {
+            composeTestRule.onRoot().captureToImage().asAndroidBitmap()
+        }
+        savePng(armedBitmap, "05-dashboard-device-control-armed.png")
+
+        // 1-tap Kill Switch: "Parar" must disarm directly, without biometric authentication.
+        showCardOnly = true
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Parar").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, disarmClicks)
+        assertEquals(0, armClicks)
+        assertEquals(0, sheetClicks)
+        assertFalse("1-tap kill switch must not trigger biometric authentication", authCalled)
+    }
+
+    @Test
+    fun deviceControlSheet_guidedOnboarding_rendersStepsAndActions() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val appPrefs = AppPrefs(application)
+        val serviceClient = TunnelServiceClient(application)
+
+        appPrefs.setDeviceControlEnabled(true)
+
+        composeTestRule.setContent {
+            ColabTunnelTheme {
+                DeviceControlSheet(
+                    appPrefs = appPrefs,
+                    serviceClient = serviceClient,
+                    deviceControlState = DeviceControlUiState(
+                        armed = false,
+                        remainingSeconds = 0,
+                        accessibilityConnected = false,
+                        ttlMinutes = 15,
+                    ),
+                    accessibilityEnabled = false,
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
+                    onDeviceControlEnabledChange = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        waitForUiCondition("device control onboarding steps visible") {
+            composeTestRule.onAllNodesWithText("Ativação em 3 passos")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+        composeTestRule.waitForIdle()
+
+        // "Controle Remoto (IA)" appears in the sheet header and in the opt-in toggle row.
+        composeTestRule.onAllNodesWithText("Controle Remoto (IA)")[0]
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Ativação em 3 passos").assertIsDisplayed()
+
+        composeTestRule.onNodeWithText("Permitir configurações restritas")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Abrir detalhes do app")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Ativar Serviço de Acessibilidade")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Abrir Acessibilidade")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Adicionar bloco nas Configurações rápidas")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Adicionar bloco")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        // Keep the 3-step onboarding card in frame (header stays visible when already at scroll top).
+        composeTestRule.onNodeWithText("Ativação em 3 passos").performScrollTo()
+        composeTestRule.waitForIdle()
+
+        val onboardingBitmap = withRobolectricFrameCommit {
+            composeTestRule.onNode(isDialog()).captureToImage().asAndroidBitmap()
+        }
+        savePng(onboardingBitmap, "06-device-control-onboarding.png")
+
+        composeTestRule.onNodeWithText("Abrir detalhes do app")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Shadows.shadowOf(application).nextStartedActivity?.action,
+        )
+
+        composeTestRule.onNodeWithText("Abrir Acessibilidade")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(
+            Settings.ACTION_ACCESSIBILITY_SETTINGS,
+            Shadows.shadowOf(application).nextStartedActivity?.action,
+        )
+    }
+
+    @Test
+    fun deviceControlSheet_securityControlsAndAuditLog_renderCleanly() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val appPrefs = AppPrefs(application)
+        val serviceClient = TunnelServiceClient(application)
+        val auditStore = AuditLogStore(application)
+        val baseTs = 1_796_500_000L
+
+        appPrefs.setDeviceControlEnabled(true)
+        appPrefs.setDeviceControlTtlMinutes(15)
+        appPrefs.setDeviceControlRequireConfirmTier2(true)
+        appPrefs.setDeviceControlDisarmOnLock(true)
+        auditStore.append(
+            AuditEntry(
+                timestampUnix = baseTs - 120,
+                method = "GET",
+                path = "/v1/ui-tree",
+                targetPackage = "com.android.chrome",
+                summary = "ui-tree 24 nós truncado=false",
+                outcome = AuditOutcome.OK,
+            ),
+        )
+        auditStore.append(
+            AuditEntry(
+                timestampUnix = baseTs - 60,
+                method = "GET",
+                path = "/v1/screenshot",
+                targetPackage = "com.nu.production",
+                summary = "screenshot bloqueado (BLOCKED_SENSITIVE_APP)",
+                outcome = AuditOutcome.BLOCKED_TIER3,
+            ),
+        )
+        auditStore.append(
+            AuditEntry(
+                timestampUnix = baseTs - 15,
+                method = "POST",
+                path = "/v1/type",
+                targetPackage = "com.whatsapp",
+                summary = "aprovação negada",
+                outcome = AuditOutcome.DENIED,
+            ),
+        )
+
+        composeTestRule.setContent {
+            ColabTunnelTheme {
+                DeviceControlSheet(
+                    appPrefs = appPrefs,
+                    serviceClient = serviceClient,
+                    deviceControlState = DeviceControlUiState(
+                        armed = false,
+                        remainingSeconds = 0,
+                        accessibilityConnected = true,
+                        tier2RequireConfirm = true,
+                        disarmOnLock = true,
+                        ttlMinutes = 15,
+                    ),
+                    accessibilityEnabled = true,
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
+                    onDeviceControlEnabledChange = {},
+                    onDismiss = {},
+                )
+            }
+        }
+
+        waitForUiCondition("device control security section visible") {
+            composeTestRule.onAllNodesWithText("Segurança")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithText("Segurança").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("5m").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("15m").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("30m").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Confirmar escrita/clipboard")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Desarmar ao bloquear tela")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        composeTestRule.onNodeWithText("Apps Bloqueados (Tier 3)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Núcleo fixo (não removível)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("dev.lgwacker.colabtunnel")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("com.nu.production")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        // Frame the Security controls card (TTL chips + toggles) with the Tier 3 list starting below.
+        composeTestRule.onNodeWithText("Segurança").performScrollTo()
+        composeTestRule.waitForIdle()
+
+        val securityBitmap = withRobolectricFrameCommit {
+            composeTestRule.onNode(isDialog()).captureToImage().asAndroidBitmap()
+        }
+        savePng(securityBitmap, "08-device-control-security-controls.png")
+
+        composeTestRule.onNodeWithText("30m").performScrollTo().performClick()
+        waitForUiCondition("device control TTL preference updated to 30m") {
+            appPrefs.read().deviceControlTtlMinutes == 30
+        }
+        assertEquals(30, appPrefs.read().deviceControlTtlMinutes)
+
+        composeTestRule.onNodeWithText("Auditoria").performScrollTo().performClick()
+        waitForUiCondition("device control audit log visible") {
+            composeTestRule.onAllNodesWithText("Auditoria local")
+                .fetchSemanticsNodes()
+                .isNotEmpty() &&
+                composeTestRule.onAllNodesWithText("Bloqueado Tier 3")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithText("Auditoria local").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("OK").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Bloqueado Tier 3").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Negado").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("com.android.chrome").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("com.nu.production").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("com.whatsapp").performScrollTo().assertIsDisplayed()
+
+        val auditBitmap = withRobolectricFrameCommit {
+            composeTestRule.onNode(isDialog()).captureToImage().asAndroidBitmap()
+        }
+        savePng(auditBitmap, "07-device-control-security-audit.png")
     }
 }
 

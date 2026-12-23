@@ -28,6 +28,19 @@ type StatusListener interface {
 	OnStatusChanged(statusJSON string)
 }
 
+// DeviceControlResponse is the gomobile-friendly response returned by
+// DeviceControlHandler.
+type DeviceControlResponse struct {
+	StatusCode  int32
+	ContentType string
+	Body        []byte
+}
+
+// DeviceControlHandler handles remote device control requests while armed.
+type DeviceControlHandler interface {
+	HandleDeviceControl(method string, path string, body []byte) (*DeviceControlResponse, error)
+}
+
 // Engine is the Android-facing wrapper around tunnel.Engine.
 type Engine struct {
 	inner *tunnel.Engine
@@ -137,6 +150,40 @@ func (e *Engine) SetUIObserverAttached(attached bool) {
 	e.inner.SetUIObserverAttached(attached)
 }
 
+// SetDeviceControlHandler installs the handler used for armed remote device
+// control requests. Passing nil clears the handler (requests fail closed).
+func (e *Engine) SetDeviceControlHandler(h DeviceControlHandler) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	if h == nil {
+		e.inner.SetDeviceControlHandler(nil)
+		return
+	}
+	e.inner.SetDeviceControlHandler(func(ctx context.Context, method, path string, body []byte) (tunnel.DeviceControlResponse, error) {
+		resp, err := h.HandleDeviceControl(method, path, body)
+		if err != nil {
+			return tunnel.DeviceControlResponse{}, err
+		}
+		if resp == nil {
+			return tunnel.DeviceControlResponse{}, nil
+		}
+		return tunnel.DeviceControlResponse{
+			StatusCode:  int(resp.StatusCode),
+			ContentType: resp.ContentType,
+			Body:        resp.Body,
+		}, nil
+	})
+}
+
+// SetDeviceControlArmed arms or disarms remote device control.
+func (e *Engine) SetDeviceControlArmed(armed bool) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	e.inner.SetDeviceControlArmed(armed)
+}
+
 // NotifyScreenState records whether the Android screen is on.
 func (e *Engine) NotifyScreenState(screenOn bool) {
 	if e == nil || e.inner == nil {
@@ -160,7 +207,7 @@ func (e *Engine) UpdateIdleTimeoutSeconds(seconds int32) {
 // GetStatusJSON returns the current status snapshot as JSON.
 func (e *Engine) GetStatusJSON() string {
 	if e == nil || e.inner == nil {
-		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"last_sleep_unix":0,"channels":{},"last_error":""}`
+		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"device_control_armed":false,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"last_sleep_unix":0,"channels":{},"last_error":""}`
 	}
 	return e.inner.GetStatusJSON()
 }

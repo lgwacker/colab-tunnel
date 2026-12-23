@@ -41,6 +41,9 @@ jobs:
         working-directory: core
         run: go test -race -v ./...
 
+      - name: Test Python MCP server
+        run: python3 -m unittest discover -s mcp -v
+
   build-android:
     name: Build Android APK
     needs: test-go
@@ -360,7 +363,7 @@ jobs:
           done < <(
             for dir in local-s23-snapshots emulator; do
               if [ -d "$dir" ]; then
-                find "$dir" -type f \( -name '*.png' -o -name '*.mp4' \) -print0
+                find "$dir" -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.mp4' \) -print0
               fi
             done | sort -z
           )

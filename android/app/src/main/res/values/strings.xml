@@ -3,4 +3,9 @@
     <string name="app_name">Colab Tunnel</string>
     <string name="notification_channel_name">Túnel Colab</string>
     <string name="notification_channel_description">Status do túnel SSH sob demanda para a VM Colab</string>
+    <string name="accessibility_service_label">Controle Remoto Colab Tunnel</string>
+    <string name="accessibility_service_description">Permite que o controle remoto da IA execute toques, gestos, navegação e leitura da tela somente enquanto o Controle Remoto estiver armado por você no aparelho.</string>
+    <string name="tile_device_control_label">Controle IA</string>
+    <string name="approval_notification_channel_name">Aprovações do Controle IA</string>
+    <string name="approval_notification_channel_description">Pede sua confirmação antes de ações sensíveis de escrita ou área de transferência enviadas pela IA.</string>
 </resources>

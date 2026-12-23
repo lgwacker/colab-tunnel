@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -13,8 +14,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,6 +93,7 @@ type testSSHServer struct {
 	hostSigner      ssh.Signer
 	conns           map[ssh.Conn]struct{}
 	forwardLns      map[string]net.Listener
+	forwardAddrs    map[string]string
 	lastForwardAddr string
 	directCalls     int
 
@@ -112,6 +116,7 @@ func startTestSSHServer(t *testing.T, clientKey ssh.PublicKey) *testSSHServer {
 		hostSigner:    hostKP.signer,
 		conns:         make(map[ssh.Conn]struct{}),
 		forwardLns:    make(map[string]net.Listener),
+		forwardAddrs:  make(map[string]string),
 		closed:        make(chan struct{}),
 	}
 	s.wg.Add(1)
@@ -138,6 +143,12 @@ func (s *testSSHServer) ForwardAddr() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastForwardAddr
+}
+
+func (s *testSSHServer) ForwardAddrForPort(port int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.forwardAddrs[net.JoinHostPort("127.0.0.1", strconv.Itoa(port))]
 }
 
 func (s *testSSHServer) DirectCalls() int {
@@ -310,6 +321,7 @@ func (s *testSSHServer) handleGlobalRequests(sconn *ssh.ServerConn, reqs <-chan 
 			key := net.JoinHostPort(p.Addr, strconv.Itoa(int(p.Port)))
 			s.mu.Lock()
 			s.forwardLns[key] = ln
+			s.forwardAddrs[key] = ln.Addr().String()
 			s.lastForwardAddr = ln.Addr().String()
 			s.mu.Unlock()
 			mu.Lock()
@@ -334,6 +346,7 @@ func (s *testSSHServer) handleGlobalRequests(sconn *ssh.ServerConn, reqs <-chan 
 				s.mu.Lock()
 				ln := s.forwardLns[key]
 				delete(s.forwardLns, key)
+				delete(s.forwardAddrs, key)
 				s.mu.Unlock()
 				if ln != nil {
 					_ = ln.Close()
@@ -990,6 +1003,16 @@ func waitForwardAddr(t *testing.T, srv *testSSHServer) string {
 	return addr
 }
 
+func waitForwardAddrForPort(t *testing.T, srv *testSSHServer, port int) string {
+	t.Helper()
+	var addr string
+	waitForCondition(t, 3*time.Second, fmt.Sprintf("SSH tcpip-forward listener on port %d", port), func() bool {
+		addr = srv.ForwardAddrForPort(port)
+		return addr != ""
+	})
+	return addr
+}
+
 // socks5Connect performs the SOCKS5 greeting + CONNECT request and returns the
 // reply code after consuming the bound address.
 func socks5Connect(t *testing.T, conn net.Conn, atyp byte, host string, port uint16) byte {
@@ -1487,7 +1510,7 @@ func TestReverseSOCKS5OverSSH(t *testing.T) {
 		t.Fatalf("WakeNow: %v", err)
 	}
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
-	vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+	vmForwardAddr := waitForwardAddrForPort(t, env.sshSrv, env.cfg.ReverseSocksPort)
 
 	st := env.engine.GetStatus()
 	if !st.Channels["socks5"].Enabled || st.Channels["socks5"].Port != 49379 {
@@ -1555,6 +1578,644 @@ func TestReverseSOCKS5OverSSH(t *testing.T) {
 		t.Fatalf("blocked targets reached dialer: %v", dialedTargets)
 	}
 	dialMu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// Reverse device control HTTP server over SSH
+// ---------------------------------------------------------------------------
+
+const deviceControlDisarmedBody = `{"code":"DISARMED","error":"Controle remoto desarmado no dispositivo. Arme pelo Quick Settings Tile ou app."}`
+
+func newDeviceControlHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	tr := &http.Transport{Proxy: nil}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr, Timeout: 10 * time.Second}
+}
+
+func openDeviceControlRawKeepAlive(t *testing.T, addr, path, body string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial device control forward %s: %v", addr, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	req := fmt.Sprintf(
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s",
+		path, addr, len(body), body,
+	)
+	if _, err := io.WriteString(conn, req); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write device control request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("read device control response: %v", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		_ = conn.Close()
+		t.Fatalf("read device control response body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = conn.Close()
+		t.Fatalf("device control status = %d, want 200 (body=%s)", resp.StatusCode, respBody)
+	}
+	if string(respBody) != `{"ok":true}` {
+		_ = conn.Close()
+		t.Fatalf("device control body = %q, want {\"ok\":true}", respBody)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn
+}
+
+func waitGoroutinesAtMost(t *testing.T, max int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		got := runtime.NumGoroutine()
+		if got <= max {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine count = %d, want <= %d (possible leak)", got, max)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDeviceControlDisarmedFastReject(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, nil, clk)
+	var calls atomic.Int32
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _, _ string, _ []byte) (DeviceControlResponse, error) {
+		calls.Add(1)
+		return DeviceControlResponse{StatusCode: http.StatusOK, Body: []byte(`{"ok":true}`)}, nil
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	before := env.engine.GetStatus()
+	if before.DeviceControlArmed {
+		t.Fatalf("device_control_armed default = true, want false")
+	}
+	ch := before.Channels["device_control"]
+	if !ch.Enabled || ch.Port != bundle.DefaultDeviceControlPort {
+		t.Fatalf("device_control channel = %+v, want enabled port %d", ch, bundle.DefaultDeviceControlPort)
+	}
+	if before.LastActivityUnix == 0 {
+		t.Fatal("last_activity_unix = 0 after connect")
+	}
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+	client := newDeviceControlHTTPClient(t)
+
+	// Advance the fake clock so any accidental lastActivity update is visible.
+	clk.Advance(7 * time.Second)
+	resp, err := client.Post("http://"+dcAddr+"/mcp/tools", "application/json", strings.NewReader(`{"tool":"x"}`))
+	if err != nil {
+		t.Fatalf("disarmed request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read disarmed response: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("disarmed status = %d, want 403", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("disarmed Content-Type = %q, want application/json", got)
+	}
+	if string(body) != deviceControlDisarmedBody {
+		t.Fatalf("disarmed body = %q, want %q", body, deviceControlDisarmedBody)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("disarmed request invoked handler %d times, want 0", calls.Load())
+	}
+	after := env.engine.GetStatus()
+	if after.LastActivityUnix != before.LastActivityUnix {
+		t.Fatalf("last_activity_unix = %d after disarmed request, want unchanged %d", after.LastActivityUnix, before.LastActivityUnix)
+	}
+	if after.ActiveConnections != 0 || after.Channels["device_control"].Active != 0 {
+		t.Fatalf("disarmed request left active connections: %+v", after)
+	}
+	if ch := after.Channels["device_control"]; ch.TxBytes != 0 || ch.RxBytes != 0 {
+		t.Fatalf("disarmed request changed device_control bytes: %+v", ch)
+	}
+
+	// Armed with no handler installed must still fail closed with 403.
+	env.engine.SetDeviceControlHandler(nil)
+	env.engine.SetDeviceControlArmed(true)
+	if st := env.engine.GetStatus(); !st.DeviceControlArmed {
+		t.Fatalf("device_control_armed = false after SetDeviceControlArmed(true)")
+	}
+	resp, err = client.Post("http://"+dcAddr+"/mcp/tools", "application/json", strings.NewReader(`{"tool":"x"}`))
+	if err != nil {
+		t.Fatalf("armed nil-handler request: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read nil-handler response: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden || string(body) != deviceControlDisarmedBody {
+		t.Fatalf("nil-handler response = %d %q, want 403 %q", resp.StatusCode, body, deviceControlDisarmedBody)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("nil-handler request invoked handler %d times, want 0", calls.Load())
+	}
+}
+
+func TestDeviceControlArmedKeepAliveAndStats(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, nil, clk)
+
+	type receivedReq struct {
+		method string
+		path   string
+		body   string
+	}
+	var reqMu sync.Mutex
+	var received []receivedReq
+	var first atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	env.engine.SetDeviceControlHandler(func(_ context.Context, method, path string, body []byte) (DeviceControlResponse, error) {
+		reqMu.Lock()
+		received = append(received, receivedReq{method: method, path: path, body: string(body)})
+		reqMu.Unlock()
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+		switch path {
+		case "/mcp/first?x=1":
+			return DeviceControlResponse{
+				StatusCode:  http.StatusCreated,
+				ContentType: "application/json; charset=utf-8",
+				Body:        []byte(`{"n":1}`),
+			}, nil
+		case "/mcp/second":
+			return DeviceControlResponse{Body: []byte(`{"n":2}`)}, nil
+		default:
+			return DeviceControlResponse{}, fmt.Errorf("unexpected path %q", path)
+		}
+	})
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	env.engine.SetDeviceControlArmed(true)
+	st := env.engine.GetStatus()
+	if !st.DeviceControlArmed {
+		t.Fatal("device_control_armed = false after SetDeviceControlArmed(true)")
+	}
+	if ch := st.Channels["device_control"]; !ch.Enabled || ch.Port != bundle.DefaultDeviceControlPort {
+		t.Fatalf("device_control channel = %+v, want enabled port %d", ch, bundle.DefaultDeviceControlPort)
+	}
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+	tr := &http.Transport{Proxy: nil}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+
+	var gotConnCalls, newConns, reusedConns atomic.Int32
+	traceFor := func() *httptrace.ClientTrace {
+		return &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				gotConnCalls.Add(1)
+				if info.Reused {
+					reusedConns.Add(1)
+				} else {
+					newConns.Add(1)
+				}
+			},
+		}
+	}
+
+	const firstReqBody = `{"hello":"world"}`
+	req1, err := http.NewRequest(http.MethodPost, "http://"+dcAddr+"/mcp/first?x=1", strings.NewReader(firstReqBody))
+	if err != nil {
+		t.Fatalf("NewRequest first: %v", err)
+	}
+	req1 = req1.WithContext(httptrace.WithClientTrace(req1.Context(), traceFor()))
+	type doResult struct {
+		resp *http.Response
+		body string
+		err  error
+	}
+	res1Ch := make(chan doResult, 1)
+	go func() {
+		resp, err := client.Do(req1)
+		if err != nil {
+			res1Ch <- doResult{err: err}
+			return
+		}
+		respBody, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			res1Ch <- doResult{err: readErr}
+			return
+		}
+		res1Ch <- doResult{resp: resp, body: string(respBody)}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("device control handler was not invoked")
+	}
+	waitForCondition(t, 2*time.Second, "in-flight device control request accounting", func() bool {
+		s := env.engine.GetStatus()
+		return s.ActiveConnections == 1 && s.Channels["device_control"].Active == 1
+	})
+	close(release)
+	var res1 doResult
+	select {
+	case res1 = <-res1Ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first device control response timed out")
+	}
+	if res1.err != nil {
+		t.Fatalf("first device control request: %v", res1.err)
+	}
+	if res1.resp.StatusCode != http.StatusCreated {
+		t.Fatalf("first status = %d, want 201", res1.resp.StatusCode)
+	}
+	if got := res1.resp.Header.Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("first Content-Type = %q", got)
+	}
+	if res1.body != `{"n":1}` {
+		t.Fatalf("first body = %q, want {\"n\":1}", res1.body)
+	}
+
+	// The connection stays open (HTTP/1.1 keep-alive) but is idle between
+	// requests: it must not keep active_connections > 0.
+	waitForCondition(t, 3*time.Second, "idle keep-alive connection releases active count", func() bool {
+		s := env.engine.GetStatus()
+		return s.ActiveConnections == 0 && s.Channels["device_control"].Active == 0
+	})
+
+	clk.Advance(15 * time.Second)
+	const secondReqBody = `{"second":true}`
+	req2, err := http.NewRequest(http.MethodPut, "http://"+dcAddr+"/mcp/second", strings.NewReader(secondReqBody))
+	if err != nil {
+		t.Fatalf("NewRequest second: %v", err)
+	}
+	req2 = req2.WithContext(httptrace.WithClientTrace(req2.Context(), traceFor()))
+	resp2, err := client.Do(req2)
+	if err != nil {
+		t.Fatalf("second device control request: %v", err)
+	}
+	resp2Body, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read second response: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second default status = %d, want 200", resp2.StatusCode)
+	}
+	if got := resp2.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("second default Content-Type = %q, want application/json", got)
+	}
+	if string(resp2Body) != `{"n":2}` {
+		t.Fatalf("second body = %q, want {\"n\":2}", resp2Body)
+	}
+	if gotConnCalls.Load() != 2 || newConns.Load() != 1 || reusedConns.Load() != 1 {
+		t.Fatalf("HTTP connections got=%d new=%d reused=%d, want 2/1/1 (single keep-alive connection)",
+			gotConnCalls.Load(), newConns.Load(), reusedConns.Load())
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]receivedReq(nil), received...)
+	reqMu.Unlock()
+	if len(gotReqs) != 2 {
+		t.Fatalf("handler received %d requests, want 2", len(gotReqs))
+	}
+	wantReqs := []receivedReq{
+		{method: http.MethodPost, path: "/mcp/first?x=1", body: firstReqBody},
+		{method: http.MethodPut, path: "/mcp/second", body: secondReqBody},
+	}
+	for i, want := range wantReqs {
+		if gotReqs[i] != want {
+			t.Fatalf("handler request[%d] = %+v, want %+v", i, gotReqs[i], want)
+		}
+	}
+
+	wantTx := int64(len(`{"n":1}`) + len(`{"n":2}`))
+	wantRx := int64(len(firstReqBody) + len(secondReqBody))
+	waitForCondition(t, 3*time.Second, "device_control channel stats", func() bool {
+		s := env.engine.GetStatus()
+		ch := s.Channels["device_control"]
+		return ch.Active == 0 && s.ActiveConnections == 0 && ch.TxBytes == wantTx && ch.RxBytes == wantRx
+	})
+	if st := env.engine.GetStatus(); st.LastActivityUnix != clk.Now().Unix() {
+		t.Fatalf("last_activity_unix = %d, want %d after armed requests", st.LastActivityUnix, clk.Now().Unix())
+	}
+}
+
+func TestDeviceControlBodyLimitAndHandlerErrors(t *testing.T) {
+	env := newTestEnv(t, nil)
+	var calls atomic.Int32
+	var gotBodyLen atomic.Int64
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _ string, path string, body []byte) (DeviceControlResponse, error) {
+		calls.Add(1)
+		if path == "/error" {
+			return DeviceControlResponse{}, errors.New("boom")
+		}
+		gotBodyLen.Store(int64(len(body)))
+		return DeviceControlResponse{Body: []byte(`{"ok":true}`)}, nil
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	env.engine.SetDeviceControlArmed(true)
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+	client := newDeviceControlHTTPClient(t)
+
+	if deviceControlMaxBodyBytes != 256*1024 {
+		t.Fatalf("deviceControlMaxBodyBytes = %d, want 262144", deviceControlMaxBodyBytes)
+	}
+
+	// Body one byte over 256 KiB -> 413 JSON without invoking the handler.
+	oversized := bytes.Repeat([]byte("a"), deviceControlMaxBodyBytes+1)
+	resp, err := client.Post("http://"+dcAddr+"/mcp", "application/json", bytes.NewReader(oversized))
+	if err != nil {
+		t.Fatalf("oversized request: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read oversized response: %v", err)
+	}
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("oversized Content-Type = %q, want application/json", got)
+	}
+	const tooLargeBody = `{"code":"BODY_TOO_LARGE","error":"Request body exceeds 256 KiB limit"}`
+	if string(body) != tooLargeBody {
+		t.Fatalf("oversized body = %q, want %q", body, tooLargeBody)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("oversized request invoked handler %d times, want 0", calls.Load())
+	}
+
+	// Exactly 256 KiB is accepted and forwarded to the handler.
+	exact := bytes.Repeat([]byte("b"), deviceControlMaxBodyBytes)
+	resp, err = client.Post("http://"+dcAddr+"/mcp", "application/json", bytes.NewReader(exact))
+	if err != nil {
+		t.Fatalf("boundary request: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read boundary response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("boundary response = %d %q, want 200 {\"ok\":true}", resp.StatusCode, body)
+	}
+	if calls.Load() != 1 || gotBodyLen.Load() != deviceControlMaxBodyBytes {
+		t.Fatalf("boundary handler calls=%d bodyLen=%d, want 1/%d", calls.Load(), gotBodyLen.Load(), deviceControlMaxBodyBytes)
+	}
+
+	// Handler error -> 500 INTERNAL_ERROR JSON.
+	resp, err = client.Post("http://"+dcAddr+"/error", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("error-path request: %v", err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read error-path response: %v", err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("handler error status = %d, want 500", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("handler error Content-Type = %q, want application/json", got)
+	}
+	const internalErrorBody = `{"code":"INTERNAL_ERROR","error":"boom"}`
+	if string(body) != internalErrorBody {
+		t.Fatalf("handler error body = %q, want %q", body, internalErrorBody)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("handler calls = %d, want 2", calls.Load())
+	}
+}
+
+func TestDeviceControlCustomPort(t *testing.T) {
+	const customPort = 49412
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.DeviceControlPort = customPort
+	})
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _, _ string, _ []byte) (DeviceControlResponse, error) {
+		return DeviceControlResponse{Body: []byte(`{"ok":true}`)}, nil
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if ch := env.engine.GetStatus().Channels["device_control"]; !ch.Enabled || ch.Port != customPort {
+		t.Fatalf("device_control channel = %+v, want enabled port %d", ch, customPort)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, customPort)
+	if dcAddr == "" {
+		t.Fatalf("device control reverse listener not opened on custom port %d", customPort)
+	}
+	env.engine.SetDeviceControlArmed(true)
+	client := newDeviceControlHTTPClient(t)
+	resp, err := client.Post("http://"+dcAddr+"/mcp", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("custom port request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("custom port response = %d %q", resp.StatusCode, body)
+	}
+}
+
+func TestDeviceControlIdleSleepPausedWhileArmed(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.IdleTimeoutSeconds = 60
+	}, clk)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	env.engine.SetDeviceControlArmed(true)
+	env.engine.NotifyScreenState(false)
+	st := env.engine.GetStatus()
+	if !st.DeviceControlArmed || st.ScreenOn || st.ActiveConnections != 0 {
+		t.Fatalf("status after arming with screen off = %+v, want armed, screen off, 0 active", st)
+	}
+
+	// Even after 10x idle timeout with screen off and zero active connections,
+	// an armed device control session must never enter idle sleep.
+	clk.Advance(600 * time.Second)
+	time.Sleep(150 * time.Millisecond)
+	st = env.engine.GetStatus()
+	if st.State != StateConnected {
+		t.Fatalf("state while armed after 10x idle timeout = %q, want CONNECTED", st.State)
+	}
+	if st.LastSleepUnix != 0 {
+		t.Fatalf("last_sleep_unix = %d while armed, want 0", st.LastSleepUnix)
+	}
+	if !st.DeviceControlArmed {
+		t.Fatal("device_control_armed = false while still armed")
+	}
+
+	// Disarming resets the idle countdown to start cleanly from now.
+	disarmAt := clk.Now()
+	env.engine.SetDeviceControlArmed(false)
+	st = env.engine.GetStatus()
+	if st.DeviceControlArmed {
+		t.Fatal("device_control_armed = true after SetDeviceControlArmed(false)")
+	}
+	if st.State != StateConnected {
+		t.Fatalf("state right after disarm = %q, want CONNECTED", st.State)
+	}
+	if st.LastActivityUnix != disarmAt.Unix() {
+		t.Fatalf("last_activity_unix = %d after disarm, want %d", st.LastActivityUnix, disarmAt.Unix())
+	}
+	if st.IdleRemainingSeconds != 60 {
+		t.Fatalf("idle_remaining_seconds = %d after disarm, want 60", st.IdleRemainingSeconds)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected || st.LastSleepUnix != 0 {
+		t.Fatalf("status right after disarm = %+v, want CONNECTED with last_sleep_unix=0", st)
+	}
+
+	clk.Advance(59 * time.Second)
+	time.Sleep(120 * time.Millisecond)
+	if st := env.engine.GetStatus(); st.State != StateConnected {
+		t.Fatalf("state 59s after disarm = %q, want CONNECTED", st.State)
+	}
+	clk.Advance(2 * time.Second) // 61s after disarm
+	st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+	if st.LastSleepUnix <= 0 || st.LastSleepUnix != clk.Now().Unix() {
+		t.Fatalf("last_sleep_unix = %d after resumed idle sleep, want %d", st.LastSleepUnix, clk.Now().Unix())
+	}
+	if dial, _, _, _ := env.counts(); dial != 1 {
+		t.Fatalf("idle sleep dialed SSH again: %d", dial)
+	}
+}
+
+func TestDeviceControlShutdownAndGoroutineLeaks(t *testing.T) {
+	t.Run("sleep_now_closes_keepalive_and_cleans_up", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		baseline := runtime.NumGoroutine()
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		standbyBaseline := runtime.NumGoroutine()
+		env.engine.SetDeviceControlHandler(func(_ context.Context, _, _ string, _ []byte) (DeviceControlResponse, error) {
+			return DeviceControlResponse{Body: []byte(`{"ok":true}`)}, nil
+		})
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		env.engine.SetDeviceControlArmed(true)
+		dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+		rawConn := openDeviceControlRawKeepAlive(t, dcAddr, "/mcp/hold", `{"hold":true}`)
+		defer rawConn.Close()
+
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow: %v", err)
+		}
+		waitForState(t, env.engine, StateStandby, 2*time.Second)
+
+		// The server must close both the idle keep-alive socket and the reverse
+		// SSH listener.
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := rawConn.Read(buf); err == nil {
+			t.Fatal("device control keep-alive connection still open after SleepNow")
+		}
+		_ = rawConn.Close()
+		waitForCondition(t, 3*time.Second, "device control reverse listener closed after SleepNow", func() bool {
+			c, err := net.DialTimeout("tcp", dcAddr, 200*time.Millisecond)
+			if err == nil {
+				_ = c.Close()
+				return false
+			}
+			return true
+		})
+		waitGoroutinesAtMost(t, standbyBaseline, 4*time.Second)
+
+		if err := env.engine.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if st := env.engine.GetStatus(); st.State != StateStopped || st.ActiveConnections != 0 {
+			t.Fatalf("status after Stop = %+v, want STOPPED with 0 active connections", st)
+		}
+		waitGoroutinesAtMost(t, baseline, 4*time.Second)
+	})
+
+	t.Run("stop_closes_keepalive_and_cleans_up", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		baseline := runtime.NumGoroutine()
+		env.engine.SetDeviceControlHandler(func(_ context.Context, _, _ string, _ []byte) (DeviceControlResponse, error) {
+			return DeviceControlResponse{Body: []byte(`{"ok":true}`)}, nil
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		env.engine.SetDeviceControlArmed(true)
+		dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+		rawConn := openDeviceControlRawKeepAlive(t, dcAddr, "/mcp/hold", `{"hold":true}`)
+		defer rawConn.Close()
+
+		if err := env.engine.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if st := env.engine.GetStatus(); st.State != StateStopped || st.ActiveConnections != 0 {
+			t.Fatalf("status after Stop = %+v, want STOPPED with 0 active connections", st)
+		}
+		_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := rawConn.Read(buf); err == nil {
+			t.Fatal("device control keep-alive connection still open after Stop")
+		}
+		_ = rawConn.Close()
+		waitForCondition(t, 3*time.Second, "device control reverse listener closed after Stop", func() bool {
+			c, err := net.DialTimeout("tcp", dcAddr, 200*time.Millisecond)
+			if err == nil {
+				_ = c.Close()
+				return false
+			}
+			return true
+		})
+		waitGoroutinesAtMost(t, baseline, 4*time.Second)
+	})
 }
 
 func TestSmartIdleSleepAndRewake(t *testing.T) {
@@ -1835,7 +2496,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 			t.Fatalf("WakeNow: %v", err)
 		}
 		waitForState(t, env.engine, StateConnected, 2*time.Second)
-		vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+		vmForwardAddr := waitForwardAddrForPort(t, env.sshSrv, env.cfg.ReverseSocksPort)
 		env.engine.NotifyScreenState(false)
 
 		// Tiny reverse SOCKS5 payload (4 bytes each way), far below the 2048 B
@@ -2864,6 +3525,7 @@ func TestStatusJSONSchemaAndLifecycleUpdates(t *testing.T) {
 	}
 	expectedKeys := map[string]bool{
 		"state": true, "detail": true, "session_name": true, "screen_on": true,
+		"device_control_armed": true,
 		"idle_timeout_seconds": true, "idle_remaining_seconds": true,
 		"active_connections": true, "connected_since_unix": true,
 		"last_activity_unix": true, "last_sleep_unix": true,
@@ -2884,7 +3546,7 @@ func TestStatusJSONSchemaAndLifecycleUpdates(t *testing.T) {
 	if !ok {
 		t.Fatalf("channels is not an object: %s", raw)
 	}
-	for _, name := range []string{"t3", "opencode", "socks5", "extra", "off"} {
+	for _, name := range []string{"t3", "opencode", "socks5", "device_control", "extra", "off"} {
 		if _, ok := channels[name]; !ok {
 			t.Fatalf("channels missing %q: %s", name, raw)
 		}
@@ -3709,7 +4371,7 @@ func TestConcurrentRelayStreamAndReverseSOCKSBufferIntegrity(t *testing.T) {
 		t.Fatalf("WakeNow: %v", err)
 	}
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
-	vmForwardAddr := waitForwardAddr(t, env.sshSrv)
+	vmForwardAddr := waitForwardAddrForPort(t, env.sshSrv, socksPort)
 	st := env.engine.GetStatus()
 	t3Addr := localAddr(st.Channels["t3"].Port)
 	opencodeAddr := localAddr(st.Channels["opencode"].Port)

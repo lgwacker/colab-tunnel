@@ -23,6 +23,10 @@ const (
 	DefaultIterations = 600000
 	// BundleAAD is the authenticated additional data bound to every bundle.
 	BundleAAD = "colab-tunnel-bundle-v1"
+	// DefaultDeviceControlPort is the reverse SSH loopback port used for the
+	// device control HTTP server when Payload.DeviceControlPort is 0 (the
+	// backward-compatible default for existing bundles).
+	DefaultDeviceControlPort = 49380
 
 	minIterations = 100000
 	saltSize      = 16
@@ -74,6 +78,7 @@ type Payload struct {
 	R2Crypt            R2CryptConfig `json:"r2crypt"`
 	Forwards           []ForwardRule `json:"forwards"`
 	ReverseSocksPort   int           `json:"reverse_socks_port"`
+	DeviceControlPort  int           `json:"device_control_port,omitempty"`
 	IdleTimeoutSeconds int           `json:"idle_timeout_seconds"`
 }
 
@@ -154,6 +159,9 @@ func (p *Payload) Validate() error {
 	}
 	if p.ReverseSocksPort < 0 || p.ReverseSocksPort > 65535 {
 		return fmt.Errorf("bundle: reverse_socks_port must be in 0..65535, got %d", p.ReverseSocksPort)
+	}
+	if p.DeviceControlPort < 0 || p.DeviceControlPort > 65535 {
+		return fmt.Errorf("bundle: device_control_port must be in 0..65535, got %d", p.DeviceControlPort)
 	}
 	if p.IdleTimeoutSeconds < 0 {
 		return fmt.Errorf("bundle: idle_timeout_seconds must be >= 0, got %d", p.IdleTimeoutSeconds)

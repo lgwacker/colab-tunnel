@@ -29,9 +29,13 @@ import java.io.File
 private const val SCREENSHOT_DIR = "e2e-screenshots"
 private const val PERSISTENT_SCREENSHOT_DIR = "/data/local/tmp/colabtunnel-e2e"
 private const val MIN_SCREENSHOT_BYTES = 5_000L
-private const val SCREENSHOT_SETTLE_MS = 350L
 private const val SAMPLE_GRID_SIZE = 24
 private const val BLACK_CHANNEL_THRESHOLD = 8
+private const val MIN_CONTENT_NON_BLACK_PIXELS = 8
+private const val SCREENSHOT_CAPTURE_ATTEMPTS = 4
+private const val SCREENSHOT_RETRY_DELAY_MS = 400L
+private const val CONTENT_REGION_START_FRACTION = 0.15
+private const val CONTENT_REGION_END_FRACTION = 0.85
 
 @RunWith(AndroidJUnit4::class)
 class AppSmokeE2ETest {
@@ -122,12 +126,6 @@ class AppSmokeE2ETest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val uiDevice = UiDevice.getInstance(instrumentation)
         dismissSystemAnrDialogs(uiDevice)
-        // Production MainActivity enforces FLAG_SECURE on onboarding; Android 14 emulator
-        // screenshots would be pitch-black unless the flag is cleared right before capture.
-        composeRule.runOnUiThread {
-            composeRule.activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        }
-        Thread.sleep(SCREENSHOT_SETTLE_MS)
 
         val screenshotDir = instrumentation.targetContext.getExternalFilesDir(SCREENSHOT_DIR)
             ?: throw AssertionError("External files directory '$SCREENSHOT_DIR' is unavailable")
@@ -143,55 +141,93 @@ class AppSmokeE2ETest {
         )
 
         val screenshotFile = File(screenshotDir, fileName)
-        if (screenshotFile.exists()) {
+        var lastFailure = "no capture attempt was made"
+        for (attempt in 1..SCREENSHOT_CAPTURE_ATTEMPTS) {
+            // Production MainActivity enforces FLAG_SECURE on onboarding; Android 14 emulator
+            // screenshots would be pitch-black unless the flag is cleared and the surface is
+            // forced to redraw right before capture.
+            composeRule.runOnUiThread {
+                val window = composeRule.activity.window
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                window.decorView.postInvalidate()
+                window.decorView.requestLayout()
+            }
+            composeRule.waitForIdle()
+            Thread.sleep(SCREENSHOT_RETRY_DELAY_MS)
+            dismissSystemAnrDialogs(uiDevice)
+
+            if (screenshotFile.exists()) {
+                assertTrue(
+                    "Could not remove stale screenshot ${screenshotFile.absolutePath}",
+                    screenshotFile.delete(),
+                )
+            }
+
+            val captured = uiDevice.takeScreenshot(screenshotFile)
             assertTrue(
-                "Could not remove stale screenshot ${screenshotFile.absolutePath}",
-                screenshotFile.delete(),
+                "UiDevice.takeScreenshot returned false for $fileName (attempt $attempt)",
+                captured,
             )
+            assertTrue(
+                "Screenshot $fileName was not written (attempt $attempt)",
+                screenshotFile.exists(),
+            )
+            val fileLength = screenshotFile.length()
+            if (fileLength <= MIN_SCREENSHOT_BYTES) {
+                lastFailure = "attempt $attempt wrote only $fileLength bytes " +
+                    "(expected > $MIN_SCREENSHOT_BYTES)"
+                continue
+            }
+
+            val bitmap = BitmapFactory.decodeFile(screenshotFile.absolutePath)
+            if (bitmap == null) {
+                lastFailure = "attempt $attempt could not be decoded from ${screenshotFile.absolutePath}"
+                continue
+            }
+            val validDimensions: Boolean
+            val nonBlackPixels: Int
+            try {
+                validDimensions = bitmap.width > 0 && bitmap.height > 0
+                nonBlackPixels = if (validDimensions) countNonBlackGridPixels(bitmap) else 0
+            } finally {
+                bitmap.recycle()
+            }
+            if (!validDimensions) {
+                lastFailure = "attempt $attempt decoded to empty dimensions"
+                continue
+            }
+            if (nonBlackPixels < MIN_CONTENT_NON_BLACK_PIXELS) {
+                lastFailure = "attempt $attempt had only $nonBlackPixels non-black content samples " +
+                    "(expected >= $MIN_CONTENT_NON_BLACK_PIXELS); FLAG_SECURE may still have blocked capture"
+                continue
+            }
+
+            val destPath = "$PERSISTENT_SCREENSHOT_DIR/$fileName"
+            uiDevice.executeShellCommand("mkdir -p $PERSISTENT_SCREENSHOT_DIR")
+            val cpOut = uiDevice.executeShellCommand("cp ${screenshotFile.absolutePath} $destPath")
+            val sizeOut = uiDevice.executeShellCommand("stat -c %s $destPath").trim()
+            val copiedBytes = sizeOut.toLongOrNull() ?: 0L
+            assertTrue(
+                "Expected screenshot copied to $destPath (> $MIN_SCREENSHOT_BYTES bytes), " +
+                    "got sizeOut='$sizeOut', cpOut='$cpOut'",
+                copiedBytes > MIN_SCREENSHOT_BYTES,
+            )
+            return
         }
 
-        val captured = uiDevice.takeScreenshot(screenshotFile)
-        assertTrue("UiDevice.takeScreenshot returned false for $fileName", captured)
-        assertTrue("Screenshot $fileName was not written", screenshotFile.exists())
-        val fileLength = screenshotFile.length()
-        assertTrue(
-            "Screenshot $fileName is too small ($fileLength bytes, expected > $MIN_SCREENSHOT_BYTES)",
-            fileLength > MIN_SCREENSHOT_BYTES,
-        )
-
-        val bitmap = BitmapFactory.decodeFile(screenshotFile.absolutePath)
-            ?: throw AssertionError("Could not decode screenshot $fileName")
-        try {
-            assertTrue(
-                "Decoded screenshot $fileName has empty dimensions (${bitmap.width}x${bitmap.height})",
-                bitmap.width > 0 && bitmap.height > 0,
-            )
-            val nonBlackPixels = countNonBlackGridPixels(bitmap)
-            assertTrue(
-                "Screenshot $fileName is entirely black (non-black samples=$nonBlackPixels); " +
-                    "FLAG_SECURE may have blocked capture",
-                nonBlackPixels > 0,
-            )
-        } finally {
-            bitmap.recycle()
-        }
-
-        val destPath = "$PERSISTENT_SCREENSHOT_DIR/$fileName"
-        uiDevice.executeShellCommand("mkdir -p $PERSISTENT_SCREENSHOT_DIR")
-        val cpOut = uiDevice.executeShellCommand("cp ${screenshotFile.absolutePath} $destPath")
-        val sizeOut = uiDevice.executeShellCommand("stat -c %s $destPath").trim()
-        val copiedBytes = sizeOut.toLongOrNull() ?: 0L
-        assertTrue(
-            "Expected screenshot copied to $destPath (> $MIN_SCREENSHOT_BYTES bytes), " +
-                "got sizeOut='$sizeOut', cpOut='$cpOut'",
-            copiedBytes > MIN_SCREENSHOT_BYTES,
+        throw AssertionError(
+            "Screenshot $fileName remained unusable after $SCREENSHOT_CAPTURE_ATTEMPTS attempts: " +
+                "$lastFailure",
         )
     }
 
     private fun countNonBlackGridPixels(bitmap: Bitmap): Int {
+        val contentTop = (bitmap.height * CONTENT_REGION_START_FRACTION).toInt()
+        val contentBottom = (bitmap.height * CONTENT_REGION_END_FRACTION).toInt()
+        val contentHeight = (contentBottom - contentTop).coerceAtLeast(1)
         var nonBlack = 0
         for (row in 0 until SAMPLE_GRID_SIZE) {
-            val y = (((row + 0.5) * bitmap.height) / SAMPLE_GRID_SIZE).toInt()
+            val y = (contentTop + (((row + 0.5) * contentHeight) / SAMPLE_GRID_SIZE).toInt())
                 .coerceIn(0, bitmap.height - 1)
             for (column in 0 until SAMPLE_GRID_SIZE) {
                 val x = (((column + 0.5) * bitmap.width) / SAMPLE_GRID_SIZE).toInt()

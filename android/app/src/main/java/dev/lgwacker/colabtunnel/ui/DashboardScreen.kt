@@ -101,6 +101,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.lgwacker.colabtunnel.model.ChannelStatus
+import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.OAuthTokenResponse
 import dev.lgwacker.colabtunnel.model.QuotaStatus
 import dev.lgwacker.colabtunnel.model.QuotasUiState
@@ -121,6 +122,7 @@ import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
 import dev.lgwacker.colabtunnel.mobile.Mobile
 import dev.lgwacker.colabtunnel.security.AppPrefs
+import dev.lgwacker.colabtunnel.security.BiometricAuthHelper
 import dev.lgwacker.colabtunnel.security.OAuthCredentials
 import dev.lgwacker.colabtunnel.security.Vault
 import dev.lgwacker.colabtunnel.service.TunnelServiceClient
@@ -155,6 +157,8 @@ fun DashboardScreen(
     status: TunnelStatus,
     isServiceRunning: Boolean,
     quotasState: QuotasUiState,
+    deviceControlState: DeviceControlUiState,
+    onAuthenticate: DeviceControlAuthenticator,
     onRefreshQuotas: () -> Unit,
     showOAuthDialog: Boolean,
     onShowOAuthDialogChange: (Boolean) -> Unit,
@@ -168,15 +172,31 @@ fun DashboardScreen(
     onInstallReadyApk: (ReleaseInfo, File) -> Unit,
     onRefreshUpdatePermission: () -> Unit,
 ) {
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnRefreshUpdatePermission by rememberUpdatedState(onRefreshUpdatePermission)
     val currentIsServiceRunning by rememberUpdatedState(isServiceRunning)
+
+    var accessibilityEnabled by remember { mutableStateOf(false) }
+    var deviceControlEnabled by remember { mutableStateOf(false) }
+    var showDeviceControlSheet by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        accessibilityEnabled = withContext(Dispatchers.IO) {
+            runCatching { BiometricAuthHelper.isAccessibilityServiceEnabled(context) }.getOrDefault(false)
+        }
+        deviceControlEnabled = withContext(Dispatchers.IO) {
+            runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = object : LifecycleEventObserver {
             override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     currentOnRefreshUpdatePermission()
+                    accessibilityEnabled = BiometricAuthHelper.isAccessibilityServiceEnabled(context)
+                    deviceControlEnabled = runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
                     if (currentIsServiceRunning) {
                         // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
                         serviceClient.syncScreenState()
@@ -226,6 +246,28 @@ fun DashboardScreen(
                 status = status,
                 isServiceRunning = isServiceRunning,
             )
+            if (deviceControlEnabled) {
+                DeviceControlCard(
+                    state = deviceControlState,
+                    accessibilityEnabled = accessibilityEnabled,
+                    onArm = {
+                        if (!accessibilityEnabled) {
+                            showDeviceControlSheet = true
+                        } else {
+                            onAuthenticate(
+                                "Armar Controle IA",
+                                "Confirme para liberar o controle remoto pelo tempo configurado (TTL).",
+                                { serviceClient.armDeviceControl() },
+                                { message ->
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                        }
+                    },
+                    onDisarm = { serviceClient.disarmDeviceControl() },
+                    onOpenSheet = { showDeviceControlSheet = true },
+                )
+            }
             ChannelsCard(status = status)
             QuotasCard(quotasState = quotasState, onRefreshQuotas = onRefreshQuotas)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -257,6 +299,23 @@ fun DashboardScreen(
                 onShowSettingsChange(false)
                 onShowOAuthDialogChange(true)
             },
+            onOpenDeviceControl = {
+                onShowSettingsChange(false)
+                showDeviceControlSheet = true
+            },
+            onDeviceControlEnabledChange = { enabled -> deviceControlEnabled = enabled },
+        )
+    }
+
+    if (showDeviceControlSheet) {
+        DeviceControlSheet(
+            appPrefs = appPrefs,
+            serviceClient = serviceClient,
+            deviceControlState = deviceControlState,
+            accessibilityEnabled = accessibilityEnabled,
+            onAuthenticate = onAuthenticate,
+            onDeviceControlEnabledChange = { enabled -> deviceControlEnabled = enabled },
+            onDismiss = { showDeviceControlSheet = false },
         )
     }
 

@@ -1,6 +1,7 @@
 package dev.lgwacker.colabtunnel.security
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -14,6 +15,11 @@ import java.nio.file.StandardCopyOption
 data class AppPrefsSnapshot(
     val autoStartOnBoot: Boolean = true,
     val explicitlyStopped: Boolean = false,
+    val deviceControlEnabled: Boolean = false,
+    val deviceControlTtlMinutes: Int = 15,
+    val deviceControlRequireConfirmTier2: Boolean = true,
+    val deviceControlDisarmOnLock: Boolean = true,
+    val deviceControlCustomBlockedPackages: List<String> = emptyList(),
 )
 
 /**
@@ -39,6 +45,30 @@ class AppPrefs(private val dir: File) {
 
     fun setExplicitlyStopped(stopped: Boolean) {
         update { it.copy(explicitlyStopped = stopped) }
+    }
+
+    fun isDeviceControlEnabled(): Boolean = read().deviceControlEnabled
+
+    fun setDeviceControlEnabled(enabled: Boolean) {
+        update { it.copy(deviceControlEnabled = enabled) }
+    }
+
+    fun setDeviceControlTtlMinutes(minutes: Int) {
+        val sanitized = sanitizeDeviceControlTtlMinutes(minutes)
+        update { it.copy(deviceControlTtlMinutes = sanitized) }
+    }
+
+    fun setDeviceControlRequireConfirmTier2(requireConfirm: Boolean) {
+        update { it.copy(deviceControlRequireConfirmTier2 = requireConfirm) }
+    }
+
+    fun setDeviceControlDisarmOnLock(disarmOnLock: Boolean) {
+        update { it.copy(deviceControlDisarmOnLock = disarmOnLock) }
+    }
+
+    fun setDeviceControlCustomBlockedPackages(packages: List<String>) {
+        val normalized = normalizePackages(packages)
+        update { it.copy(deviceControlCustomBlockedPackages = normalized) }
     }
 
     fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot =
@@ -84,10 +114,32 @@ class AppPrefs(private val dir: File) {
             AppPrefsSnapshot(
                 autoStartOnBoot = root.optBoolean(KEY_AUTO_START_ON_BOOT, true),
                 explicitlyStopped = root.optBoolean(KEY_EXPLICITLY_STOPPED, false),
+                deviceControlEnabled = root.optBoolean(KEY_DEVICE_CONTROL_ENABLED, false),
+                deviceControlTtlMinutes = sanitizeDeviceControlTtlMinutes(
+                    root.optInt(KEY_DEVICE_CONTROL_TTL_MINUTES, DEFAULT_DEVICE_CONTROL_TTL_MINUTES),
+                ),
+                deviceControlRequireConfirmTier2 = root.optBoolean(
+                    KEY_DEVICE_CONTROL_REQUIRE_CONFIRM_TIER2,
+                    true,
+                ),
+                deviceControlDisarmOnLock = root.optBoolean(KEY_DEVICE_CONTROL_DISARM_ON_LOCK, true),
+                deviceControlCustomBlockedPackages = readBlockedPackages(root),
             )
         } catch (_: Exception) {
             AppPrefsSnapshot()
         }
+    }
+
+    private fun readBlockedPackages(root: JSONObject): List<String> {
+        val array = root.optJSONArray(KEY_DEVICE_CONTROL_CUSTOM_BLOCKED_PACKAGES) ?: return emptyList()
+        val packages = ArrayList<String>(array.length())
+        for (index in 0 until array.length()) {
+            val raw = array.optString(index, "")
+            if (raw.isNotBlank()) {
+                packages.add(raw)
+            }
+        }
+        return normalizePackages(packages)
     }
 
     private fun writeUnlocked(snapshot: AppPrefsSnapshot) {
@@ -97,6 +149,16 @@ class AppPrefs(private val dir: File) {
         val payload = JSONObject().apply {
             put(KEY_AUTO_START_ON_BOOT, snapshot.autoStartOnBoot)
             put(KEY_EXPLICITLY_STOPPED, snapshot.explicitlyStopped)
+            put(KEY_DEVICE_CONTROL_ENABLED, snapshot.deviceControlEnabled)
+            put(KEY_DEVICE_CONTROL_TTL_MINUTES, sanitizeDeviceControlTtlMinutes(snapshot.deviceControlTtlMinutes))
+            put(KEY_DEVICE_CONTROL_REQUIRE_CONFIRM_TIER2, snapshot.deviceControlRequireConfirmTier2)
+            put(KEY_DEVICE_CONTROL_DISARM_ON_LOCK, snapshot.deviceControlDisarmOnLock)
+            put(
+                KEY_DEVICE_CONTROL_CUSTOM_BLOCKED_PACKAGES,
+                JSONArray().apply {
+                    snapshot.deviceControlCustomBlockedPackages.forEach { put(it) }
+                },
+            )
         }.toString().toByteArray(Charsets.UTF_8)
         try {
             FileOutputStream(tmp).use { out ->
@@ -127,6 +189,25 @@ class AppPrefs(private val dir: File) {
         private const val LOCK_FILE_NAME = "app_prefs.lock"
         private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"
+        private const val KEY_DEVICE_CONTROL_ENABLED = "device_control_enabled"
+        private const val KEY_DEVICE_CONTROL_TTL_MINUTES = "device_control_ttl_minutes"
+        private const val KEY_DEVICE_CONTROL_REQUIRE_CONFIRM_TIER2 = "device_control_require_confirm_tier2"
+        private const val KEY_DEVICE_CONTROL_DISARM_ON_LOCK = "device_control_disarm_on_lock"
+        private const val KEY_DEVICE_CONTROL_CUSTOM_BLOCKED_PACKAGES =
+            "device_control_custom_blocked_packages"
+
+        val ALLOWED_DEVICE_CONTROL_TTL_MINUTES: List<Int> = listOf(5, 15, 30)
+        const val DEFAULT_DEVICE_CONTROL_TTL_MINUTES = 15
+
+        fun sanitizeDeviceControlTtlMinutes(minutes: Int): Int =
+            if (minutes in ALLOWED_DEVICE_CONTROL_TTL_MINUTES) {
+                minutes
+            } else {
+                DEFAULT_DEVICE_CONTROL_TTL_MINUTES
+            }
+
+        private fun normalizePackages(packages: List<String>): List<String> =
+            packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
 
         /** Serializes read-modify-write across threads within the process. */
         private val PROCESS_LOCK = Any()

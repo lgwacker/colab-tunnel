@@ -19,6 +19,11 @@ Ativos protegidos: chave privada SSH, `client_secret` e `refresh_token` OAuth, c
 | Alocação indevida de GPU/TPU ou mutação de runtimes | Política CPU-only (`variant == 0`, `accelerator == "NONE"`) e API somente leitura; nunca chama `/tun/m/assign` | `internal/colab`, `internal/tunnel` |
 | Segredos de assinatura no CI | Secrets só no passo de release, keystore decodificado com `umask 077`/`chmod 600` e removido em `if: always()` | `.github/workflows/build-apk.yml` |
 | Atualização do APK adulterada ou Release comprometida | Atualizador sob demanda (≤ 1x/6h no Dashboard ou manual), HTTPS + allowlist de hosts em cada redirect, SHA-256 obrigatório contra `SHA256SUMS.txt` (fail-closed, teto 100 MiB), `FileProvider` restrito a `cache/updates/` e assinatura Android imposta pelo SO na instalação | `AppUpdater.kt`, `AndroidManifest.xml`, `res/xml/` |
+| Acesso remoto ao dispositivo sem autorização | Gate Go fail-closed (`403 DISARMED` sem JNI/Kotlin/Accessibility) + arming biométrico/PIN com TTL, auto-disarm no bloqueio de tela e kill switch de 1 toque | `internal/tunnel`, `DeviceControl*` |
+| Escrita sensível silenciosa (`type`, `clipboard`) | Tier 2 exige notificação heads-up interativa `[Permitir]`/`[Negar]` (timeout 30 s, fail-closed, padrão ligado) | `DeviceControl*` |
+| Ação em apps sensíveis ou autoaprovação | Tier 3 hard-deny (23 pacotes + `com.samsung.knox.*` + telas críticas de `com.android.settings` + pacotes do usuário) + anti-self-approval em `dev.lgwacker.colabtunnel` e `com.android.systemui` | `DeviceControl*` |
+| Vazamento de senhas ou captura de tela pelo controle remoto | `ui-tree` podada (≤ 250 nós) com senhas redigidas para `<redacted>`, `screenshot` API 30+ reduzido para JPEG de 720px em memória e corpo HTTP máximo de `256 KiB` (`413`) | `DeviceControl*` |
+| Rastro de ações remotas ou adulteração do log | Log de auditoria local append-only (ring buffer de 200 entradas com lock cross-process), sem endpoint remoto de leitura/edição/limpeza | `DeviceControlAuditLog` |
 
 ## 1. Cofre no dispositivo (StrongBox Vault)
 
@@ -92,6 +97,49 @@ O app verifica e baixa atualizações diretamente da API pública de Releases do
 - **Permissão de instalação checada explicitamente** — o app declara `REQUEST_INSTALL_PACKAGES` (exigida pelo Android para instalar APK fora da Play Store), mas só inicia o fluxo de instalação após `packageManager.canRequestPackageInstalls()`; se a permissão não estiver concedida, o usuário é direcionado à tela de configuração correspondente e a permissão só é solicitada no momento da instalação.
 - **Assinatura criptográfica imposta pelo Android** — o SO recusa atualizar um app instalado se o novo APK não for assinado com a **mesma chave do keystore de release** (mesmo `applicationId`/assinatura). Assim, mesmo uma Release adulterada ou publicada por uma conta do GitHub comprometida que não tenha sido assinada com a chave de release é rejeitada na instalação; o `SHA256SUMS.txt` protege a integridade do download e a assinatura Android protege a autenticidade do upgrade.
 - **Cadeia de publicação** — em tags `v*`, o CI só publica a Release com `colabtunnel-vX.Y.Z-release.apk` assinado e `SHA256SUMS.txt`; sem os secrets de assinatura, o workflow falha antes de anexar qualquer asset.
+
+## 9. Controle Remoto do Dispositivo (Zero-Trust)
+
+O controle remoto do dispositivo (Fase 2A, v0.3.0) é **opt-in e desarmado por padrão**: a VM só alcança o servidor HTTP do telefone depois que o dono arma o controle no aparelho.
+
+- **Transporte sem porta local** — segundo listener SSH reverso `-R 127.0.0.1:49380` (somente loopback da VM), na **mesma sessão SSH** do SOCKS5 (`49379`). O `.ctbundle` v1 aceita `device_control_port` opcional (padrão `49380`, 100% retrocompatível). Um `net/http.Server` da stdlib Go atende diretamente sobre o listener SSH — **zero porta TCP local no Android**, sem Termux e sem ADB.
+- **Ghost Mode** — o `DeviceControlAccessibilityService` roda no processo `:tunnel` (nunca acorda o processo de UI) e retorna imediatamente quando desarmado. O idle sleep do túnel só é pausado enquanto o controle está explicitamente armado, retomando imediatamente ao desarmar.
+- **Onboarding guiado em 3 passos** — (1) permitir configurações restritas (Android 13+), (2) ativar o Serviço de Acessibilidade, (3) adicionar o Quick Settings Tile (1 toque no Android 13+).
+
+### 9.1 Camada 1 — Gate Go fail-closed (custo zero)
+
+Desarmado (padrão), o handler Go rejeita toda requisição com `403 DISARMED` **sem invocar JNI/Kotlin**, sem acordar o Serviço de Acessibilidade e sem tocar na UI. O corpo máximo aceito é de `256 KiB` (`413`). O estado de armado vive no núcleo Go do telefone, não no processo da VM.
+
+### 9.2 Camada 2 — Arming forte, TTL, auto-disarm e kill switch
+
+- **Arming** — exige `BiometricPrompt` com biometria forte ou credencial do dispositivo (PIN/padrão/senha).
+- **TTL** — selecionável entre `5m`, `15m` (padrão) e `30m`; ao expirar, o controle desarma sozinho.
+- **Auto-disarm** — bloqueio da tela desarma automaticamente (padrão ligado).
+- **Kill switch de 1 toque** — Quick Settings Tile ou ação `[Parar controle]` na notificação persistente desarmam imediatamente, **sem biometria**, permitindo revogação rápida pelo dono.
+
+### 9.3 Camada 3 — Política Tier 0–3 e anti-self-approval
+
+| Tier | Ferramentas | Política |
+| --- | --- | --- |
+| **0 — Leitura** | `status`, `ui-tree`, `screenshot`, `apps`, `clipboard` (leitura) | Permitido enquanto armado, sujeito ao Tier 3. `ui-tree` é podada em até **250 nós** e redige senhas para `<redacted>`; `screenshot` exige API 30+ e retorna JPEG reduzido para **720px** gerado em memória. |
+| **1 — Ação** | `click`, `swipe`, `key`, `open-app`, `media` | Permitido enquanto armado, sujeito ao Tier 3. |
+| **2 — Escrita sensível** | `type`, `clipboard` (escrita) | Exige notificação heads-up interativa `[Permitir]`/`[Negar]`, com timeout de **30 s**, **fail-closed** e **padrão ligado**. |
+| **3 — Hard-deny inviolável** | — | **23 pacotes centrais** (bancos, carteiras, autenticadores, gerenciadores de senha, Play Store e o próprio `dev.lgwacker.colabtunnel`) + `com.samsung.knox.*` + telas sensíveis de `com.android.settings` (segurança/biometria/acessibilidade/senhas) + pacotes personalizados do usuário. Nenhum tier acima sobrepõe o bloqueio. |
+
+- **Anti-self-approval** — qualquer ação sobre `dev.lgwacker.colabtunnel` ou sobre os prompts de aprovação do `com.android.systemui` é bloqueada, impedindo que a VM clique em `[Permitir]`, desarme o controle ou manipule o próprio app.
+- **Redação de senhas** — campos de senha da árvore de UI são substituídos por `<redacted>` antes de sair do telefone; a árvore é limitada a 250 nós e o corpo HTTP a 256 KiB.
+
+### 9.4 Camada 4 — Log de auditoria local append-only
+
+As ações do controle são registradas em um ring buffer local com **lock cross-process** (últimas **200 entradas**), visível somente dentro do app. Não existe endpoint remoto para ler, editar ou limpar o log — a VM não consegue apagar rastros via HTTP/MCP.
+
+**Riscos residuais aceitos:**
+
+- **Janela armada** — com o controle armado e a tela desbloqueada, uma VM comprometida pode executar Tier 0/1 (ler árvore de UI, screenshot, clipboard, clicar/navegar) até o TTL, o bloqueio da tela ou o kill switch. O arming é uma janela de confiança explícita, não um sandbox por requisição.
+- **Dados fora da redação** — a redação cobre campos de senha reconhecidos na `ui-tree`; texto sensível visível em tela ou no clipboard pode ser lido no Tier 0, e screenshots não passam por OCR/redação. `FLAG_SECURE` pode ainda limitar ou esvaziar capturas.
+- **Cobertura do AccessibilityService** — depende das APIs de acessibilidade do Android/WebView, podendo ter cobertura parcial em apps com controles customizados ou telas protegidas.
+- **Responsabilidade do dono** — a concessão do Serviço de Acessibilidade, a lista de pacotes personalizados do Tier 3 e a disciplina de armar/desarmar são do usuário.
+- **Telefone confiável** — o modelo continua assumindo o aparelho não comprometido: root/SO comprometido pode contornar gate Go, biometria e blocklist. O canal VM↔telefone herda a confiança TOFU/fingerprint da seção 3; a VM não autentica o operador além do arming local.
 
 ## Fora de escopo / premissas
 

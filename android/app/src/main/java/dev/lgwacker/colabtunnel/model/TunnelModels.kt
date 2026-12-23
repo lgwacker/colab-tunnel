@@ -56,6 +56,7 @@ object TunnelPorts {
     const val T3 = 49378
     const val OPENCODE = 49377
     const val SOCKS5 = 49379
+    const val DEVICE_CONTROL = 49380
 
     val adbForwardCommands: List<String> = listOf(
         "adb forward tcp:$T3 tcp:$T3",
@@ -96,6 +97,7 @@ data class ChannelStatus(
             "t3" -> TunnelPorts.T3
             "opencode" -> TunnelPorts.OPENCODE
             "socks5" -> TunnelPorts.SOCKS5
+            "device_control" -> TunnelPorts.DEVICE_CONTROL
             else -> 0
         }
     }
@@ -115,10 +117,12 @@ data class TunnelStatus(
     val lastSleepUnix: Long = 0L,
     val channels: Map<String, ChannelStatus> = emptyMap(),
     val lastError: String = "",
+    val deviceControlArmed: Boolean = false,
 ) {
     val t3: ChannelStatus get() = channels[KEY_T3] ?: DEFAULT_T3
     val opencode: ChannelStatus get() = channels[KEY_OPENCODE] ?: DEFAULT_OPENCODE
     val socks5: ChannelStatus get() = channels[KEY_SOCKS5] ?: DEFAULT_SOCKS5
+    val deviceControl: ChannelStatus get() = channels[KEY_DEVICE_CONTROL] ?: DEFAULT_DEVICE_CONTROL
 
     /** True only while the tunnel holds a wake lock for an active/connecting SSH session. */
     val isActive: Boolean
@@ -131,10 +135,12 @@ data class TunnelStatus(
         const val KEY_T3 = "t3"
         const val KEY_OPENCODE = "opencode"
         const val KEY_SOCKS5 = "socks5"
+        const val KEY_DEVICE_CONTROL = "device_control"
 
         private val DEFAULT_T3 = ChannelStatus(TunnelPorts.T3, false, 0, 0L, 0L)
         private val DEFAULT_OPENCODE = ChannelStatus(TunnelPorts.OPENCODE, false, 0, 0L, 0L)
         private val DEFAULT_SOCKS5 = ChannelStatus(TunnelPorts.SOCKS5, false, 0, 0L, 0L)
+        private val DEFAULT_DEVICE_CONTROL = ChannelStatus(TunnelPorts.DEVICE_CONTROL, false, 0, 0L, 0L)
 
         fun fromJson(raw: String): TunnelStatus {
             if (raw.isBlank()) return TunnelStatus()
@@ -172,7 +178,46 @@ data class TunnelStatus(
                 lastSleepUnix = root.optLong("last_sleep_unix", 0L).coerceAtLeast(0L),
                 channels = channels,
                 lastError = root.optString("last_error", ""),
+                deviceControlArmed = root.optBoolean("device_control_armed", false),
             )
+        }
+    }
+}
+
+/** UI snapshot of the device-control runtime state carried over IPC. */
+data class DeviceControlUiState(
+    val armed: Boolean = false,
+    val remainingSeconds: Int = 0,
+    val accessibilityConnected: Boolean = false,
+    val tier2RequireConfirm: Boolean = true,
+    val disarmOnLock: Boolean = true,
+    val ttlMinutes: Int = 15,
+) {
+    fun toJson(): String = JSONObject().apply {
+        put("armed", armed)
+        put("remaining_seconds", remainingSeconds.coerceAtLeast(0))
+        put("accessibility_connected", accessibilityConnected)
+        put("tier2_require_confirm", tier2RequireConfirm)
+        put("disarm_on_lock", disarmOnLock)
+        put("ttl_minutes", ttlMinutes)
+    }.toString()
+
+    companion object {
+        fun fromJson(raw: String?): DeviceControlUiState {
+            if (raw.isNullOrBlank()) return DeviceControlUiState()
+            return try {
+                val obj = JSONObject(raw)
+                DeviceControlUiState(
+                    armed = obj.optBoolean("armed", false),
+                    remainingSeconds = obj.optInt("remaining_seconds", 0).coerceAtLeast(0),
+                    accessibilityConnected = obj.optBoolean("accessibility_connected", false),
+                    tier2RequireConfirm = obj.optBoolean("tier2_require_confirm", true),
+                    disarmOnLock = obj.optBoolean("disarm_on_lock", true),
+                    ttlMinutes = obj.optInt("ttl_minutes", 15).coerceAtLeast(1),
+                )
+            } catch (_: Exception) {
+                DeviceControlUiState()
+            }
         }
     }
 }
