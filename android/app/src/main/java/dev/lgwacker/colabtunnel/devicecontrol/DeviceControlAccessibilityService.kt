@@ -506,41 +506,62 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
         clearNodeCache()
         val nodeInfoByKey = HashMap<String, AccessibilityNodeInfo>()
+        val scratchBounds = Rect()
         var visited = 0
 
         fun build(node: AccessibilityNodeInfo, key: String, depth: Int): RawUiNode {
             visited++
             nodeInfoByKey[key] = node
-            val bounds = Rect()
+            val visible = safeFlag { node.isVisibleToUser }
+            if (!visible) {
+                return RawUiNode(
+                    visibleToUser = false,
+                    nodeKey = key,
+                )
+            }
+            scratchBounds.setEmpty()
             try {
-                node.getBoundsInScreen(bounds)
+                node.getBoundsInScreen(scratchBounds)
             } catch (_: Throwable) {
                 // Keep empty bounds; prune will drop degenerate nodes.
             }
-            val children = ArrayList<RawUiNode>()
-            if (depth < MAX_TREE_DEPTH) {
+            val boundsArray = intArrayOf(
+                scratchBounds.left,
+                scratchBounds.top,
+                scratchBounds.right,
+                scratchBounds.bottom,
+            )
+            val children: List<RawUiNode> = if (depth < MAX_TREE_DEPTH) {
                 val childCount = try {
                     node.childCount
                 } catch (_: Throwable) {
                     0
                 }
-                for (index in 0 until childCount) {
-                    if (visited >= MAX_RAW_NODES) break
-                    val child = try {
-                        node.getChild(index)
-                    } catch (_: Throwable) {
-                        null
-                    } ?: continue
-                    children.add(build(child, "$key.$index", depth + 1))
+                if (childCount > 0) {
+                    val list = ArrayList<RawUiNode>(childCount)
+                    for (index in 0 until childCount) {
+                        if (visited >= MAX_RAW_NODES) break
+                        val child = try {
+                            node.getChild(index)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: continue
+                        list.add(build(child, "$key.$index", depth + 1))
+                    }
+                    list
+                } else {
+                    emptyList()
                 }
+            } else {
+                emptyList()
             }
             return RawUiNode(
                 text = safeText { node.text?.toString() },
                 contentDesc = safeText { node.contentDescription?.toString() },
                 viewId = safeText { node.viewIdResourceName },
                 className = safeText { node.className?.toString() },
-                bounds = intArrayOf(bounds.left, bounds.top, bounds.right, bounds.bottom),
-                visibleToUser = safeFlag { node.isVisibleToUser },
+                bounds = boundsArray,
+                visibleToUser = true,
                 isPassword = safeFlag { node.isPassword },
                 clickable = safeFlag { node.isClickable },
                 longClickable = safeFlag { node.isLongClickable },

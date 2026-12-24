@@ -912,8 +912,8 @@ run_parallel_emulator_e2e() {
 
   local entry key value
   for entry in \
-    "hw.cpu.ncore=4" \
-    "hw.ramSize=3072" \
+    "hw.cpu.ncore=3" \
+    "hw.ramSize=2560" \
     "disk.dataPartition.size=4096M" \
     "hw.gpu.enabled=yes" \
     "hw.gpu.mode=swiftshader_indirect"; do
@@ -926,11 +926,11 @@ run_parallel_emulator_e2e() {
     fi
   done
 
-  echo "Starting 4-core parallel emulator (${avd_name}) in background..."
-  "$emulator_bin" -avd "$avd_name" \
-    -no-window -no-boot-anim -no-audio -no-snapshot-save \
+  echo "Starting 3-core nice-prioritized parallel emulator (${avd_name}) in background..."
+  nice -n 15 "$emulator_bin" -avd "$avd_name" \
+    -no-window -no-boot-anim -no-audio -no-snapshot-save -no-metrics \
     -gpu swiftshader_indirect -camera-back none \
-    -cores 4 -memory 3072 -wipe-data \
+    -cores 3 -memory 2560 -wipe-data \
     > "$EMULATOR_DIR/emulator.log" 2>&1 &
   EMULATOR_PID=$!
   echo "Emulator PID: ${EMULATOR_PID}; log: ${EMULATOR_DIR}/emulator.log"

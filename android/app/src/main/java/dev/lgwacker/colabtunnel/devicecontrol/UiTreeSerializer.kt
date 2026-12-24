@@ -120,7 +120,50 @@ data class PrunedUiTree(
         )
     }
 
-    fun toJson(): String = toJsonObject().toString()
+    fun toJson(): String {
+        val sb = StringBuilder(nodes.size * 180 + windows.size * 96 + 160)
+        sb.append("{\"package\":").append(JSONObject.quote(packageName))
+        sb.append(",\"window_title\":").append(JSONObject.quote(windowTitle))
+        sb.append(",\"node_count\":").append(nodes.size)
+        sb.append(",\"truncated\":").append(truncated)
+        sb.append(",\"windows\":[")
+        for (i in windows.indices) {
+            if (i > 0) sb.append(',')
+            val w = windows[i]
+            sb.append("{\"package\":").append(JSONObject.quote(w.packageName))
+            sb.append(",\"bounds\":[")
+            for (bi in w.bounds.indices) {
+                if (bi > 0) sb.append(',')
+                sb.append(w.bounds[bi])
+            }
+            sb.append("],\"focused\":").append(w.focused)
+            sb.append(",\"active\":").append(w.active)
+            sb.append('}')
+        }
+        sb.append("],\"nodes\":[")
+        for (i in nodes.indices) {
+            if (i > 0) sb.append(',')
+            val n = nodes[i]
+            sb.append("{\"id\":").append(JSONObject.quote(n.id))
+            sb.append(",\"text\":").append(JSONObject.quote(n.text))
+            sb.append(",\"content_desc\":").append(JSONObject.quote(n.contentDesc))
+            sb.append(",\"view_id\":").append(JSONObject.quote(n.viewId))
+            sb.append(",\"class_name\":").append(JSONObject.quote(n.className))
+            sb.append(",\"bounds\":[")
+            for (bi in n.bounds.indices) {
+                if (bi > 0) sb.append(',')
+                sb.append(n.bounds[bi])
+            }
+            sb.append("],\"clickable\":").append(n.clickable)
+            sb.append(",\"editable\":").append(n.editable)
+            sb.append(",\"scrollable\":").append(n.scrollable)
+            sb.append(",\"checked\":").append(n.checked)
+            sb.append(",\"focused\":").append(n.focused)
+            sb.append('}')
+        }
+        sb.append("]}")
+        return sb.toString()
+    }
 }
 
 /**

@@ -264,40 +264,56 @@ private fun capturePerfAccessibilityTree(
     maxNodes: Int = 1500,
 ): RawUiNode {
     var visited = 0
+    val scratchBounds = Rect()
     fun capture(node: AccessibilityNodeInfo): RawUiNode {
         visited++
-        val bounds = Rect()
+        val visible = safePerfFlag { node.isVisibleToUser }
+        if (!visible) {
+            return RawUiNode(visibleToUser = false)
+        }
+        scratchBounds.setEmpty()
         try {
-            node.getBoundsInScreen(bounds)
+            node.getBoundsInScreen(scratchBounds)
         } catch (_: Throwable) {
             // Keep zero bounds; prune drops degenerate nodes.
         }
-        val children = ArrayList<RawUiNode>()
+        val boundsArray = intArrayOf(
+            scratchBounds.left,
+            scratchBounds.top,
+            scratchBounds.right,
+            scratchBounds.bottom,
+        )
         val childCount = try {
             node.childCount
         } catch (_: Throwable) {
             0
         }
-        for (index in 0 until childCount) {
-            if (visited >= maxNodes) break
-            val child = try {
-                node.getChild(index)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            try {
-                children.add(capture(child))
-            } finally {
-                recyclePerfNode(child)
+        val children: List<RawUiNode> = if (childCount > 0) {
+            val list = ArrayList<RawUiNode>(childCount)
+            for (index in 0 until childCount) {
+                if (visited >= maxNodes) break
+                val child = try {
+                    node.getChild(index)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                try {
+                    list.add(capture(child))
+                } finally {
+                    recyclePerfNode(child)
+                }
             }
+            list
+        } else {
+            emptyList()
         }
         return RawUiNode(
             text = safePerfText { node.text?.toString() },
             contentDesc = safePerfText { node.contentDescription?.toString() },
             viewId = safePerfText { node.viewIdResourceName },
             className = safePerfText { node.className?.toString() },
-            bounds = intArrayOf(bounds.left, bounds.top, bounds.right, bounds.bottom),
-            visibleToUser = safePerfFlag { node.isVisibleToUser },
+            bounds = boundsArray,
+            visibleToUser = true,
             isPassword = safePerfFlag { node.isPassword },
             clickable = safePerfFlag { node.isClickable },
             longClickable = safePerfFlag { node.isLongClickable },
