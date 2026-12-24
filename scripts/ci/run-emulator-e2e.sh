@@ -104,41 +104,46 @@ collect_evidence() {
 
   mkdir -p "$SNAPSHOT_DIR" "$EMULATOR_DIR" "$UNIT_REPORT_DIR" "$CONNECTED_REPORT_DIR"
 
-  # Pull test-generated emulator screenshots. Prefer the uninstall-proof directory
-  # under /data/local/tmp because AGP removes /sdcard/Android/data/<app> when it
-  # uninstalls the APK at the end of connectedDebugAndroidTest.
-  if adb shell test -d "$DEVICE_PERSISTENT_SCREENSHOT_DIR" 2>/dev/null; then
-    echo "Pulling emulator screenshots from ${DEVICE_PERSISTENT_SCREENSHOT_DIR}..."
-    adb pull "$DEVICE_PERSISTENT_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_PERSISTENT_SCREENSHOT_DIR}." >&2
+  # Only query adb if a device/emulator is actually online (avoid hanging on early failures).
+  if timeout 5 adb get-state >/dev/null 2>&1; then
+    # Pull test-generated emulator screenshots. Prefer the uninstall-proof directory
+    # under /data/local/tmp because AGP removes /sdcard/Android/data/<app> when it
+    # uninstalls the APK at the end of connectedDebugAndroidTest.
+    if timeout 10 adb shell test -d "$DEVICE_PERSISTENT_SCREENSHOT_DIR" 2>/dev/null; then
+      echo "Pulling emulator screenshots from ${DEVICE_PERSISTENT_SCREENSHOT_DIR}..."
+      timeout 30 adb pull "$DEVICE_PERSISTENT_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_PERSISTENT_SCREENSHOT_DIR}." >&2
+    else
+      echo "No emulator screenshot directory found at ${DEVICE_PERSISTENT_SCREENSHOT_DIR}."
+    fi
+    if timeout 10 adb shell test -d "$DEVICE_SCREENSHOT_DIR" 2>/dev/null; then
+      echo "Pulling emulator screenshots from ${DEVICE_SCREENSHOT_DIR}..."
+      timeout 30 adb pull "$DEVICE_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_SCREENSHOT_DIR}." >&2
+    else
+      echo "No emulator screenshot directory found at ${DEVICE_SCREENSHOT_DIR}."
+    fi
+
+    # Capture whatever is on screen at the end of the run.
+    timeout 15 adb exec-out screencap -p > "$EMULATOR_DIR/final-screen.png" 2>/dev/null || true
+    if [[ ! -s "$EMULATOR_DIR/final-screen.png" ]]; then
+      rm -f "$EMULATOR_DIR/final-screen.png"
+    fi
+
+    # Pull screen recording only if the device produced a non-empty file.
+    if timeout 10 adb shell test -s "$DEVICE_VIDEO_PATH" 2>/dev/null; then
+      timeout 30 adb pull "$DEVICE_VIDEO_PATH" "$EMULATOR_DIR/e2e-run.mp4" || echo "Warning: failed to pull ${DEVICE_VIDEO_PATH}." >&2
+    fi
+    if [[ -f "$EMULATOR_DIR/e2e-run.mp4" && ! -s "$EMULATOR_DIR/e2e-run.mp4" ]]; then
+      rm -f "$EMULATOR_DIR/e2e-run.mp4"
+    fi
+
+    # Save the tail of logcat for post-mortem debugging.
+    timeout 15 adb logcat -d -t 500 > "$EMULATOR_DIR/logcat.txt" 2>/dev/null || true
+
+    # Capture fallback :tunnel memory snapshot right before stopping a local emulator.
+    timeout 15 adb shell dumpsys meminfo "${APP_ID}:tunnel" > "$EMULATOR_DIR/tunnel-meminfo.txt" 2>/dev/null || true
   else
-    echo "No emulator screenshot directory found at ${DEVICE_PERSISTENT_SCREENSHOT_DIR}."
+    echo "No online adb device during evidence collection; skipping adb pulls."
   fi
-  if adb shell test -d "$DEVICE_SCREENSHOT_DIR" 2>/dev/null; then
-    echo "Pulling emulator screenshots from ${DEVICE_SCREENSHOT_DIR}..."
-    adb pull "$DEVICE_SCREENSHOT_DIR/." "$EMULATOR_DIR/" || echo "Warning: failed to pull ${DEVICE_SCREENSHOT_DIR}." >&2
-  else
-    echo "No emulator screenshot directory found at ${DEVICE_SCREENSHOT_DIR}."
-  fi
-
-  # Capture whatever is on screen at the end of the run.
-  adb exec-out screencap -p > "$EMULATOR_DIR/final-screen.png" 2>/dev/null || true
-  if [[ ! -s "$EMULATOR_DIR/final-screen.png" ]]; then
-    rm -f "$EMULATOR_DIR/final-screen.png"
-  fi
-
-  # Pull screen recording only if the device produced a non-empty file.
-  if adb shell test -s "$DEVICE_VIDEO_PATH" 2>/dev/null; then
-    adb pull "$DEVICE_VIDEO_PATH" "$EMULATOR_DIR/e2e-run.mp4" || echo "Warning: failed to pull ${DEVICE_VIDEO_PATH}." >&2
-  fi
-  if [[ -f "$EMULATOR_DIR/e2e-run.mp4" && ! -s "$EMULATOR_DIR/e2e-run.mp4" ]]; then
-    rm -f "$EMULATOR_DIR/e2e-run.mp4"
-  fi
-
-  # Save the tail of logcat for post-mortem debugging.
-  adb logcat -d -t 500 > "$EMULATOR_DIR/logcat.txt" 2>/dev/null || true
-
-  # Capture fallback :tunnel memory snapshot right before stopping a local emulator.
-  adb shell dumpsys meminfo "${APP_ID}:tunnel" > "$EMULATOR_DIR/tunnel-meminfo.txt" 2>/dev/null || true
 
   # Stop the parallel emulator cleanly only after all device artifacts were pulled.
   if [[ -n "$EMULATOR_PID" ]]; then
@@ -878,8 +883,10 @@ run_parallel_emulator_e2e() {
 
   local avd_name="colab_e2e"
   local system_image_package="system-images;android-37.0;google_apis;x86_64"
+  export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-${HOME}/.android/avd}"
+  mkdir -p "$ANDROID_AVD_HOME"
 
-  echo "Creating AVD ${avd_name} with ${system_image_package}..."
+  echo "Creating AVD ${avd_name} in ${ANDROID_AVD_HOME} with ${system_image_package}..."
   "$avdmanager_bin" delete avd -n "$avd_name" >/dev/null 2>&1 || true
   if ! echo "no" | "$avdmanager_bin" create avd \
       -n "$avd_name" \
@@ -893,12 +900,12 @@ run_parallel_emulator_e2e() {
       --force
   fi
 
-  local avd_config="${HOME}/.android/avd/${avd_name}.avd/config.ini"
-  if [[ ! -f "$avd_config" && -n "${ANDROID_AVD_HOME:-}" ]]; then
-    avd_config="${ANDROID_AVD_HOME}/${avd_name}.avd/config.ini"
-  fi
+  local avd_config="${ANDROID_AVD_HOME}/${avd_name}.avd/config.ini"
   if [[ ! -f "$avd_config" ]]; then
-    echo "::error::AVD config not found at ${avd_config} after creating ${avd_name}." >&2
+    avd_config="$(find "${HOME}/.android" "${HOME}/.config/.android" "${ANDROID_AVD_HOME}" -path "*/${avd_name}.avd/config.ini" -type f 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ -z "$avd_config" || ! -f "$avd_config" ]]; then
+    echo "::error::AVD config not found for ${avd_name} under ${ANDROID_AVD_HOME} or ~/.config/.android." >&2
     E2E_EXIT=1
     exit 1
   fi

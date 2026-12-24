@@ -360,7 +360,7 @@ class DeviceControlOptimizationTest {
         assertTrue(prefs.read().deviceControlEnabled)
 
         // Corrupt and valid payloads share both byte length and stat metadata.
-        val corruptPayload = """{"device_control_enabled":trueX}"""
+        val corruptPayload = """{"device_control_enabled"::::}}}"""
         val validPayload = """{"device_control_enabled":true }"""
         assertEquals(corruptPayload.length, validPayload.length)
         writeWithFixedStat(dataFile, corruptPayload, fixedMtimeMs)
@@ -529,7 +529,7 @@ class DeviceControlOptimizationTest {
         for (tree in trees) {
             val fromString = JSONObject(tree.toJson())
             val fromObject = tree.toJsonObject()
-            assertEquals("toJsonObject must match JSONObject(toJson())", fromString, fromObject)
+            assertEquals("toJsonObject must match JSONObject(toJson())", fromString.toString(), fromObject.toString())
             assertEquals(tree.packageName, fromObject.getString("package"))
             assertEquals(tree.windowTitle, fromObject.getString("window_title"))
             assertEquals(tree.nodes.size, fromObject.getInt("node_count"))
