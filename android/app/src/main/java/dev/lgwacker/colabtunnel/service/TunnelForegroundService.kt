@@ -33,6 +33,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.lgwacker.colabtunnel.MainActivity
 import dev.lgwacker.colabtunnel.R
+import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlApprovalHost
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlBridge
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRouter
@@ -74,6 +75,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private lateinit var vault: Vault
     private lateinit var appPrefs: AppPrefs
     private lateinit var deviceControlRuntimeMarker: DeviceControlRuntimeMarker
+    private lateinit var auditLogStore: AuditLogStore
     private lateinit var deviceControlRouter: DeviceControlRouter
 
     private val engineExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -230,7 +232,13 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         vault = Vault(applicationContext)
         appPrefs = AppPrefs(applicationContext)
         deviceControlRuntimeMarker = DeviceControlRuntimeMarker(applicationContext)
-        deviceControlRouter = DeviceControlRouter(applicationContext, this)
+        auditLogStore = AuditLogStore(applicationContext)
+        deviceControlRouter = DeviceControlRouter(
+            applicationContext,
+            this,
+            appPrefs = appPrefs,
+            auditLog = auditLogStore,
+        )
         deviceControlPrefsCache = try {
             appPrefs.read()
         } catch (_: Throwable) {
@@ -355,6 +363,9 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             writeMarker = true,
             notifyTile = false,
         )
+        runCatching {
+            if (::auditLogStore.isInitialized) auditLogStore.flush(2_000L)
+        }
         mainHandler.removeCallbacks(deviceControlExpiryRunnable)
         mainHandler.removeCallbacks(deviceControlTickRunnable)
         unregisterNetworkCallback()
@@ -1498,6 +1509,9 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         }
         if (notifyTile && !destroyed) {
             requestTileListeningState()
+        }
+        runCatching {
+            if (::auditLogStore.isInitialized) auditLogStore.flush(2_000L)
         }
         if (wasArmed) {
             Log.i(TAG, "Controle remoto desarmado ($reason)")

@@ -56,6 +56,10 @@ type Options struct {
 	// OnBytes, when set, is called after a relay finishes with the number of
 	// bytes sent from client to upstream (tx) and from upstream to client (rx).
 	OnBytes func(tx, rx int64)
+	// OnProgress, when set, is called incrementally as chunks are relayed, with
+	// the bytes just copied in the client->upstream (tx) or upstream->client
+	// (rx) direction (the other value is zero). Calls are serialized.
+	OnProgress func(tx, rx int64)
 	// ConnectTimeout bounds name resolution and dialing. Defaults to 15s.
 	ConnectTimeout time.Duration
 }
@@ -66,6 +70,7 @@ type Server struct {
 	dial           DialFunc
 	lookupIP       LookupIPFunc
 	onBytes        func(tx, rx int64)
+	onProgress     func(tx, rx int64)
 	connectTimeout time.Duration
 	onBytesMu      sync.Mutex
 }
@@ -80,6 +85,7 @@ func NewServer(opts Options) *Server {
 		dial:           opts.Dial,
 		lookupIP:       opts.LookupIP,
 		onBytes:        opts.OnBytes,
+		onProgress:     opts.OnProgress,
 		connectTimeout: timeout,
 	}
 	if s.dial == nil {
@@ -316,7 +322,15 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	})
 	defer stopRelayCancel()
 
-	tx, rx := relay(conn, upstream)
+	var onProgress func(tx, rx int64)
+	if s.onProgress != nil {
+		onProgress = func(tx, rx int64) {
+			s.onBytesMu.Lock()
+			s.onProgress(tx, rx)
+			s.onBytesMu.Unlock()
+		}
+	}
+	tx, rx := relay(conn, upstream, onProgress)
 	if s.onBytes != nil {
 		s.onBytesMu.Lock()
 		s.onBytes(tx, rx)
@@ -412,26 +426,51 @@ var relayBufPool = sync.Pool{
 	},
 }
 
+// progressWriter reports the bytes of each successful write so long-lived
+// relays can be accounted incrementally while the connection is still open.
+type progressWriter struct {
+	w          io.Writer
+	onProgress func(tx, rx int64)
+	isTx       bool
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if n > 0 && w.onProgress != nil {
+		if w.isTx {
+			w.onProgress(int64(n), 0)
+		} else {
+			w.onProgress(0, int64(n))
+		}
+	}
+	return n, err
+}
+
 // relay copies bytes bidirectionally between client and upstream, propagating
-// half-closes where supported. It returns client->upstream bytes (tx) and
-// upstream->client bytes (rx) once both directions have finished.
-func relay(client, upstream net.Conn) (tx, rx int64) {
+// half-closes where supported. When onProgress is non-nil it is invoked after
+// each copied chunk with the direction and byte count of that chunk. It
+// returns client->upstream bytes (tx) and upstream->client bytes (rx) once both
+// directions have finished.
+func relay(client, upstream net.Conn, onProgress func(tx, rx int64)) (tx, rx int64) {
 	type copyResult struct {
 		n int64
 	}
 	txDone := make(chan copyResult, 1)
 	rxDone := make(chan copyResult, 1)
 
+	txWriter := &progressWriter{w: upstream, onProgress: onProgress, isTx: true}
+	rxWriter := &progressWriter{w: client, onProgress: onProgress}
+
 	go func() {
 		bufPtr := relayBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(upstream, client, *bufPtr)
+		n, _ := io.CopyBuffer(txWriter, client, *bufPtr)
 		relayBufPool.Put(bufPtr)
 		closeWrite(upstream)
 		txDone <- copyResult{n: n}
 	}()
 	go func() {
 		bufPtr := relayBufPool.Get().(*[]byte)
-		n, _ := io.CopyBuffer(client, upstream, *bufPtr)
+		n, _ := io.CopyBuffer(rxWriter, upstream, *bufPtr)
 		relayBufPool.Put(bufPtr)
 		closeWrite(client)
 		rxDone <- copyResult{n: n}

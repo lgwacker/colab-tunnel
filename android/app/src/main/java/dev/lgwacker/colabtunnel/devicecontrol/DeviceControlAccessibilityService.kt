@@ -58,6 +58,18 @@ data class CachedNodeRef(
     val capturedAtElapsedMs: Long,
 )
 
+/** Single-pass active window + visible window summaries used by `GET /v1/status`. */
+data class WindowStatusSnapshot(
+    val active: ActiveWindowSnapshot?,
+    val windows: List<VisibleWindowSummary>,
+)
+
+/** Single-pass active window + all visible window snapshots used by screenshot checks. */
+data class WindowInspectionSnapshot(
+    val active: ActiveWindowSnapshot?,
+    val windows: List<ActiveWindowSnapshot>,
+)
+
 /**
  * Accessibility service running in the `:tunnel` process.
  *
@@ -171,13 +183,36 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     /**
      * Polls [predicate] while waiting on accessibility events until it becomes true,
      * device control disarms, or [timeoutMs] elapses (clamped to 100..10_000 ms).
+     *
+     * Accessibility event bursts are coalesced with a tiny [MIN_WAIT_RECHECK_INTERVAL_MS]
+     * floor between re-evaluations so rapid event storms cannot trigger back-to-back
+     * full tree captures while real UI transitions still wake within that floor.
      */
     fun waitForCondition(timeoutMs: Long, predicate: () -> Boolean): Boolean {
         val clamped = timeoutMs.coerceIn(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS)
         val deadline = SystemClock.elapsedRealtime() + clamped
+        var evaluated = false
+        var lastEvaluatedAtMs = 0L
         while (true) {
             if (!DeviceControlBridge.isArmed()) return false
+            val now = SystemClock.elapsedRealtime()
+            if (evaluated) {
+                val sinceEvaluation = now - lastEvaluatedAtMs
+                if (sinceEvaluation < MIN_WAIT_RECHECK_INTERVAL_MS) {
+                    val remaining = deadline - now
+                    if (remaining <= 0L) return false
+                    try {
+                        Thread.sleep(minOf(MIN_WAIT_RECHECK_INTERVAL_MS - sinceEvaluation, remaining))
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
+                    continue
+                }
+            }
             if (predicate()) return true
+            lastEvaluatedAtMs = SystemClock.elapsedRealtime()
+            evaluated = true
             val remaining = deadline - SystemClock.elapsedRealtime()
             if (remaining <= 0L) return false
             awaitAccessibilityEvent(minOf(remaining, WAIT_POLL_FALLBACK_MS))
@@ -188,8 +223,13 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     fun hasVisibleWindowPackage(packageName: String): Boolean {
         val trimmed = packageName.trim()
         if (trimmed.isEmpty()) return false
-        return collectVisibleAppWindows().any {
-            it.summary.packageName.equals(trimmed, ignoreCase = true)
+        val candidates = collectVisibleAppWindows()
+        return try {
+            candidates.any {
+                it.summary.packageName.equals(trimmed, ignoreCase = true)
+            }
+        } finally {
+            recycleCandidates(candidates)
         }
     }
 
@@ -217,33 +257,12 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     ): ActiveWindowSnapshot? {
         val active = resolveTargetWindow(windowPackage, customBlocked)
         val root = active.root ?: return null
-        try {
-            val packageName = try {
-                root.packageName?.toString()?.trim().orEmpty()
-            } catch (_: Throwable) {
-                ""
-            }
-            if (packageName.isEmpty()) return null
-            val bounds = active.bounds?.let { Rect(it) } ?: Rect().also { rect ->
-                try {
-                    root.getBoundsInScreen(rect)
-                } catch (_: Throwable) {
-                    // Bounds remain the degenerate empty rect.
-                }
-            }
-            val texts = ArrayList<String>()
-            val viewIds = ArrayList<String>()
-            val headerTexts = ArrayList<String>()
-            val headerViewIds = ArrayList<String>()
-            collectWindowTexts(root, texts, viewIds, headerTexts, headerViewIds)
-            return ActiveWindowSnapshot(
-                packageName = packageName,
+        return try {
+            buildWindowSnapshot(
+                root = root,
+                fallbackPackage = "",
                 windowTitle = active.windowTitle,
-                nodeTexts = texts,
-                viewIds = viewIds,
-                bounds = bounds,
-                headerTexts = headerTexts,
-                headerViewIds = headerViewIds,
+                bounds = active.bounds,
             )
         } finally {
             recycleQuietly(root)
@@ -251,61 +270,216 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     }
 
     /** Every visible application window, ordered front-to-back (highest layer first). */
-    fun listVisibleAppWindows(): List<VisibleWindowSummary> =
-        collectVisibleAppWindows().map { it.summary }
+    fun listVisibleAppWindows(): List<VisibleWindowSummary> {
+        val candidates = collectVisibleAppWindows()
+        return try {
+            candidates.map { it.summary }
+        } finally {
+            recycleCandidates(candidates)
+        }
+    }
+
+    /**
+     * Single-pass status inspection: collects visible application windows once,
+     * derives the visible window summaries and the preferred active window snapshot
+     * (walking texts only for Settings/SystemUI packages).
+     */
+    fun inspectStatusWindows(
+        customBlocked: Collection<String> = emptyList(),
+    ): WindowStatusSnapshot {
+        val candidates = collectVisibleAppWindows()
+        if (candidates.isEmpty()) {
+            val activeCtx = resolveActiveWindow()
+            val root = activeCtx.root ?: return WindowStatusSnapshot(null, emptyList())
+            val active = try {
+                buildWindowSnapshot(
+                    root = root,
+                    fallbackPackage = "",
+                    windowTitle = activeCtx.windowTitle,
+                    bounds = activeCtx.bounds,
+                )
+            } finally {
+                recycleQuietly(root)
+            }
+            return WindowStatusSnapshot(active = active, windows = emptyList())
+        }
+        return try {
+            val summaries = candidates.map { it.summary }
+            val metrics = resources.displayMetrics
+            val selectedIndex = UiTreeSerializer.selectPreferredWindowIndex(
+                windows = summaries,
+                requestedPackage = null,
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels,
+                isPackageBlocked = { pkg ->
+                    DeviceControlBridge.gate.checkPackageBlocked(pkg, customBlocked).blocked
+                },
+            )
+            val chosen = candidates.getOrNull(selectedIndex)
+            val active = chosen?.let { candidate ->
+                buildWindowSnapshot(
+                    root = candidate.root,
+                    fallbackPackage = candidate.summary.packageName,
+                    windowTitle = candidate.summary.title,
+                    bounds = boundsFromList(candidate.summary.bounds),
+                )
+            }
+            WindowStatusSnapshot(active = active, windows = summaries)
+        } finally {
+            recycleCandidates(candidates)
+        }
+    }
 
     /** Snapshots of every visible application window for cross-window Tier 3 checks. */
     fun inspectAllVisibleAppWindows(): List<ActiveWindowSnapshot> {
         val candidates = collectVisibleAppWindows()
         if (candidates.isEmpty()) {
-            return listOfNotNull(inspectActiveWindow())
+            val activeCtx = resolveActiveWindow()
+            val root = activeCtx.root ?: return emptyList()
+            val snapshot = try {
+                buildWindowSnapshot(
+                    root = root,
+                    fallbackPackage = "",
+                    windowTitle = activeCtx.windowTitle,
+                    bounds = activeCtx.bounds,
+                )
+            } finally {
+                recycleQuietly(root)
+            }
+            return listOfNotNull(snapshot)
         }
         val snapshots = ArrayList<ActiveWindowSnapshot>(candidates.size)
+        try {
+            for (candidate in candidates) {
+                val summary = candidate.summary
+                val bounds = boundsFromList(summary.bounds)
+                val snapshot = buildWindowSnapshot(
+                    root = candidate.root,
+                    fallbackPackage = summary.packageName,
+                    windowTitle = summary.title,
+                    bounds = bounds,
+                ) ?: ActiveWindowSnapshot(
+                    packageName = summary.packageName,
+                    windowTitle = summary.title,
+                    nodeTexts = emptyList(),
+                    viewIds = emptyList(),
+                    bounds = bounds,
+                    headerTexts = emptyList(),
+                    headerViewIds = emptyList(),
+                )
+                snapshots.add(snapshot)
+            }
+        } finally {
+            recycleCandidates(candidates)
+        }
+        return snapshots
+    }
+
+    /**
+     * Single-pass snapshot of the preferred active window plus every visible
+     * application window snapshot (used by screenshot pre/post checks).
+     */
+    fun inspectVisibleWindowsSnapshot(
+        customBlocked: Collection<String> = emptyList(),
+    ): WindowInspectionSnapshot {
+        val candidates = collectVisibleAppWindows()
+        if (candidates.isEmpty()) {
+            val activeCtx = resolveActiveWindow()
+            val root = activeCtx.root ?: return WindowInspectionSnapshot(null, emptyList())
+            val snapshot = try {
+                buildWindowSnapshot(
+                    root = root,
+                    fallbackPackage = "",
+                    windowTitle = activeCtx.windowTitle,
+                    bounds = activeCtx.bounds,
+                )
+            } finally {
+                recycleQuietly(root)
+            }
+            return WindowInspectionSnapshot(
+                active = snapshot,
+                windows = listOfNotNull(snapshot),
+            )
+        }
+        return try {
+            val summaries = candidates.map { it.summary }
+            val metrics = resources.displayMetrics
+            val selectedIndex = UiTreeSerializer.selectPreferredWindowIndex(
+                windows = summaries,
+                requestedPackage = null,
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels,
+                isPackageBlocked = { pkg ->
+                    DeviceControlBridge.gate.checkPackageBlocked(pkg, customBlocked).blocked
+                },
+            )
+            val snapshots = ArrayList<ActiveWindowSnapshot>(candidates.size)
+            for (candidate in candidates) {
+                val summary = candidate.summary
+                val bounds = boundsFromList(summary.bounds)
+                val snapshot = buildWindowSnapshot(
+                    root = candidate.root,
+                    fallbackPackage = summary.packageName,
+                    windowTitle = summary.title,
+                    bounds = bounds,
+                ) ?: ActiveWindowSnapshot(
+                    packageName = summary.packageName,
+                    windowTitle = summary.title,
+                    nodeTexts = emptyList(),
+                    viewIds = emptyList(),
+                    bounds = bounds,
+                    headerTexts = emptyList(),
+                    headerViewIds = emptyList(),
+                )
+                snapshots.add(snapshot)
+            }
+            WindowInspectionSnapshot(
+                active = snapshots.getOrNull(selectedIndex),
+                windows = snapshots,
+            )
+        } finally {
+            recycleCandidates(candidates)
+        }
+    }
+
+    /**
+     * Bounds-first inspection: visible windows are filtered by window bounds
+     * before fetching `window.root`; non-intersecting windows never touch Binder
+     * children and only Settings/SystemUI windows run [collectWindowTexts].
+     */
+    fun inspectVisibleWindowsIntersecting(
+        points: List<Pair<Double, Double>>,
+        segment: Pair<Pair<Double, Double>, Pair<Double, Double>>? = null,
+    ): List<ActiveWindowSnapshot> {
+        if (points.isEmpty() && segment == null) return emptyList()
+        val candidates = collectVisibleWindowBounds()
+        val snapshots = ArrayList<ActiveWindowSnapshot>()
         for (candidate in candidates) {
-            val summary = candidate.summary
-            val bounds = boundsFromList(summary.bounds)
+            if (!windowIntersectsQuery(candidate.bounds, points, segment)) continue
             val root = try {
                 candidate.window.root
             } catch (_: Throwable) {
                 null
-            }
-            if (root == null) {
-                snapshots.add(
-                    ActiveWindowSnapshot(
-                        packageName = summary.packageName,
-                        windowTitle = summary.title,
-                        nodeTexts = emptyList(),
-                        viewIds = emptyList(),
-                        bounds = bounds,
-                        headerTexts = emptyList(),
-                        headerViewIds = emptyList(),
-                    ),
-                )
-                continue
-            }
+            } ?: continue
             try {
                 val packageName = try {
                     root.packageName?.toString()?.trim().orEmpty()
                 } catch (_: Throwable) {
                     ""
-                }.ifEmpty { summary.packageName }
+                }
                 if (packageName.isEmpty()) continue
-                val texts = ArrayList<String>()
-                val viewIds = ArrayList<String>()
-                val headerTexts = ArrayList<String>()
-                val headerViewIds = ArrayList<String>()
-                collectWindowTexts(root, texts, viewIds, headerTexts, headerViewIds)
-                snapshots.add(
-                    ActiveWindowSnapshot(
-                        packageName = packageName,
-                        windowTitle = summary.title,
-                        nodeTexts = texts,
-                        viewIds = viewIds,
-                        bounds = bounds,
-                        headerTexts = headerTexts,
-                        headerViewIds = headerViewIds,
-                    ),
-                )
+                val title = try {
+                    candidate.window.title?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val snapshot = buildWindowSnapshot(
+                    root = root,
+                    fallbackPackage = packageName,
+                    windowTitle = title,
+                    bounds = candidate.bounds,
+                ) ?: continue
+                snapshots.add(snapshot)
             } finally {
                 recycleQuietly(root)
             }
@@ -386,6 +560,10 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao construir árvore de UI", t)
             clearNodeCache()
+            for (info in nodeInfoByKey.values) {
+                recycleQuietly(info)
+            }
+            nodeInfoByKey.clear()
             recycleQuietly(root)
             return null
         }
@@ -393,7 +571,11 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         val windowBoundsArray = active.bounds?.let { rect ->
             intArrayOf(rect.left, rect.top, rect.right, rect.bottom)
         }
-        val headerMeta = UiTreeSerializer.extractHeaderMetadata(rawRoot, windowBoundsArray)
+        val headerMeta = if (DeviceControlGate.requiresHeaderInspection(packageName)) {
+            UiTreeSerializer.extractHeaderMetadata(rawRoot, windowBoundsArray)
+        } else {
+            HeaderMetadata(texts = emptyList(), viewIds = emptyList())
+        }
         val metrics = resources.displayMetrics
         val tree = UiTreeSerializer.prune(
             root = rawRoot,
@@ -531,7 +713,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             source
         }
         try {
-            val out = ByteArrayOutputStream()
+            val out = ByteArrayOutputStream(SCREENSHOT_OUTPUT_BUFFER_BYTES)
             if (!scaled.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)) {
                 return null
             }
@@ -547,21 +729,28 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     // Action endpoints
     // ---------------------------------------------------------------------
 
+    @JvmOverloads
     fun clickNodeOrPoint(
         nodeId: String?,
         x: Float?,
         y: Float?,
         longClick: Boolean = false,
+        allowCoordinateFallback: Boolean = true,
     ): Boolean {
         if (nodeId != null) {
             val ref = nodeCache[nodeId] ?: return false
-            return clickCachedNode(ref, longClick)
+            return clickCachedNode(ref, longClick, allowCoordinateFallback)
         }
         if (x == null || y == null) return false
+        if (!allowCoordinateFallback) return false
         return dispatchTap(x, y, longClick)
     }
 
-    private fun clickCachedNode(ref: CachedNodeRef, longClick: Boolean): Boolean {
+    private fun clickCachedNode(
+        ref: CachedNodeRef,
+        longClick: Boolean,
+        allowCoordinateFallback: Boolean,
+    ): Boolean {
         if (ref.editable) {
             suppressSoftKeyboard()
         }
@@ -573,20 +762,36 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             }
             var current: AccessibilityNodeInfo? = ref.node
             var depth = 0
-            while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
-                try {
-                    if (current.isEnabled && current.performAction(primary)) return true
-                } catch (_: Throwable) {
-                    // Stale node; try parent or fall back to coordinate tap.
+            try {
+                while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
+                    val node = current
+                    val acted = try {
+                        node.isEnabled && node.performAction(primary)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (acted) return true
+                    val parent = try {
+                        node.parent
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (node !== ref.node) {
+                        recycleQuietly(node)
+                    }
+                    current = parent
+                    depth++
                 }
-                current = try {
-                    current.parent
-                } catch (_: Throwable) {
-                    null
+            } finally {
+                val leftover = current
+                if (leftover != null && leftover !== ref.node) {
+                    recycleQuietly(leftover)
                 }
-                depth++
             }
-            if (ref.bounds.width() > 0 && ref.bounds.height() > 0) {
+            if (allowCoordinateFallback &&
+                ref.bounds.width() > 0 &&
+                ref.bounds.height() > 0
+            ) {
                 return dispatchTap(ref.bounds.exactCenterX(), ref.bounds.exactCenterY(), longClick)
             }
             return false
@@ -594,6 +799,134 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             if (ref.editable) {
                 mainHandler.postDelayed(restoreImeRunnable, IME_RESTORE_AFTER_EDITABLE_CLICK_MS)
             }
+        }
+    }
+
+    /**
+     * Performs an accessibility scroll action (zero focus steal, zero touch injection).
+     *
+     * When [nodeId] is provided walks from the cached node up to
+     * [MAX_CLICK_ANCESTOR_DEPTH] ancestors; otherwise BFS-walks the target window
+     * root up to [MAX_INSPECT_NODES] nodes and scrolls the largest visible enabled
+     * scrollable node. Every fetched [AccessibilityNodeInfo] is recycled; cached
+     * nodes are never recycled.
+     */
+    fun performAccessibilityScroll(
+        direction: String,
+        nodeId: String? = null,
+        windowPackage: String? = null,
+        customBlocked: Collection<String> = emptyList(),
+    ): Boolean {
+        val scrollAction = when (direction.trim().lowercase(Locale.US)) {
+            "forward", "up", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            "backward", "down", "right" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> return false
+        }
+        if (nodeId != null) {
+            val ref = nodeCache[nodeId] ?: return false
+            var current: AccessibilityNodeInfo? = ref.node
+            var depth = 0
+            try {
+                while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
+                    val node = current
+                    if (supportsAccessibilityScroll(node, scrollAction)) {
+                        val performed = try {
+                            node.performAction(scrollAction)
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (performed) return true
+                    }
+                    val parent = try {
+                        node.parent
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (node !== ref.node) {
+                        recycleQuietly(node)
+                    }
+                    current = parent
+                    depth++
+                }
+                return false
+            } finally {
+                val leftover = current
+                if (leftover != null && leftover !== ref.node) {
+                    recycleQuietly(leftover)
+                }
+            }
+        }
+        val active = resolveTargetWindow(windowPackage, customBlocked)
+        val root = active.root ?: return false
+        val fetched = ArrayList<AccessibilityNodeInfo>()
+        return try {
+            fetched.add(root)
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            var bestNode: AccessibilityNodeInfo? = null
+            var bestArea = -1L
+            while (queue.isNotEmpty() && visited < MAX_INSPECT_NODES) {
+                val node = queue.removeFirst()
+                visited++
+                val visible = safeFlag { node.isVisibleToUser }
+                if (visible && supportsAccessibilityScroll(node, scrollAction)) {
+                    val rect = Rect()
+                    try {
+                        node.getBoundsInScreen(rect)
+                    } catch (_: Throwable) {
+                        rect.setEmpty()
+                    }
+                    val width = rect.width().coerceAtLeast(0).toLong()
+                    val height = rect.height().coerceAtLeast(0).toLong()
+                    val area = width * height
+                    if (bestNode == null || area > bestArea) {
+                        bestNode = node
+                        bestArea = area
+                    }
+                }
+                if (visited < MAX_INSPECT_NODES) {
+                    val childCount = try {
+                        node.childCount
+                    } catch (_: Throwable) {
+                        0
+                    }
+                    for (index in 0 until childCount) {
+                        if (queue.size + visited >= MAX_INSPECT_NODES) break
+                        val child = try {
+                            node.getChild(index)
+                        } catch (_: Throwable) {
+                            null
+                        } ?: continue
+                        fetched.add(child)
+                        queue.add(child)
+                    }
+                }
+            }
+            val target = bestNode ?: return false
+            try {
+                target.performAction(scrollAction)
+            } catch (_: Throwable) {
+                false
+            }
+        } finally {
+            for (node in fetched) {
+                recycleQuietly(node)
+            }
+        }
+    }
+
+    private fun supportsAccessibilityScroll(
+        node: AccessibilityNodeInfo,
+        scrollAction: Int,
+    ): Boolean {
+        val enabled = safeFlag { node.isEnabled }
+        if (!enabled) return false
+        if (safeFlag { node.isScrollable }) return true
+        return try {
+            node.actionList.any { it.id == scrollAction }
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -613,13 +946,16 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         clear: Boolean = false,
         windowPackage: String? = null,
     ): Boolean {
+        var cachedNode: AccessibilityNodeInfo? = null
         val target: AccessibilityNodeInfo? = if (nodeId != null) {
             val ref = nodeCache[nodeId] ?: return false
-            findEditableNode(ref.node)
+            cachedNode = ref.node
+            findEditableNode(ref.node, recycleStartIfSkipped = false)
         } else {
             findFocusedEditableNode(windowPackage)
         }
         if (target == null) return false
+        val ownsTarget = target !== cachedNode
         suppressSoftKeyboard()
         try {
             val existing = if (clear) {
@@ -660,6 +996,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             return applied
         } finally {
             restoreSoftKeyboard()
+            if (ownsTarget) {
+                recycleQuietly(target)
+            }
         }
     }
 
@@ -729,31 +1068,37 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         } catch (_: Throwable) {
             false
+        } finally {
+            recycleQuietly(target)
         }
     }
 
     private fun performBackspaceKey(): Boolean {
         val target = findFocusedEditableNode() ?: return false
-        if (isShowingHintTextCompat(target)) return true
-        val current = try {
-            target.text?.toString().orEmpty()
-        } catch (_: Throwable) {
-            ""
-        }
-        if (current.isEmpty()) return false
-        val updated = try {
-            val cutIndex = current.offsetByCodePoints(current.length, -1)
-            current.substring(0, cutIndex)
-        } catch (_: Throwable) {
-            current.dropLast(1)
-        }
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
-        }
-        return try {
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-        } catch (_: Throwable) {
-            false
+        try {
+            if (isShowingHintTextCompat(target)) return true
+            val current = try {
+                target.text?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            if (current.isEmpty()) return false
+            val updated = try {
+                val cutIndex = current.offsetByCodePoints(current.length, -1)
+                current.substring(0, cutIndex)
+            } catch (_: Throwable) {
+                current.dropLast(1)
+            }
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+            }
+            return try {
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            } catch (_: Throwable) {
+                false
+            }
+        } finally {
+            recycleQuietly(target)
         }
     }
 
@@ -798,9 +1143,17 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     private data class WindowCandidate(
         val window: AccessibilityWindowInfo,
+        val root: AccessibilityNodeInfo,
         val layer: Int,
         val order: Int,
         val summary: VisibleWindowSummary,
+    )
+
+    private data class WindowBoundsCandidate(
+        val window: AccessibilityWindowInfo,
+        val bounds: Rect,
+        val layer: Int,
+        val order: Int,
     )
 
     private data class InspectEntry(
@@ -817,13 +1170,24 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         val requestedWindowMissing: Boolean = false,
     )
 
-    private fun collectVisibleAppWindows(): List<WindowCandidate> {
+    private fun recycleCandidates(
+        candidates: List<WindowCandidate>,
+        except: WindowCandidate? = null,
+    ) {
+        for (candidate in candidates) {
+            if (candidate !== except) {
+                recycleQuietly(candidate.root)
+            }
+        }
+    }
+
+    private fun collectVisibleWindowBounds(): List<WindowBoundsCandidate> {
         val rawWindows = try {
             this.windows
         } catch (_: Throwable) {
             null
         } ?: return emptyList()
-        val candidates = ArrayList<WindowCandidate>(rawWindows.size)
+        val candidates = ArrayList<WindowBoundsCandidate>(rawWindows.size)
         for (window in rawWindows) {
             if (window == null) continue
             val type = try {
@@ -839,47 +1203,98 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                 continue
             }
             if (rect.width() <= 0 || rect.height() <= 0) continue
-            val root = try {
-                window.root
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            val packageName = try {
-                root.packageName?.toString()?.trim().orEmpty()
-            } catch (_: Throwable) {
-                ""
-            } finally {
-                recycleQuietly(root)
-            }
-            if (packageName.isEmpty()) continue
-            val title = try {
-                window.title?.toString().orEmpty()
-            } catch (_: Throwable) {
-                ""
-            }
-            val focused = safeFlag { window.isFocused }
-            val active = safeFlag { window.isActive }
             val layer = try {
                 window.layer
             } catch (_: Throwable) {
                 0
             }
             candidates.add(
-                WindowCandidate(
+                WindowBoundsCandidate(
                     window = window,
+                    bounds = rect,
                     layer = layer,
                     order = candidates.size,
-                    summary = VisibleWindowSummary(
-                        packageName = packageName,
-                        bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
-                        focused = focused,
-                        active = active,
-                        title = title,
-                    ),
                 ),
             )
         }
-        candidates.sortWith(compareByDescending<WindowCandidate> { it.layer }.thenBy { it.order })
+        candidates.sortWith(
+            compareByDescending<WindowBoundsCandidate> { it.layer }.thenBy { it.order },
+        )
+        return candidates
+    }
+
+    private fun collectVisibleAppWindows(): List<WindowCandidate> {
+        val rawWindows = try {
+            this.windows
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        val candidates = ArrayList<WindowCandidate>(rawWindows.size)
+        try {
+            for (window in rawWindows) {
+                if (window == null) continue
+                val type = try {
+                    window.type
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val rect = Rect()
+                try {
+                    window.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (rect.width() <= 0 || rect.height() <= 0) continue
+                val root = try {
+                    window.root
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val packageName = try {
+                    root.packageName?.toString()?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (packageName.isEmpty()) {
+                    recycleQuietly(root)
+                    continue
+                }
+                val title = try {
+                    window.title?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val focused = safeFlag { window.isFocused }
+                val active = safeFlag { window.isActive }
+                val layer = try {
+                    window.layer
+                } catch (_: Throwable) {
+                    0
+                }
+                candidates.add(
+                    WindowCandidate(
+                        window = window,
+                        root = root,
+                        layer = layer,
+                        order = candidates.size,
+                        summary = VisibleWindowSummary(
+                            packageName = packageName,
+                            bounds = listOf(rect.left, rect.top, rect.right, rect.bottom),
+                            focused = focused,
+                            active = active,
+                            title = title,
+                        ),
+                    ),
+                )
+            }
+            candidates.sortWith(
+                compareByDescending<WindowCandidate> { it.layer }.thenBy { it.order },
+            )
+        } catch (t: Throwable) {
+            recycleCandidates(candidates)
+            throw t
+        }
         return candidates
     }
 
@@ -889,37 +1304,42 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     ): ActiveWindowContext {
         val requested = windowPackage?.trim().orEmpty()
         val candidates = collectVisibleAppWindows()
-        val summaries = candidates.map { it.summary }
-        if (summaries.isNotEmpty()) {
-            val metrics = resources.displayMetrics
-            val selectedIndex = UiTreeSerializer.selectPreferredWindowIndex(
-                windows = summaries,
-                requestedPackage = requested.takeIf { it.isNotEmpty() },
-                screenWidth = metrics.widthPixels,
-                screenHeight = metrics.heightPixels,
-                isPackageBlocked = { pkg ->
-                    DeviceControlBridge.gate.checkPackageBlocked(pkg, customBlocked).blocked
-                },
-            )
-            if (selectedIndex >= 0) {
-                val chosen = candidates.getOrNull(selectedIndex)
-                if (chosen != null) {
-                    val root = try {
-                        chosen.window.root
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (root != null) {
+        var transferred: WindowCandidate? = null
+        try {
+            val summaries = candidates.map { it.summary }
+            if (summaries.isNotEmpty()) {
+                val metrics = resources.displayMetrics
+                val selectedIndex = UiTreeSerializer.selectPreferredWindowIndex(
+                    windows = summaries,
+                    requestedPackage = requested.takeIf { it.isNotEmpty() },
+                    screenWidth = metrics.widthPixels,
+                    screenHeight = metrics.heightPixels,
+                    isPackageBlocked = { pkg ->
+                        DeviceControlBridge.gate.checkPackageBlocked(pkg, customBlocked).blocked
+                    },
+                )
+                if (selectedIndex >= 0) {
+                    val chosen = candidates.getOrNull(selectedIndex)
+                    if (chosen != null) {
+                        transferred = chosen
                         return ActiveWindowContext(
-                            root = root,
+                            root = chosen.root,
                             windowTitle = chosen.summary.title,
                             bounds = boundsFromList(chosen.summary.bounds),
                             windows = summaries,
                         )
                     }
                 }
-            }
-            if (requested.isNotEmpty()) {
+                if (requested.isNotEmpty()) {
+                    return ActiveWindowContext(
+                        root = null,
+                        windowTitle = "",
+                        bounds = null,
+                        windows = summaries,
+                        requestedWindowMissing = true,
+                    )
+                }
+            } else if (requested.isNotEmpty()) {
                 return ActiveWindowContext(
                     root = null,
                     windowTitle = "",
@@ -928,22 +1348,131 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                     requestedWindowMissing = true,
                 )
             }
-        } else if (requested.isNotEmpty()) {
+            val active = resolveActiveWindow()
             return ActiveWindowContext(
-                root = null,
-                windowTitle = "",
-                bounds = null,
+                root = active.root,
+                windowTitle = active.windowTitle,
+                bounds = active.bounds,
                 windows = summaries,
-                requestedWindowMissing = true,
             )
+        } finally {
+            recycleCandidates(candidates, except = transferred)
         }
-        val active = resolveActiveWindow()
-        return ActiveWindowContext(
-            root = active.root,
-            windowTitle = active.windowTitle,
-            bounds = active.bounds,
-            windows = summaries,
+    }
+
+    private fun buildWindowSnapshot(
+        root: AccessibilityNodeInfo,
+        fallbackPackage: String,
+        windowTitle: String,
+        bounds: Rect?,
+    ): ActiveWindowSnapshot? {
+        val packageName = try {
+            root.packageName?.toString()?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }.ifEmpty { fallbackPackage.trim() }
+        if (packageName.isEmpty()) return null
+        val snapshotBounds = bounds?.let { Rect(it) } ?: Rect().also { rect ->
+            try {
+                root.getBoundsInScreen(rect)
+            } catch (_: Throwable) {
+                // Bounds remain the degenerate empty rect.
+            }
+        }
+        val texts: List<String>
+        val viewIds: List<String>
+        val headerTexts: List<String>
+        val headerViewIds: List<String>
+        if (DeviceControlGate.requiresContentInspection(packageName)) {
+            val textList = ArrayList<String>()
+            val viewIdList = ArrayList<String>()
+            val headerTextList = ArrayList<String>()
+            val headerViewIdList = ArrayList<String>()
+            collectWindowTexts(root, textList, viewIdList, headerTextList, headerViewIdList)
+            texts = textList
+            viewIds = viewIdList
+            headerTexts = headerTextList
+            headerViewIds = headerViewIdList
+        } else {
+            texts = emptyList()
+            viewIds = emptyList()
+            headerTexts = emptyList()
+            headerViewIds = emptyList()
+        }
+        return ActiveWindowSnapshot(
+            packageName = packageName,
+            windowTitle = windowTitle,
+            nodeTexts = texts,
+            viewIds = viewIds,
+            bounds = snapshotBounds,
+            headerTexts = headerTexts,
+            headerViewIds = headerViewIds,
         )
+    }
+
+    private fun windowIntersectsQuery(
+        bounds: Rect,
+        points: List<Pair<Double, Double>>,
+        segment: Pair<Pair<Double, Double>, Pair<Double, Double>>?,
+    ): Boolean {
+        for ((x, y) in points) {
+            if (!x.isFinite() || !y.isFinite()) continue
+            if (bounds.contains(x.toInt(), y.toInt())) return true
+        }
+        if (segment != null) {
+            val (start, end) = segment
+            if (segmentIntersectsRect(
+                    start.first,
+                    start.second,
+                    end.first,
+                    end.second,
+                    bounds,
+                )
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun segmentIntersectsRect(
+        x1: Double,
+        y1: Double,
+        x2: Double,
+        y2: Double,
+        rect: Rect,
+    ): Boolean {
+        if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite()) return false
+        val minX = rect.left.toDouble()
+        val maxX = rect.right.toDouble()
+        val minY = rect.top.toDouble()
+        val maxY = rect.bottom.toDouble()
+        if (maxX < minX || maxY < minY) return false
+        if (maxOf(x1, x2) < minX || minOf(x1, x2) > maxX) return false
+        if (maxOf(y1, y2) < minY || minOf(y1, y2) > maxY) return false
+        val dx = x2 - x1
+        val dy = y2 - y1
+        if (dx == 0.0 && dy == 0.0) {
+            return x1 >= minX && x1 <= maxX && y1 >= minY && y1 <= maxY
+        }
+        var t0 = 0.0
+        var t1 = 1.0
+        fun clip(p: Double, q: Double): Boolean {
+            if (p == 0.0) return q >= 0.0
+            val r = q / p
+            if (p < 0.0) {
+                if (r > t1) return false
+                if (r > t0) t0 = r
+            } else {
+                if (r < t0) return false
+                if (r < t1) t1 = r
+            }
+            return true
+        }
+        return clip(-dx, x1 - minX) &&
+            clip(dx, maxX - x1) &&
+            clip(-dy, y1 - minY) &&
+            clip(dy, maxY - y1)
     }
 
     private fun boundsFromList(bounds: List<Int>): Rect? {
@@ -1121,12 +1650,19 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             }
-            val target = findEditableNode(focused ?: root)
+            val start = focused ?: root
+            val target = try {
+                findEditableNode(start, recycleStartIfSkipped = false)
+            } catch (_: Throwable) {
+                null
+            }
             if (target != null) {
-                if (target !== root) recycleQuietly(root)
+                if (target !== start) recycleQuietly(start)
+                if (target !== root && start !== root) recycleQuietly(root)
                 return target
             }
-            recycleQuietly(root)
+            recycleQuietly(start)
+            if (start !== root) recycleQuietly(root)
             if (requested.isNotEmpty()) return null
         } else if (requested.isNotEmpty()) {
             return null
@@ -1142,34 +1678,65 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             null
         }
-        val target = findEditableNode(focused ?: fallbackRoot)
-        if (target == null) {
-            recycleQuietly(fallbackRoot)
-            return null
+        val start = focused ?: fallbackRoot
+        val target = try {
+            findEditableNode(start, recycleStartIfSkipped = false)
+        } catch (_: Throwable) {
+            null
         }
-        if (target !== fallbackRoot) recycleQuietly(fallbackRoot)
-        return target
+        if (target != null) {
+            if (target !== start) recycleQuietly(start)
+            if (target !== fallbackRoot && start !== fallbackRoot) recycleQuietly(fallbackRoot)
+            return target
+        }
+        recycleQuietly(start)
+        if (start !== fallbackRoot) recycleQuietly(fallbackRoot)
+        return null
     }
 
-    private fun findEditableNode(start: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        var current = start
+    /**
+     * Walks from [start] up to [MAX_EDITABLE_ANCESTOR_DEPTH] ancestors looking for
+     * an editable node. Returns a node whose ownership transfers to the caller;
+     * every skipped node fetched while walking is recycled, except [start] itself
+     * when [recycleStartIfSkipped] is false (cached nodes are never recycled).
+     */
+    private fun findEditableNode(
+        start: AccessibilityNodeInfo,
+        recycleStartIfSkipped: Boolean,
+    ): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = start
         var depth = 0
-        while (current != null && depth < MAX_EDITABLE_ANCESTOR_DEPTH) {
-            val supportsText = try {
-                current.isEditable ||
-                    current.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
-            } catch (_: Throwable) {
-                false
+        try {
+            while (current != null && depth < MAX_EDITABLE_ANCESTOR_DEPTH) {
+                val node = current
+                val supportsText = try {
+                    node.isEditable ||
+                        node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+                } catch (_: Throwable) {
+                    false
+                }
+                if (supportsText) {
+                    current = null
+                    return node
+                }
+                val parent = try {
+                    node.parent
+                } catch (_: Throwable) {
+                    null
+                }
+                if (node !== start || recycleStartIfSkipped) {
+                    recycleQuietly(node)
+                }
+                current = parent
+                depth++
             }
-            if (supportsText) return current
-            current = try {
-                current.parent
-            } catch (_: Throwable) {
-                null
+            return null
+        } finally {
+            val leftover = current
+            if (leftover != null && (leftover !== start || recycleStartIfSkipped)) {
+                recycleQuietly(leftover)
             }
-            depth++
         }
-        return null
     }
 
     private fun dispatchGestureSync(
@@ -1275,10 +1842,12 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         private const val SCREENSHOT_TIMEOUT_MS = 5000L
         private const val SCREENSHOT_MAX_WIDTH = 720
         private const val SCREENSHOT_JPEG_QUALITY = 70
+        private const val SCREENSHOT_OUTPUT_BUFFER_BYTES = 128 * 1024
         private const val ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE = 6
         private const val IME_RESTORE_AFTER_EDITABLE_CLICK_MS = 400L
         private const val MIN_WAIT_TIMEOUT_MS = 100L
         private const val MAX_WAIT_TIMEOUT_MS = 10_000L
         private const val WAIT_POLL_FALLBACK_MS = 250L
+        private const val MIN_WAIT_RECHECK_INTERVAL_MS = 30L
     }
 }

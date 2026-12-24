@@ -80,7 +80,7 @@ data class PrunedUiTree(
     val headerTexts: List<String> = emptyList(),
     val headerViewIds: List<String> = emptyList(),
 ) {
-    fun toJson(): String = JSONObject().apply {
+    fun toJsonObject(): JSONObject = JSONObject().apply {
         put("package", packageName)
         put("window_title", windowTitle)
         put("node_count", nodes.size)
@@ -118,7 +118,9 @@ data class PrunedUiTree(
                 }
             },
         )
-    }.toString()
+    }
+
+    fun toJson(): String = toJsonObject().toString()
 }
 
 /**

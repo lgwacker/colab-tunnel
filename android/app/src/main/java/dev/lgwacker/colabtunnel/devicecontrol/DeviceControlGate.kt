@@ -172,7 +172,9 @@ class DeviceControlGate(
         if (CORE_BLOCKED_PREFIXES_LOWER.any { normalized.startsWith(it) }) {
             return BlockCheckResult(true, CODE_BLOCKED_SENSITIVE_APP, "Pacote protegido: $trimmed")
         }
-        if (customBlocked.any { it.trim().lowercase(Locale.US) == normalized }) {
+        if (customBlocked.isNotEmpty() &&
+            customBlocked.any { it.trim().lowercase(Locale.US) == normalized }
+        ) {
             return BlockCheckResult(true, CODE_BLOCKED_SENSITIVE_APP, "Pacote bloqueado pelo usuário: $trimmed")
         }
         return BlockCheckResult(false)
@@ -275,12 +277,12 @@ class DeviceControlGate(
         val rawLower = combined.lowercase(Locale.US)
         val normalized = normalizeMatchText(combined)
         val hasApprovalMarker = rawLower.contains(APPROVAL_VIEW_MARKER) ||
-            normalized.contains(normalizeMatchText(APPROVAL_VIEW_MARKER))
+            normalized.contains(APPROVAL_VIEW_MARKER_NORMALIZED)
         val hasBrand = normalized.contains("colab tunnel") ||
             normalized.contains("colabtunnel") ||
             rawLower.contains("colab_tunnel") ||
             rawLower.contains("colabtunnel")
-        val hasAction = SELF_APPROVAL_ACTION_KEYWORDS.any { keywordMatches(normalized, it) }
+        val hasAction = SELF_APPROVAL_ACTION_MATCHERS.any { it.matches(normalized) }
         return if (hasApprovalMarker || (hasBrand && hasAction)) {
             BlockCheckResult(
                 true,
@@ -372,6 +374,11 @@ class DeviceControlGate(
         private const val MIN_TTL_SECONDS = 1
         private const val MAX_TTL_SECONDS = 7200
         private const val APPROVAL_VIEW_MARKER = "colab_tunnel_approvals"
+
+        // Compiled once; declared before any precomputed keyword matcher initializes.
+        private val DIACRITICS_REGEX = Regex("\\p{M}+")
+        private val NON_ALPHANUMERIC_REGEX = Regex("[^a-z0-9]+")
+        private val MULTI_SPACE_REGEX = Regex(" +")
 
         /** Immutable Tier 3 core blocklist (23 sensitive packages). */
         val CORE_BLOCKED_PACKAGES: List<String> = listOf(
@@ -539,6 +546,57 @@ class DeviceControlGate(
             "approve",
         )
 
+        private class KeywordMatcher(
+            val normalizedKeyword: String,
+            private val boundaryRegex: Regex?,
+        ) {
+            fun matches(normalizedText: String): Boolean {
+                if (normalizedKeyword.isEmpty()) return false
+                val regex = boundaryRegex
+                return if (regex != null) {
+                    regex.containsMatchIn(normalizedText)
+                } else {
+                    normalizedText.contains(normalizedKeyword)
+                }
+            }
+        }
+
+        private fun buildKeywordMatchers(keywords: List<String>): List<KeywordMatcher> =
+            keywords.map { keyword ->
+                val normalized = normalizeMatchText(keyword)
+                val boundaryRegex = if (normalized.isNotEmpty() && normalized in SHORT_MATCH_KEYWORDS) {
+                    Regex("(^| )${Regex.escape(normalized)}( |$)")
+                } else {
+                    null
+                }
+                KeywordMatcher(normalized, boundaryRegex)
+            }
+
+        private val SENSITIVE_SETTINGS_MATCHERS: List<KeywordMatcher> =
+            buildKeywordMatchers(SENSITIVE_SETTINGS_KEYWORDS)
+
+        private val COLAB_TUNNEL_BRAND_NORMALIZED: List<String> =
+            COLAB_TUNNEL_BRAND_KEYWORDS
+                .map { normalizeMatchText(it) }
+                .filter { it.isNotEmpty() }
+
+        private val APP_INFO_MATCHERS: List<KeywordMatcher> =
+            buildKeywordMatchers(APP_INFO_KEYWORDS)
+
+        private val SELF_APPROVAL_ACTION_MATCHERS: List<KeywordMatcher> =
+            buildKeywordMatchers(SELF_APPROVAL_ACTION_KEYWORDS)
+
+        private val APPROVAL_VIEW_MARKER_NORMALIZED: String =
+            normalizeMatchText(APPROVAL_VIEW_MARKER)
+
+        fun requiresContentInspection(packageName: String?): Boolean {
+            val normalized = packageName?.trim()?.lowercase(Locale.US).orEmpty()
+            return normalized == SETTINGS_PACKAGE || normalized == SYSTEM_UI_PACKAGE
+        }
+
+        fun requiresHeaderInspection(packageName: String?): Boolean =
+            packageName?.trim()?.lowercase(Locale.US).orEmpty() == SETTINGS_PACKAGE
+
         fun isHeaderContainerClass(className: String?): Boolean =
             containsAnyToken(className, HEADER_CONTAINER_CLASS_TOKENS)
 
@@ -561,18 +619,18 @@ class DeviceControlGate(
             if (raw.isBlank()) return false
             val normalized = normalizeMatchText(raw)
             if (normalized.isEmpty()) return false
-            return SENSITIVE_SETTINGS_KEYWORDS.any { keywordMatches(normalized, it) }
+            return SENSITIVE_SETTINGS_MATCHERS.any { it.matches(normalized) }
         }
 
         private fun isColabTunnelAppInfo(raw: String): Boolean {
             if (raw.isBlank()) return false
             val normalized = normalizeMatchText(raw)
             if (normalized.isEmpty()) return false
-            val hasBrand = COLAB_TUNNEL_BRAND_KEYWORDS.any { brand ->
-                normalized.contains(normalizeMatchText(brand))
+            val hasBrand = COLAB_TUNNEL_BRAND_NORMALIZED.any { brand ->
+                normalized.contains(brand)
             }
             if (!hasBrand) return false
-            return APP_INFO_KEYWORDS.any { keywordMatches(normalized, it) }
+            return APP_INFO_MATCHERS.any { it.matches(normalized) }
         }
 
         private fun combineWindowText(
@@ -601,18 +659,5 @@ class DeviceControlGate(
                 .replace(MULTI_SPACE_REGEX, " ")
         }
 
-        private fun keywordMatches(normalizedText: String, keyword: String): Boolean {
-            val normalizedKeyword = normalizeMatchText(keyword)
-            if (normalizedKeyword.isEmpty()) return false
-            if (normalizedKeyword in SHORT_MATCH_KEYWORDS) {
-                val pattern = Regex("(^| )${Regex.escape(normalizedKeyword)}( |$)")
-                return pattern.containsMatchIn(normalizedText)
-            }
-            return normalizedText.contains(normalizedKeyword)
-        }
-
-        private val DIACRITICS_REGEX = Regex("\\p{M}+")
-        private val NON_ALPHANUMERIC_REGEX = Regex("[^a-z0-9]+")
-        private val MULTI_SPACE_REGEX = Regex(" +")
     }
 }

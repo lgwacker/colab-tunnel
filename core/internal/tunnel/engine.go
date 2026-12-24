@@ -3,6 +3,8 @@
 package tunnel
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -56,7 +59,9 @@ const (
 	minMemTrimInterval                = 30 * time.Second
 	relayBufSize                      = 32 * 1024
 	deviceControlMaxBodyBytes         = 256 * 1024
-	deviceControlWriteTimeout         = 120 * time.Second
+	deviceControlWriteTimeout         = 300 * time.Second
+	deviceControlIdleTimeout          = 5 * time.Minute
+	deviceControlGzipMinBytes         = 1024
 )
 
 // defaultConflictRetryDelays is the production progression for automatic
@@ -189,7 +194,7 @@ type Engine struct {
 	noiseWindowBytes     int64
 	lastError            string
 	statusThrottleAt     time.Time
-	uiAttached           bool
+	uiAttached           atomic.Bool
 	idleSignal           chan struct{}
 	channels             map[string]*channelState
 	forwards             []forwardRuntime
@@ -366,12 +371,17 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 		enabled: true,
 	}
 
+	// Account SOCKS5 traffic incrementally per relayed chunk so long-lived
+	// transfers update lastActivity and byte counters while still active.
+	// OnBytes remains the caller's completion callback and is not routed to
+	// addBytes, avoiding double counting of the totals already reported via
+	// OnProgress.
 	socksOpts := opts.SocksOptions
-	userOnBytes := socksOpts.OnBytes
-	socksOpts.OnBytes = func(tx, rx int64) {
+	userOnProgress := socksOpts.OnProgress
+	socksOpts.OnProgress = func(tx, rx int64) {
 		e.addBytes("socks5", tx, rx)
-		if userOnBytes != nil {
-			userOnBytes(tx, rx)
+		if userOnProgress != nil {
+			userOnProgress(tx, rx)
 		}
 	}
 	e.socksServer = socks5.NewServer(socksOpts)
@@ -1146,7 +1156,7 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       40 * time.Second,
 		WriteTimeout:      deviceControlWriteTimeout,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       deviceControlIdleTimeout,
 	}
 	deviceControlDone := make(chan struct{})
 
@@ -1365,6 +1375,7 @@ type deviceControlErrorBody struct {
 
 func writeDeviceControlJSON(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -1377,22 +1388,162 @@ func writeDeviceControlError(w http.ResponseWriter, status int, err error) {
 	writeDeviceControlJSON(w, status, body)
 }
 
+// acceptsGzip reports whether an Accept-Encoding header allows gzip, honoring
+// explicit refusal via q=0 (including q=0.0 / q=0.000).
+func acceptsGzip(acceptEncoding string) bool {
+	for _, part := range strings.Split(acceptEncoding, ",") {
+		segments := strings.Split(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(segments[0]), "gzip") {
+			continue
+		}
+		q := 1.0
+		for _, param := range segments[1:] {
+			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+			if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+				continue
+			}
+			if v, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+				q = v
+			}
+		}
+		return q > 0
+	}
+	return false
+}
+
+// isCompressibleContentType reports whether ct is a JSON or text payload that
+// benefits from gzip. Binary payloads such as image/* are never compressed.
+func isCompressibleContentType(ct string) bool {
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(ct))
+	if mediaType == "application/json" || strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	return strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")
+}
+
+var deviceControlGzipPool = sync.Pool{
+	New: func() any {
+		gw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			return gzip.NewWriter(io.Discard)
+		}
+		return gw
+	},
+}
+
+func gzipDeviceControlBody(dst *bytes.Buffer, body []byte) {
+	gw := deviceControlGzipPool.Get().(*gzip.Writer)
+	gw.Reset(dst)
+	_, _ = gw.Write(body)
+	_ = gw.Close()
+	gw.Reset(io.Discard)
+	deviceControlGzipPool.Put(gw)
+}
+
+// beginDeviceControlRequest atomically checks the fail-closed arming state,
+// marks a device-control request active and records activity in a single lock
+// acquisition. While disarmed it returns ok=false without mutating any state.
+func (e *Engine) beginDeviceControlRequest() (DeviceControlHandler, bool) {
+	now := e.now()
+	var (
+		handler      DeviceControlHandler
+		shouldSignal bool
+	)
+	e.mu.Lock()
+	if !e.deviceControlArmed || e.deviceControlHandler == nil {
+		e.mu.Unlock()
+		return nil, false
+	}
+	handler = e.deviceControlHandler
+	prevActive := e.activeConnectionsLocked()
+	if ch, ok := e.channels["device_control"]; ok {
+		ch.active++
+	}
+	newActive := e.activeConnectionsLocked()
+	e.lastActivity = now
+	if e.screenOn && prevActive == 0 && newActive > 0 {
+		shouldSignal = true
+	}
+	e.mu.Unlock()
+	if shouldSignal {
+		e.signalIdle()
+	}
+	e.maybeEmitStatus(now)
+	return handler, true
+}
+
+// endDeviceControlRequest atomically accounts the request's wire/response
+// bytes (addBytes semantics) and releases the active connection in a single
+// lock acquisition.
+func (e *Engine) endDeviceControlRequest(tx, rx int64) {
+	now := e.now()
+	total := tx + rx
+	shouldSignal := false
+	e.mu.Lock()
+	if ch, ok := e.channels["device_control"]; ok {
+		ch.tx += tx
+		ch.rx += rx
+	}
+	if total > 0 {
+		if e.screenOn {
+			e.lastActivity = now
+			e.noiseWindowStart = time.Time{}
+			e.noiseWindowBytes = 0
+		} else {
+			if e.noiseWindowStart.IsZero() ||
+				now.Sub(e.noiseWindowStart) >= e.opts.IdleNoiseWindow ||
+				now.Before(e.noiseWindowStart) {
+				e.noiseWindowStart = now
+				e.noiseWindowBytes = 0
+			}
+			e.noiseWindowBytes += total
+			if e.noiseWindowBytes >= e.opts.IdleActivityThresholdBytes {
+				e.lastActivity = now
+				e.noiseWindowStart = now
+				e.noiseWindowBytes = 0
+				if e.idleTimeoutSeconds > 0 {
+					shouldSignal = true
+				}
+			}
+		}
+	}
+	prevActive := e.activeConnectionsLocked()
+	if ch, ok := e.channels["device_control"]; ok {
+		ch.active--
+		if ch.active < 0 {
+			ch.active = 0
+		}
+	}
+	newActive := e.activeConnectionsLocked()
+	if e.screenOn && prevActive > 0 && newActive == 0 {
+		e.lastActivity = now
+		e.noiseWindowStart = time.Time{}
+		e.noiseWindowBytes = 0
+		shouldSignal = true
+	}
+	e.mu.Unlock()
+	if shouldSignal {
+		e.signalIdle()
+	}
+	e.maybeEmitStatus(now)
+}
+
 // handleDeviceControlHTTP serves one request arriving over the SSH reverse
 // listener. It is fail-closed: while disarmed it returns 403 without touching
 // the handler, activity state or channel byte counters.
 func (e *Engine) handleDeviceControlHTTP(w http.ResponseWriter, r *http.Request) {
-	e.mu.Lock()
-	armed := e.deviceControlArmed
-	handler := e.deviceControlHandler
-	e.mu.Unlock()
-
-	if !armed || handler == nil {
+	handler, ok := e.beginDeviceControlRequest()
+	if !ok {
 		writeDeviceControlJSON(w, http.StatusForbidden, []byte(`{"code":"DISARMED","error":"Controle remoto desarmado no dispositivo. Arme pelo Quick Settings Tile ou app."}`))
 		return
 	}
-
-	e.channelActive("device_control", 1)
-	defer e.channelActive("device_control", -1)
+	var tx, rx int64
+	defer func() {
+		e.endDeviceControlRequest(tx, rx)
+	}()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, deviceControlMaxBodyBytes+1))
 	if err != nil {
@@ -1404,17 +1555,14 @@ func (e *Engine) handleDeviceControlHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	e.mu.Lock()
-	e.lastActivity = e.now()
-	e.mu.Unlock()
-
 	resp, err := handler(r.Context(), r.Method, r.URL.RequestURI(), body)
 	if err != nil {
 		errBody, marshalErr := json.Marshal(deviceControlErrorBody{Code: "INTERNAL_ERROR", Error: err.Error()})
 		if marshalErr != nil {
 			errBody = []byte(`{"code":"INTERNAL_ERROR","error":"internal error"}`)
 		}
-		e.addBytes("device_control", int64(len(errBody)), int64(len(body)))
+		rx = int64(len(body))
+		tx = int64(len(errBody))
 		writeDeviceControlJSON(w, http.StatusInternalServerError, errBody)
 		return
 	}
@@ -1424,10 +1572,31 @@ func (e *Engine) handleDeviceControlHTTP(w http.ResponseWriter, r *http.Request)
 	if resp.ContentType == "" {
 		resp.ContentType = "application/json"
 	}
-	e.addBytes("device_control", int64(len(resp.Body)), int64(len(body)))
-	w.Header().Set("Content-Type", resp.ContentType)
+
+	payload := resp.Body
+	useGzip := false
+	if len(resp.Body) > deviceControlGzipMinBytes &&
+		acceptsGzip(r.Header.Get("Accept-Encoding")) &&
+		isCompressibleContentType(resp.ContentType) {
+		var buf bytes.Buffer
+		gzipDeviceControlBody(&buf, resp.Body)
+		if buf.Len() < len(resp.Body) {
+			payload = buf.Bytes()
+			useGzip = true
+		}
+	}
+
+	rx = int64(len(body))
+	tx = int64(len(payload))
+	header := w.Header()
+	header.Set("Content-Type", resp.ContentType)
+	if useGzip {
+		header.Set("Content-Encoding", "gzip")
+		header.Set("Vary", "Accept-Encoding")
+	}
+	header.Set("Content-Length", strconv.Itoa(len(payload)))
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(resp.Body)
+	_, _ = w.Write(payload)
 }
 
 // closeDeviceControl tears down the reverse device control HTTP server and
@@ -1611,7 +1780,7 @@ func (e *Engine) SetUIObserverAttached(attached bool) {
 		return
 	}
 	e.mu.Lock()
-	e.uiAttached = attached
+	e.uiAttached.Store(attached)
 	if attached {
 		e.statusThrottleAt = time.Time{}
 	}
@@ -1936,8 +2105,11 @@ func (e *Engine) signalIdle() {
 }
 
 func (e *Engine) maybeEmitStatus(now time.Time) {
+	if !e.uiAttached.Load() {
+		return
+	}
 	e.mu.Lock()
-	if !e.uiAttached {
+	if !e.uiAttached.Load() {
 		e.mu.Unlock()
 		return
 	}

@@ -4,10 +4,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import gzip
+import http.client
 import http.server
+import io
 import json
 import os
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -46,6 +51,97 @@ EXPECTED_TOOL_NAMES = [
     "phone_done",
     "phone_run",
 ]
+
+
+def make_realistic_ui_tree(node_count: int = 80) -> dict:
+    package = "com.example.store"
+    class_names = [
+        "android.widget.TextView",
+        "android.widget.Button",
+        "android.widget.ImageView",
+        "android.widget.EditText",
+        "android.view.ViewGroup",
+        "android.view.View",
+        "androidx.appcompat.widget.AppCompatTextView",
+        "androidx.appcompat.widget.AppCompatButton",
+        "androidx.recyclerview.widget.RecyclerView",
+        "android.widget.FrameLayout",
+    ]
+    labels = [
+        "Search products",
+        "Add to cart",
+        "Orders",
+        "Account",
+        "Continue",
+        "Price",
+        "Free shipping",
+        "Checkout",
+        "Filters",
+        "Sort",
+    ]
+    view_ids = [
+        "search_bar",
+        "add_to_cart",
+        "orders_button",
+        "account_tab",
+        "continue_button",
+        "price_label",
+        "shipping_badge",
+        "checkout_button",
+        "filter_button",
+        "sort_button",
+    ]
+    nodes = []
+    for index in range(node_count):
+        row, col = divmod(index, 4)
+        left = col * 270
+        top = row * 120
+        nodes.append(
+            {
+                "id": f"#{index + 1}",
+                "text": labels[index % len(labels)] if index % 5 == 0 else "",
+                "content_desc": f"Action {index}" if index % 6 == 0 else "",
+                "view_id": (
+                    f"{package}:id/{view_ids[index % len(view_ids)]}_{index % 10}"
+                    if index % 3 != 2
+                    else ""
+                ),
+                "class_name": class_names[index % len(class_names)],
+                "bounds": [left, top, left + 260, top + 110],
+                "clickable": index % 3 == 0,
+                "editable": index % 11 == 0,
+                "scrollable": index % 13 == 0,
+                "checked": index % 17 == 0,
+                "focused": index % 19 == 0,
+            }
+        )
+    return {
+        "package": package,
+        "window_title": "Storefront",
+        "node_count": node_count,
+        "truncated": False,
+        "windows": [
+            {
+                "package": package,
+                "bounds": [0, 0, 1080, 2400],
+                "focused": True,
+                "active": True,
+            },
+            {
+                "package": "com.android.systemui",
+                "bounds": [0, 0, 1080, 96],
+                "focused": False,
+                "active": False,
+            },
+            {
+                "package": "com.t3tools.t3code",
+                "bounds": [0, 1000, 1080, 2400],
+                "focused": False,
+                "active": True,
+            },
+        ],
+        "nodes": nodes,
+    }
 
 
 class MockPhoneState:
@@ -90,6 +186,7 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "MockPhone/1.0"
     sys_version = ""
+    disable_nagle_algorithm = True
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         pass
@@ -97,6 +194,7 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         state = self.server.state
+        self._state = state
         with state.lock:
             state.connection_count += 1
             self._connection_id = state.connection_count
@@ -109,7 +207,7 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
                 self.connection.close()
             except OSError:
                 pass
-            self.server.state.closed_event.set()
+            getattr(self, "_state", self.server.state).closed_event.set()
 
     def do_GET(self) -> None:
         self._handle("GET")
@@ -133,7 +231,7 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _handle(self, method: str) -> None:
-        state = self.server.state
+        state = getattr(self, "_state", self.server.state)
         raw_length = self.headers.get("Content-Length")
         length = int(raw_length) if raw_length else 0
         raw_body = self.rfile.read(length) if length > 0 else b""
@@ -149,6 +247,7 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
             "raw_body": raw_body,
             "body": parsed_body,
             "content_type": self.headers.get("Content-Type"),
+            "headers": {key.lower(): value for key, value in self.headers.items()},
             "connection_id": self._connection_id,
         }
         with state.lock:
@@ -184,12 +283,19 @@ class MockPhoneHandler(http.server.BaseHTTPRequestHandler):
             else:
                 raw = bytes(body)
                 content_type = override.get("content_type", "application/octet-stream")
+            extra_headers = dict(override.get("headers") or {})
+            if override.get("gzip"):
+                raw = gzip.compress(raw)
+                if not any(
+                    key.lower() == "content-encoding" for key in extra_headers
+                ):
+                    extra_headers["Content-Encoding"] = "gzip"
             close_after = self.path in state.close_after_paths
             self._send(
                 override.get("status", 200),
                 raw,
                 content_type,
-                override.get("headers"),
+                extra_headers,
             )
             if close_after:
                 self.close_connection = True
@@ -301,25 +407,42 @@ class MockPhoneServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address, handler_class)
         self.state = MockPhoneState()
 
+    def server_bind(self):
+        # Avoid socket.getfqdn() reverse-DNS lookup from HTTPServer.server_bind.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
 
 class MockPhoneTestCase(unittest.TestCase):
-    def setUp(self) -> None:
-        self.httpd = MockPhoneServer(("127.0.0.1", 0), MockPhoneHandler)
-        self.port = self.httpd.server_address[1]
-        self.thread = threading.Thread(
-            target=self.httpd.serve_forever,
-            kwargs={"poll_interval": 0.02},
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.httpd = MockPhoneServer(("127.0.0.1", 0), MockPhoneHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls._server_thread = threading.Thread(
+            target=cls.httpd.serve_forever,
+            kwargs={"poll_interval": 0.005},
             daemon=True,
         )
-        self.thread.start()
+        cls._server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls._server_thread.join(timeout=5)
+        super().tearDownClass()
+
+    def setUp(self) -> None:
+        # Fresh state per test; the listening socket stays bound for speed.
+        self.httpd.state = MockPhoneState()
         self.state = self.httpd.state
         self.mcp = mod.PhoneMCPServer(port=self.port)
 
     def tearDown(self) -> None:
         self.mcp.close()
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self.thread.join(timeout=5)
 
     # ----- helpers -----
 
@@ -344,6 +467,354 @@ class MockPhoneTestCase(unittest.TestCase):
             return probe.getsockname()[1]
         finally:
             probe.close()
+
+
+class TestCompactFormattingAndTimeouts(unittest.TestCase):
+    def test_compact_ui_tree_realistic_80_nodes_reduction_and_lossless(self) -> None:
+        tree = make_realistic_ui_tree(80)
+        original_snapshot = json.loads(json.dumps(tree))
+        pretty = mod.pretty_json(tree)
+        compact_dict = mod.compact_ui_tree(tree)
+        compact = mod.format_ui_tree(tree, compact=True)
+
+        self.assertEqual(tree, original_snapshot)
+        self.assertNotIn("\n", compact)
+        self.assertEqual(
+            compact,
+            json.dumps(compact_dict, ensure_ascii=False, separators=(",", ":")),
+        )
+        self.assertEqual(mod.format_ui_tree(tree, compact=False), pretty)
+        self.assertEqual(mod.compact_ui_tree(compact_dict), compact_dict)
+        self.assertEqual(mod.format_ui_tree(compact_dict, compact=True), compact)
+
+        reduction = 1.0 - (len(compact) / len(pretty))
+        self.assertGreaterEqual(
+            reduction,
+            0.70,
+            f"expected >=70% reduction, got {reduction * 100:.2f}%",
+        )
+
+        # Gzip of the compact form is drastically smaller than pretty JSON.
+        gzip_pretty = gzip.compress(pretty.encode("utf-8"))
+        gzip_compact = gzip.compress(compact.encode("utf-8"))
+        self.assertLess(len(gzip_compact), len(gzip_pretty))
+
+        self.assertEqual(compact_dict["package"], tree["package"])
+        self.assertEqual(compact_dict["window_title"], "Storefront")
+        self.assertEqual(compact_dict["node_count"], 80)
+        self.assertNotIn("truncated", compact_dict)
+        self.assertEqual(
+            compact_dict["windows"],
+            [
+                {
+                    "package": "com.example.store",
+                    "bounds": [0, 0, 1080, 2400],
+                    "focused": True,
+                    "active": True,
+                },
+                {"package": "com.android.systemui", "bounds": [0, 0, 1080, 96]},
+                {
+                    "package": "com.t3tools.t3code",
+                    "bounds": [0, 1000, 1080, 2400],
+                    "active": True,
+                },
+            ],
+        )
+        self.assertEqual(len(compact_dict["nodes"]), 80)
+
+        allowed_keys = {
+            "id",
+            "text",
+            "content_desc",
+            "view_id",
+            "class_name",
+            "bounds",
+            "flags",
+        }
+        prefixes = (
+            "androidx.appcompat.widget.",
+            "androidx.recyclerview.widget.",
+            "android.widget.",
+            "android.view.",
+        )
+        flag_fields = (
+            ("clickable", "click"),
+            ("editable", "edit"),
+            ("scrollable", "scroll"),
+            ("checked", "check"),
+            ("focused", "focus"),
+        )
+        shortened_view_ids = 0
+        for original, compact_node in zip(tree["nodes"], compact_dict["nodes"]):
+            self.assertLessEqual(set(compact_node), allowed_keys)
+            self.assertEqual(compact_node["id"], original["id"])
+            for legacy in ("clickable", "editable", "scrollable", "checked", "focused"):
+                self.assertNotIn(legacy, compact_node)
+            if original["text"]:
+                self.assertEqual(compact_node["text"], original["text"])
+            else:
+                self.assertNotIn("text", compact_node)
+            if original["content_desc"]:
+                self.assertEqual(
+                    compact_node["content_desc"], original["content_desc"]
+                )
+            else:
+                self.assertNotIn("content_desc", compact_node)
+            self.assertEqual(compact_node["bounds"], original["bounds"])
+            compact_class = compact_node["class_name"]
+            self.assertTrue(original["class_name"].endswith(compact_class))
+            for prefix in prefixes:
+                self.assertFalse(compact_class.startswith(prefix))
+            if original["view_id"]:
+                compact_view_id = compact_node["view_id"]
+                self.assertTrue(original["view_id"].endswith(compact_view_id))
+                if original["view_id"].startswith(f"{tree['package']}:id/"):
+                    self.assertTrue(compact_view_id.startswith(":id/"))
+                    shortened_view_ids += 1
+                # DeviceControlSelectors matches :id/<name> suffixes natively.
+                self.assertTrue(
+                    original["view_id"].lower().endswith(compact_view_id.lower())
+                )
+            else:
+                self.assertNotIn("view_id", compact_node)
+            expected_flags = [
+                short for field, short in flag_fields if original[field]
+            ]
+            if expected_flags:
+                self.assertEqual(compact_node["flags"], expected_flags)
+            else:
+                self.assertNotIn("flags", compact_node)
+        self.assertGreater(shortened_view_ids, 40)
+
+        # Empty/optional metadata is omitted; truncated=True is preserved.
+        minimal = {
+            "package": "com.example.empty",
+            "window_title": "",
+            "node_count": 0,
+            "truncated": True,
+            "windows": [],
+            "nodes": [],
+        }
+        self.assertEqual(
+            mod.compact_ui_tree(minimal),
+            {
+                "package": "com.example.empty",
+                "node_count": 0,
+                "truncated": True,
+                "windows": [],
+                "nodes": [],
+            },
+        )
+
+    def test_compact_ui_tree_accepts_flags_list_and_non_prefixed_ids(self) -> None:
+        tree = {
+            "package": "com.example.app",
+            "window_title": "Screen",
+            "node_count": 2,
+            "truncated": False,
+            "nodes": [
+                {
+                    "id": "#1",
+                    "text": "",
+                    "content_desc": "Menu",
+                    "view_id": "other.pkg:id/menu",
+                    "class_name": "android.widget.TextView",
+                    "bounds": [],
+                    "clickable": False,
+                    "editable": False,
+                    "scrollable": False,
+                    "checked": False,
+                    "focused": False,
+                },
+                {
+                    "id": "#2",
+                    "flags": ["click", "check", "focused"],
+                    "view_id": "com.example.app:id/menu",
+                    "class_name": "android.view.View",
+                    "bounds": [1, 2, 3, 4],
+                },
+            ],
+        }
+        compact = mod.compact_ui_tree(tree)
+        self.assertEqual(
+            compact,
+            {
+                "package": "com.example.app",
+                "window_title": "Screen",
+                "node_count": 2,
+                "nodes": [
+                    {
+                        "id": "#1",
+                        "content_desc": "Menu",
+                        "view_id": "other.pkg:id/menu",
+                        "class_name": "TextView",
+                    },
+                    {
+                        "id": "#2",
+                        "view_id": ":id/menu",
+                        "class_name": "View",
+                        "bounds": [1, 2, 3, 4],
+                        "flags": ["click", "check", "focus"],
+                    },
+                ],
+            },
+        )
+
+    def test_compact_batch_payload_strips_redundant_ok_and_compacts_trees(self) -> None:
+        tree = make_realistic_ui_tree(6)
+        payload = {
+            "ok": True,
+            "completed_steps": 2,
+            "failed_step": None,
+            "results": [
+                {
+                    "index": 0,
+                    "action": "click",
+                    "ok": True,
+                    "status": 200,
+                    "result": {"ok": True, "node_id": "#1", "matched_text": "Buy"},
+                },
+                {
+                    "index": 1,
+                    "action": "ui_tree",
+                    "ok": True,
+                    "status": 200,
+                    "result": tree,
+                },
+            ],
+            "ui_tree": tree,
+        }
+        snapshot = json.loads(json.dumps(payload))
+        compact = mod.compact_batch_payload(payload)
+        self.assertEqual(payload, snapshot)
+        self.assertTrue(compact["ok"])
+        self.assertEqual(
+            compact["results"][0],
+            {
+                "index": 0,
+                "action": "click",
+                "status": 200,
+                "result": {"node_id": "#1", "matched_text": "Buy"},
+            },
+        )
+        self.assertEqual(
+            compact["results"][1]["result"], mod.compact_ui_tree(tree)
+        )
+        self.assertEqual(compact["ui_tree"], mod.compact_ui_tree(tree))
+        self.assertEqual(
+            mod.format_batch_payload(payload, compact=False),
+            mod.pretty_json(payload),
+        )
+        compact_text = mod.format_batch_payload(payload, compact=True)
+        self.assertNotIn("\n", compact_text)
+        self.assertEqual(json.loads(compact_text), compact)
+
+    def test_compute_batch_timeout_rules(self) -> None:
+        compute = mod._compute_batch_timeout
+        self.assertEqual(mod.BATCH_HTTP_TIMEOUT_SECONDS, 90.0)
+        self.assertEqual(
+            compute({"steps": [{"action": "sleep", "ms": 1}]}), 90.0
+        )
+        self.assertEqual(compute({}), 90.0)
+        self.assertEqual(compute({"steps": "bad"}), 90.0)
+
+        # timeout_ms/wait_ms cap at 10s; ms caps at 3s; default is 2s/step.
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {"action": "wait_for", "timeout_ms": 8000}
+                    ]
+                    * 8
+                    + [{"action": "ui_tree"}]
+                    * 5
+                    + [{"action": "sleep", "ms": 1000}] * 2
+                }
+            ),
+            106.0,
+        )
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {"action": "wait_for", "timeout_ms": 15000}
+                    ]
+                    * 10
+                    + [{"action": "click", "wait_ms": 99999}] * 10
+                }
+            ),
+            230.0,
+        )
+        self.assertEqual(
+            compute({"steps": [{"action": "sleep", "ms": 10000}] * 25}),
+            105.0,
+        )
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {"action": "wait_for", "timeout_ms": 10000}
+                    ]
+                    * 25
+                }
+            ),
+            280.0,
+        )
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {"action": "click", "wait_ms": 8000, "ms": 2000}
+                    ]
+                    * 10
+                }
+            ),
+            130.0,
+        )
+        # scroll_until = max_scrolls * (settle_ms + 300ms).
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {
+                            "action": "swipe",
+                            "scroll_until": {"max_scrolls": 20, "settle_ms": 500},
+                        }
+                    ]
+                    * 10
+                }
+            ),
+            190.0,
+        )
+        self.assertEqual(
+            compute(
+                {
+                    "steps": [
+                        {"action": "scroll_until"}
+                    ]
+                    * 20
+                }
+            ),
+            96.0,
+        )
+
+    def test_tcp_nodelay_ignores_non_tcp_socket_oserror(self) -> None:
+        class FakeSocket:
+            def settimeout(self, timeout):
+                raise OSError("not a real socket")
+
+            def setsockopt(self, *args):
+                raise OSError("not a real socket")
+
+        class FakeConn:
+            def __init__(self):
+                self.timeout = None
+                self.sock = FakeSocket()
+
+        client = mod.PhoneClient()
+        conn = FakeConn()
+        client._configure_socket(conn, 1.5)
+        self.assertEqual(conn.timeout, 1.5)
 
 
 class TestMcpProtocol(unittest.TestCase):
@@ -424,8 +895,10 @@ class TestMcpProtocol(unittest.TestCase):
         for name in ("phone_status", "phone_screenshot"):
             self.assertEqual(by_name[name]["inputSchema"]["properties"], {})
         ui_tree_props = by_name["phone_ui_tree"]["inputSchema"]["properties"]
-        self.assertEqual(set(ui_tree_props), {"window_package"})
+        self.assertEqual(set(ui_tree_props), {"window_package", "compact", "verbose"})
         self.assertEqual(ui_tree_props["window_package"]["type"], "string")
+        self.assertEqual(ui_tree_props["compact"]["type"], "boolean")
+        self.assertEqual(ui_tree_props["verbose"]["type"], "boolean")
         for name in EXPECTED_TOOL_NAMES:
             if name not in ("phone_type", "phone_key", "phone_media", "phone_run"):
                 self.assertNotIn("required", by_name[name]["inputSchema"])
@@ -444,6 +917,7 @@ class TestMcpProtocol(unittest.TestCase):
                 "text_contains",
                 "content_desc",
                 "index",
+                "wait_ms",
             },
         )
         self.assertEqual(click_props["id"]["type"], "string")
@@ -455,6 +929,9 @@ class TestMcpProtocol(unittest.TestCase):
             self.assertEqual(click_props[key]["type"], "string")
         self.assertEqual(click_props["index"]["type"], "integer")
         self.assertEqual(click_props["index"]["minimum"], 0)
+        self.assertEqual(click_props["wait_ms"]["type"], "integer")
+        self.assertEqual(click_props["wait_ms"]["minimum"], 0)
+        self.assertEqual(click_props["wait_ms"]["maximum"], 10000)
 
         type_schema = by_name["phone_type"]["inputSchema"]
         self.assertEqual(type_schema["required"], ["text"])
@@ -472,6 +949,7 @@ class TestMcpProtocol(unittest.TestCase):
                 "text_contains",
                 "content_desc",
                 "index",
+                "wait_ms",
             },
         )
         self.assertEqual(type_props["text"]["type"], "string")
@@ -484,17 +962,31 @@ class TestMcpProtocol(unittest.TestCase):
             self.assertEqual(type_props[key]["type"], "string")
         self.assertEqual(type_props["index"]["type"], "integer")
         self.assertEqual(type_props["index"]["minimum"], 0)
+        self.assertEqual(type_props["wait_ms"]["type"], "integer")
+        self.assertEqual(type_props["wait_ms"]["minimum"], 0)
+        self.assertEqual(type_props["wait_ms"]["maximum"], 10000)
 
         swipe_props = by_name["phone_swipe"]["inputSchema"]["properties"]
         self.assertEqual(
             set(swipe_props),
-            {"direction", "id", "x1", "y1", "x2", "y2", "duration_ms", "window_package"},
+            {
+                "direction",
+                "id",
+                "x1",
+                "y1",
+                "x2",
+                "y2",
+                "duration_ms",
+                "window_package",
+                "prefer_accessibility_scroll",
+            },
         )
         self.assertEqual(swipe_props["direction"]["enum"], ["up", "down", "left", "right"])
         for key in ("x1", "y1", "x2", "y2", "duration_ms"):
             self.assertEqual(swipe_props[key]["type"], "integer")
         self.assertEqual(swipe_props["id"]["type"], "string")
         self.assertEqual(swipe_props["window_package"]["type"], "string")
+        self.assertEqual(swipe_props["prefer_accessibility_scroll"]["type"], "boolean")
 
         key_schema = by_name["phone_key"]["inputSchema"]
         self.assertEqual(key_schema["required"], ["key"])
@@ -513,8 +1005,11 @@ class TestMcpProtocol(unittest.TestCase):
         self.assertEqual(open_props["mode"]["enum"], ["popup", "fullscreen"])
 
         apps_props = by_name["phone_list_apps"]["inputSchema"]["properties"]
-        self.assertEqual(set(apps_props), {"query"})
+        self.assertEqual(set(apps_props), {"query", "limit"})
         self.assertEqual(apps_props["query"]["type"], "string")
+        self.assertEqual(apps_props["limit"]["type"], "integer")
+        self.assertEqual(apps_props["limit"]["minimum"], 1)
+        self.assertEqual(apps_props["limit"]["maximum"], 500)
 
         media_schema = by_name["phone_media"]["inputSchema"]
         self.assertEqual(media_schema["required"], ["action"])
@@ -546,7 +1041,14 @@ class TestMcpProtocol(unittest.TestCase):
         run_props = run_schema["properties"]
         self.assertEqual(
             set(run_props),
-            {"steps", "window_package", "return_ui_tree", "stop_on_error"},
+            {
+                "steps",
+                "window_package",
+                "return_ui_tree",
+                "stop_on_error",
+                "compact",
+                "verbose",
+            },
         )
         steps_prop = run_props["steps"]
         self.assertEqual(steps_prop["type"], "array")
@@ -576,11 +1078,19 @@ class TestMcpProtocol(unittest.TestCase):
             "window_package",
             "timeout_ms",
             "ms",
+            "wait_ms",
+            "scroll_until",
+            "direction",
+            "max_scrolls",
+            "settle_ms",
+            "click_when_found",
         ):
             self.assertIn(token, steps_description)
         self.assertEqual(run_props["window_package"]["type"], "string")
         self.assertEqual(run_props["return_ui_tree"]["type"], "boolean")
         self.assertEqual(run_props["stop_on_error"]["type"], "boolean")
+        self.assertEqual(run_props["compact"]["type"], "boolean")
+        self.assertEqual(run_props["verbose"]["type"], "boolean")
 
     def test_unknown_method_returns_32601(self) -> None:
         response = self.request("does/not/exist", request_id=7)
@@ -649,13 +1159,32 @@ class TestTools(MockPhoneTestCase):
 
     def test_phone_ui_tree(self) -> None:
         payload = self.payload_of(self.mcp.call_tool("phone_ui_tree", {}))
-        self.assertEqual(payload, self.state.ui_tree_payload)
+        self.assertEqual(payload, mod.compact_ui_tree(self.state.ui_tree_payload))
+        self.assertNotIn("truncated", payload)
         self.assertEqual(self.state.requests[-1]["method"], "GET")
+        self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
+
+        verbose = self.payload_of(
+            self.mcp.call_tool("phone_ui_tree", {"verbose": True})
+        )
+        self.assertEqual(verbose, self.state.ui_tree_payload)
+        explicit_compact_false = self.payload_of(
+            self.mcp.call_tool("phone_ui_tree", {"compact": False})
+        )
+        self.assertEqual(explicit_compact_false, self.state.ui_tree_payload)
+        # verbose overrides compact=true.
+        verbose_wins = self.payload_of(
+            self.mcp.call_tool("phone_ui_tree", {"compact": True, "verbose": True})
+        )
+        self.assertEqual(verbose_wins, self.state.ui_tree_payload)
         self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
 
     def test_phone_ui_tree_window_package(self) -> None:
         payload = self.payload_of(
-            self.mcp.call_tool("phone_ui_tree", {"window_package": "com.example.app"})
+            self.mcp.call_tool(
+                "phone_ui_tree",
+                {"window_package": "com.example.app", "verbose": True},
+            )
         )
         self.assertEqual(payload["window_package"], "com.example.app")
         self.assertEqual(self.state.requests[-1]["method"], "GET")
@@ -667,7 +1196,8 @@ class TestTools(MockPhoneTestCase):
         # Surrounding whitespace is stripped cleanly.
         payload = self.payload_of(
             self.mcp.call_tool(
-                "phone_ui_tree", {"window_package": "  com.example.app  "}
+                "phone_ui_tree",
+                {"window_package": "  com.example.app  ", "verbose": True},
             )
         )
         self.assertEqual(payload["window_package"], "com.example.app")
@@ -679,7 +1209,9 @@ class TestTools(MockPhoneTestCase):
         # Special characters are URL-encoded in the query string.
         package = "com.example.my app&x=1/ä"
         payload = self.payload_of(
-            self.mcp.call_tool("phone_ui_tree", {"window_package": package})
+            self.mcp.call_tool(
+                "phone_ui_tree", {"window_package": package, "verbose": True}
+            )
         )
         self.assertEqual(payload["window_package"], package)
         self.assertEqual(
@@ -691,7 +1223,9 @@ class TestTools(MockPhoneTestCase):
         for blank in ("", "   ", "\t\n"):
             with self.subTest(blank=blank):
                 payload = self.payload_of(
-                    self.mcp.call_tool("phone_ui_tree", {"window_package": blank})
+                    self.mcp.call_tool(
+                        "phone_ui_tree", {"window_package": blank, "verbose": True}
+                    )
                 )
                 self.assertNotIn("window_package", payload)
                 self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
@@ -699,6 +1233,10 @@ class TestTools(MockPhoneTestCase):
         payload = self.payload_of(self.mcp.call_tool("phone_ui_tree", {}))
         self.assertNotIn("window_package", payload)
         self.assertEqual(self.state.requests[-1]["path"], "/v1/ui-tree")
+        # compact/verbose are local formatting flags, never sent to the phone.
+        for record in self.state.requests:
+            self.assertNotIn("compact", record["path"])
+            self.assertNotIn("verbose", record["path"])
 
     def test_phone_screenshot_returns_image_block(self) -> None:
         result = self.mcp.call_tool("phone_screenshot", {})
@@ -975,12 +1513,32 @@ class TestTools(MockPhoneTestCase):
             [result["action"] for result in payload["results"]],
             [step["action"] for step in steps],
         )
-        self.assertEqual(payload["ui_tree"], self.state.ui_tree_payload)
+        self.assertEqual(
+            payload["ui_tree"], mod.compact_ui_tree(self.state.ui_tree_payload)
+        )
+        for result in payload["results"]:
+            self.assertNotIn("ok", result)
         record = self.state.requests[-1]
         self.assertEqual(record["method"], "POST")
         self.assertEqual(record["path"], "/v1/batch")
         self.assertEqual(record["content_type"], "application/json")
         self.assertEqual(record["body"], args)
+
+        # Verbose returns the full unmodified payload as pretty JSON.
+        verbose_payload = self.payload_of(
+            self.mcp.call_tool("phone_run", {**args, "verbose": True})
+        )
+        self.assertEqual(verbose_payload["ui_tree"], self.state.ui_tree_payload)
+        self.assertTrue(all("ok" in item for item in verbose_payload["results"]))
+        verbose_text = self.mcp.call_tool("phone_run", {**args, "verbose": True})["content"][0]["text"]
+        self.assertIn("\n", verbose_text)
+        explicit_compact_false = self.payload_of(
+            self.mcp.call_tool("phone_run", {**args, "compact": False})
+        )
+        self.assertEqual(
+            explicit_compact_false["ui_tree"], self.state.ui_tree_payload
+        )
+        self.assertEqual(self.state.requests[-1]["body"], args)
 
         # Minimal call forwards only steps; defaults come from the phone API.
         minimal = {"steps": [{"action": "sleep", "ms": 1}]}
@@ -1042,9 +1600,12 @@ class TestTools(MockPhoneTestCase):
             prefix, separator, payload_text = text.partition("\n\n")
             self.assertEqual(separator, "\n\n")
             self.assertTrue(prefix.startswith("NODE_NOT_FOUND (HTTP 422):"))
-            self.assertEqual(json.loads(payload_text), failure_body)
+            self.assertEqual(
+                json.loads(payload_text), mod.compact_batch_payload(failure_body)
+            )
             for token in ("completed_steps", "failed_step", "results", "ui_tree"):
                 self.assertIn(token, payload_text)
+            self.assertNotIn("\n", payload_text)
         finally:
             self.state.overrides.pop(("POST", "/v1/batch"), None)
 
@@ -1078,7 +1639,10 @@ class TestTools(MockPhoneTestCase):
             self.assertIn("HTTP 408", text)
             self.assertIn("timeout_ms", text)
             self.assertIn("no node matched within 3000ms", text)
-            self.assertEqual(json.loads(text.partition("\n\n")[2]), timeout_body)
+            self.assertEqual(
+                json.loads(text.partition("\n\n")[2]),
+                mod.compact_batch_payload(timeout_body),
+            )
 
             # No "results" key -> normal error mapping without JSON appendix.
             self.state.overrides[("POST", "/v1/batch")] = {
@@ -1160,6 +1724,16 @@ class TestTools(MockPhoneTestCase):
             ),
             (
                 "phone_run",
+                {"steps": [{"action": "sleep"}], "compact": "yes"},
+                "must be a boolean",
+            ),
+            (
+                "phone_run",
+                {"steps": [{"action": "sleep"}], "verbose": 1},
+                "must be a boolean",
+            ),
+            (
+                "phone_run",
                 {"steps": [{"action": "sleep"}], "bogus": True},
                 "Unknown argument",
             ),
@@ -1192,7 +1766,7 @@ class TestTools(MockPhoneTestCase):
             client.close()
 
         # A tiny base timeout is overridden for a slow batch request.
-        thin = mod.PhoneMCPServer(port=self.port, timeout=0.15)
+        thin = mod.PhoneMCPServer(port=self.port, timeout=0.05)
         try:
             self.state.overrides[("POST", "/v1/batch")] = {
                 "status": 200,
@@ -1202,15 +1776,15 @@ class TestTools(MockPhoneTestCase):
                     "failed_step": None,
                     "results": [{"index": 0, "action": "sleep", "ok": True}],
                 },
-                "delay": 0.35,
+                "delay": 0.12,
             }
             result = thin.call_tool(
                 "phone_run", {"steps": [{"action": "sleep", "ms": 1}]}
             )
             self.assertFalse(result["isError"], result)
-            self.assertEqual(thin.client.timeout, 0.15)
-            self.assertEqual(thin.client._conn.timeout, 0.15)
-            self.assertEqual(thin.client._conn.sock.gettimeout(), 0.15)
+            self.assertEqual(thin.client.timeout, 0.05)
+            self.assertEqual(thin.client._conn.timeout, 0.05)
+            self.assertEqual(thin.client._conn.sock.gettimeout(), 0.05)
         finally:
             self.state.overrides.pop(("POST", "/v1/batch"), None)
             thin.close()
@@ -1227,7 +1801,7 @@ class TestTools(MockPhoneTestCase):
             self.state.overrides[("GET", "/v1/status")] = {
                 "status": 200,
                 "body": self.state.status_payload,
-                "delay": 0.4,
+                "delay": 0.12,
             }
             with self.assertRaises(mod.PhoneConnectionError) as ctx:
                 client.request("GET", "/v1/status", timeout=0.05)
@@ -1383,6 +1957,18 @@ class TestTools(MockPhoneTestCase):
         self.assertEqual(
             [record["connection_id"] for record in self.state.requests], [1, 1, 1, 1, 1]
         )
+        self.assertTrue(
+            all(
+                record["headers"].get("accept-encoding") == "gzip"
+                for record in self.state.requests
+            )
+        )
+        conn = self.mcp.client._conn
+        self.assertIsNotNone(conn)
+        self.assertIsNotNone(conn.sock)
+        self.assertNotEqual(
+            conn.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0
+        )
 
     def test_reconnect_after_server_sends_connection_close(self) -> None:
         self.state.overrides[("GET", "/v1/status")] = {
@@ -1415,7 +2001,6 @@ class TestTools(MockPhoneTestCase):
             self.state.closed_event.wait(timeout=2.0),
             "mock server did not close the keep-alive socket",
         )
-        time.sleep(0.05)
         self.state.close_after_paths.discard("/v1/status")
         self.assertEqual(self.state.connection_count, 1)
 
@@ -1589,6 +2174,384 @@ class TestTools(MockPhoneTestCase):
         self.assertIn("INVALID_RESPONSE", text)
         self.assertIn("/v1/apps", text)
 
+    def test_new_action_arguments_forwarded(self) -> None:
+        click_args = {
+            "text": "Continue",
+            "wait_ms": 1500,
+            "window_package": "com.example.app",
+        }
+        payload = self.payload_of(self.mcp.call_tool("phone_click", click_args))
+        self.assertEqual(payload["received"], click_args)
+        self.assertEqual(self.state.requests[-1]["body"], click_args)
+
+        type_args = {"text": "hello", "view_id": ":id/search", "wait_ms": 0}
+        payload = self.payload_of(self.mcp.call_tool("phone_type", type_args))
+        self.assertEqual(payload["received"], type_args)
+        self.assertEqual(self.state.requests[-1]["body"], type_args)
+
+        for prefer in (True, False):
+            with self.subTest(prefer=prefer):
+                swipe_args = {
+                    "direction": "up",
+                    "prefer_accessibility_scroll": prefer,
+                }
+                payload = self.payload_of(
+                    self.mcp.call_tool("phone_swipe", swipe_args)
+                )
+                self.assertEqual(payload["received"], swipe_args)
+                self.assertEqual(self.state.requests[-1]["body"], swipe_args)
+                self.assertEqual(self.state.requests[-1]["path"], "/v1/swipe")
+        self.assertTrue(
+            all(
+                record["headers"].get("accept-encoding") == "gzip"
+                for record in self.state.requests
+            )
+        )
+
+    def test_phone_list_apps_limit(self) -> None:
+        payload = self.payload_of(
+            self.mcp.call_tool("phone_list_apps", {"limit": 2})
+        )
+        self.assertEqual(
+            [app["name"] for app in payload["apps"]], ["Chrome", "YouTube"]
+        )
+        self.assertEqual(payload["count"], 4)
+        self.assertEqual(payload["total"], 4)
+        self.assertNotIn("query", payload)
+
+        payload = self.payload_of(
+            self.mcp.call_tool(
+                "phone_list_apps", {"query": "android", "limit": 2}
+            )
+        )
+        self.assertEqual(
+            [app["name"] for app in payload["apps"]], ["Chrome", "YouTube"]
+        )
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["total"], 4)
+        self.assertEqual(payload["query"], "android")
+
+        payload = self.payload_of(
+            self.mcp.call_tool(
+                "phone_list_apps", {"query": "android", "limit": 500}
+            )
+        )
+        self.assertEqual(
+            [app["name"] for app in payload["apps"]],
+            ["Chrome", "YouTube", "Settings"],
+        )
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["total"], 4)
+
+        payload = self.payload_of(
+            self.mcp.call_tool(
+                "phone_list_apps", {"query": "zzz-no-match", "limit": 1}
+            )
+        )
+        self.assertEqual(payload["apps"], [])
+        self.assertEqual(payload["count"], 0)
+        self.assertEqual(payload["total"], 4)
+
+        self.assertEqual(len(self.state.requests), 4)
+        self.assertTrue(
+            all(
+                record["method"] == "GET" and record["path"] == "/v1/apps"
+                for record in self.state.requests
+            )
+        )
+
+    def test_gzip_negotiation_and_corrupt_gzip(self) -> None:
+        self.state.overrides[("GET", "/v1/status")] = {
+            "status": 200,
+            "body": self.state.status_payload,
+            "gzip": True,
+        }
+        payload = self.payload_of(self.mcp.call_tool("phone_status", {}))
+        self.assertEqual(payload, self.state.status_payload)
+        self.assertEqual(
+            self.state.requests[-1]["headers"].get("accept-encoding"), "gzip"
+        )
+
+        # Direct client request transparently decompresses and keeps metadata.
+        response = self.mcp.client.request("GET", "/v1/status")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.content_type, "application/json")
+        self.assertEqual(
+            json.loads(response.body.decode("utf-8")), self.state.status_payload
+        )
+
+        # Content-Encoding matching is case-insensitive.
+        compressed = gzip.compress(
+            json.dumps(self.state.status_payload).encode("utf-8")
+        )
+        self.state.overrides[("GET", "/v1/status")] = {
+            "status": 200,
+            "body": compressed,
+            "content_type": "application/json",
+            "headers": {"Content-Encoding": "GZip"},
+        }
+        payload = self.payload_of(self.mcp.call_tool("phone_status", {}))
+        self.assertEqual(payload, self.state.status_payload)
+
+        # Gzip-compressed batch response compacts ui_tree normally.
+        tree = make_realistic_ui_tree(80)
+        batch_body = {
+            "ok": True,
+            "completed_steps": 1,
+            "failed_step": None,
+            "results": [{"index": 0, "action": "sleep", "ok": True}],
+            "ui_tree": tree,
+        }
+        self.state.overrides[("POST", "/v1/batch")] = {
+            "status": 200,
+            "body": batch_body,
+            "gzip": True,
+        }
+        result = self.mcp.call_tool(
+            "phone_run", {"steps": [{"action": "sleep", "ms": 5}]}
+        )
+        self.assertFalse(result["isError"], result)
+        parsed = json.loads(result["content"][0]["text"])
+        self.assertEqual(parsed["ui_tree"], mod.compact_ui_tree(tree))
+        self.assertNotIn("ok", parsed["results"][0])
+        self.assertEqual(
+            self.state.requests[-1]["headers"].get("accept-encoding"), "gzip"
+        )
+        self.assertEqual(
+            self.state.requests[-1]["body"], {"steps": [{"action": "sleep", "ms": 5}]}
+        )
+
+        # Corrupt gzip fails cleanly with INVALID_RESPONSE and no crash.
+        self.state.overrides[("GET", "/v1/status")] = {
+            "status": 200,
+            "body": b"not a gzip payload",
+            "headers": {"Content-Encoding": "gzip"},
+        }
+        text = self.error_text(self.mcp.call_tool("phone_status", {}))
+        self.assertIn("INVALID_RESPONSE", text)
+        self.assertIn("gzip", text.lower())
+        with self.assertRaises(mod.PhoneAPIError) as ctx:
+            self.mcp.client.request("GET", "/v1/status")
+        self.assertEqual(ctx.exception.code, "INVALID_RESPONSE")
+
+        # Restoring a valid response keeps the kept-alive client usable.
+        self.state.overrides[("GET", "/v1/status")] = {
+            "status": 200,
+            "body": self.state.status_payload,
+            "gzip": True,
+        }
+        payload = self.payload_of(self.mcp.call_tool("phone_status", {}))
+        self.assertEqual(payload, self.state.status_payload)
+
+    def test_post_stale_connection_is_not_replayed(self) -> None:
+        warmup = self.mcp.call_tool("phone_status", {})
+        self.assertEqual(self.payload_of(warmup), self.state.status_payload)
+        self.assertEqual(self.state.connection_count, 1)
+
+        self.state.abort_paths.add(("POST", "/v1/click"))
+        try:
+            result = self.mcp.call_tool("phone_click", {"x": 10, "y": 20})
+        finally:
+            self.state.abort_paths.discard(("POST", "/v1/click"))
+        text = self.error_text(result)
+        self.assertIn("TUNNEL_UNREACHABLE", text)
+        self.assertIn("connection dropped after request was sent", text)
+        self.assertIn("may have already executed on the phone", text)
+        # No silent replay: only the GET and the single POST reached the phone,
+        # and the client did not open a second connection to retry the POST.
+        self.assertEqual(self.state.connection_count, 1)
+        self.assertEqual(
+            [(record["method"], record["path"]) for record in self.state.requests],
+            [("GET", "/v1/status"), ("POST", "/v1/click")],
+        )
+
+        # A later safe GET reconnects and succeeds.
+        followup = self.mcp.call_tool("phone_status", {})
+        self.assertFalse(followup["isError"], followup)
+        self.assertEqual(self.state.connection_count, 2)
+
+    def test_cannot_send_request_post_retries_once(self) -> None:
+        client = mod.PhoneClient(port=self.port)
+        try:
+            response = client.request("GET", "/v1/status")
+            self.assertEqual(response.status, 200)
+            self.assertEqual(self.state.connection_count, 1)
+
+            calls: list[tuple[str, str]] = []
+            original_request = http.client.HTTPConnection.request
+
+            def flaky_request(conn, method, path, body=None, headers=None):
+                calls.append((method, path))
+                if len(calls) == 1:
+                    raise http.client.CannotSendRequest("Request-sent")
+                return original_request(conn, method, path, body=body, headers=headers)
+
+            with mock.patch.object(
+                http.client.HTTPConnection, "request", flaky_request
+            ):
+                response = client.request("POST", "/v1/click", {"x": 3, "y": 4})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(len(calls), 2)
+            # Nothing hit the wire on the failed attempt: exactly one POST arrived.
+            posts = [
+                record
+                for record in self.state.requests
+                if record["path"] == "/v1/click"
+            ]
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(posts[0]["body"], {"x": 3, "y": 4})
+            self.assertEqual(self.state.connection_count, 2)
+        finally:
+            client.close()
+
+    def test_phone_ui_tree_realistic_compact_and_verbose(self) -> None:
+        tree = make_realistic_ui_tree(80)
+        self.state.overrides[("GET", "/v1/ui-tree")] = {
+            "status": 200,
+            "body": tree,
+        }
+        result = self.mcp.call_tool("phone_ui_tree", {})
+        self.assertFalse(result["isError"], result)
+        compact_text = result["content"][0]["text"]
+        self.assertNotIn("\n", compact_text)
+        self.assertEqual(json.loads(compact_text), mod.compact_ui_tree(tree))
+
+        verbose_result = self.mcp.call_tool("phone_ui_tree", {"verbose": True})
+        verbose_text = verbose_result["content"][0]["text"]
+        self.assertEqual(verbose_text, mod.pretty_json(tree))
+        self.assertEqual(json.loads(verbose_text), tree)
+
+        compact_false = self.mcp.call_tool("phone_ui_tree", {"compact": False})
+        self.assertEqual(compact_false["content"][0]["text"], mod.pretty_json(tree))
+
+        reduction = 1.0 - len(compact_text) / len(verbose_text)
+        self.assertGreaterEqual(reduction, 0.70)
+        self.assertTrue(
+            all(record["path"] == "/v1/ui-tree" for record in self.state.requests)
+        )
+
+    def test_phone_run_scroll_until_forwarding_and_dynamic_timeout(self) -> None:
+        steps = [
+            {"action": "wait_for", "text": f"Item {index}", "timeout_ms": 8000}
+            for index in range(8)
+        ] + [
+            {
+                "action": "scroll_until",
+                "view_id": ":id/product",
+                "text": "Widget",
+                "text_contains": "Wid",
+                "content_desc": "Product row",
+                "direction": "forward",
+                "max_scrolls": 15,
+                "settle_ms": 500,
+                "click_when_found": True,
+            },
+            {
+                "action": "scroll_until",
+                "text_contains": "More",
+                "direction": "forward",
+                "max_scrolls": 15,
+                "settle_ms": 500,
+            },
+            {"action": "click", "text": "Buy", "wait_ms": 750},
+        ]
+        calls = []
+        original_request = self.mcp.client.request
+
+        def recording_request(method, path, json_body=None, timeout=None):
+            calls.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "json_body": json_body,
+                    "timeout": timeout,
+                }
+            )
+            return original_request(method, path, json_body, timeout=timeout)
+
+        with mock.patch.object(
+            self.mcp.client, "request", side_effect=recording_request
+        ):
+            result = self.mcp.call_tool(
+                "phone_run",
+                {"steps": steps, "compact": True, "verbose": False},
+            )
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(len(calls), 1)
+        # 8*8s wait_for + 2*(15*(500+300)ms) + 0.75s click = 88.75s + 30s.
+        self.assertAlmostEqual(calls[0]["timeout"], 118.75)
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertEqual(calls[0]["path"], "/v1/batch")
+        self.assertEqual(calls[0]["json_body"], {"steps": steps})
+        self.assertEqual(self.state.requests[-1]["body"], {"steps": steps})
+        self.assertEqual(
+            self.state.requests[-1]["body"]["steps"][8],
+            steps[8],
+        )
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(
+            payload["ui_tree"], mod.compact_ui_tree(self.state.ui_tree_payload)
+        )
+        self.assertNotIn("ok", payload["results"][0])
+
+    def test_phone_run_compact_nested_results_and_ui_tree(self) -> None:
+        tree = make_realistic_ui_tree(80)
+        batch_body = {
+            "ok": True,
+            "completed_steps": 2,
+            "failed_step": None,
+            "results": [
+                {
+                    "index": 0,
+                    "action": "click",
+                    "ok": True,
+                    "status": 200,
+                    "result": {
+                        "ok": True,
+                        "node_id": "#1",
+                        "matched_text": "Buy",
+                    },
+                },
+                {
+                    "index": 1,
+                    "action": "ui_tree",
+                    "ok": True,
+                    "status": 200,
+                    "result": tree,
+                },
+            ],
+            "ui_tree": tree,
+        }
+        self.state.overrides[("POST", "/v1/batch")] = {
+            "status": 200,
+            "body": batch_body,
+        }
+        steps = [{"action": "click", "text": "Buy"}, {"action": "ui_tree"}]
+        result = self.mcp.call_tool("phone_run", {"steps": steps})
+        self.assertFalse(result["isError"], result)
+        text = result["content"][0]["text"]
+        self.assertNotIn("\n", text)
+        parsed = json.loads(text)
+        self.assertEqual(parsed, mod.compact_batch_payload(batch_body))
+        self.assertNotIn("ok", parsed["results"][0])
+        self.assertNotIn("ok", parsed["results"][0]["result"])
+        self.assertEqual(parsed["results"][1]["result"], mod.compact_ui_tree(tree))
+        self.assertEqual(parsed["ui_tree"], mod.compact_ui_tree(tree))
+        self.assertLess(len(text), len(mod.pretty_json(batch_body)) * 0.35)
+
+        verbose_text = self.mcp.call_tool(
+            "phone_run", {"steps": steps, "verbose": True}
+        )["content"][0]["text"]
+        self.assertEqual(verbose_text, mod.pretty_json(batch_body))
+        self.assertEqual(json.loads(verbose_text), batch_body)
+
+        compact_false = self.mcp.call_tool(
+            "phone_run", {"steps": steps, "compact": False}
+        )
+        self.assertEqual(
+            compact_false["content"][0]["text"], mod.pretty_json(batch_body)
+        )
+
     def test_argument_validation(self) -> None:
         cases = [
             ("phone_type", {}, "Missing required argument"),
@@ -1617,6 +2580,18 @@ class TestTools(MockPhoneTestCase):
             ("phone_done", {"return_to_package": 42}, "must be a string"),
             ("phone_done", {"bogus": True}, "Unknown argument"),
             ("phone_list_apps", {"query": 42}, "must be a string"),
+            ("phone_list_apps", {"limit": 0}, "must be >= 1"),
+            ("phone_list_apps", {"limit": 501}, "must be <= 500"),
+            ("phone_list_apps", {"limit": "10"}, "must be an integer"),
+            ("phone_list_apps", {"limit": True}, "must be an integer"),
+            ("phone_click", {"wait_ms": -1}, "must be >= 0"),
+            ("phone_click", {"wait_ms": 10001}, "must be <= 10000"),
+            ("phone_click", {"wait_ms": "50"}, "must be an integer"),
+            ("phone_type", {"text": "x", "wait_ms": 10001}, "must be <= 10000"),
+            ("phone_type", {"text": "x", "wait_ms": True}, "must be an integer"),
+            ("phone_swipe", {"prefer_accessibility_scroll": "yes"}, "must be a boolean"),
+            ("phone_ui_tree", {"compact": "no"}, "must be a boolean"),
+            ("phone_ui_tree", {"verbose": 1}, "must be a boolean"),
         ]
         for tool_name, args, expected in cases:
             with self.subTest(tool=tool_name, args=args):
@@ -1643,7 +2618,7 @@ class TestTools(MockPhoneTestCase):
 
 
 class TestCli(MockPhoneTestCase):
-    def invoke_cli(
+    def invoke_subprocess(
         self,
         *args: str,
         extra_env: dict[str, str] | None = None,
@@ -1672,8 +2647,42 @@ class TestCli(MockPhoneTestCase):
             env=env,
         )
 
+    def invoke_main(
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+        stdin_text: str | None = None,
+    ) -> subprocess.CompletedProcess:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        old_env = os.environ.get("COLAB_PHONE_PORT")
+        try:
+            os.environ.pop("COLAB_PHONE_PORT", None)
+            if extra_env:
+                os.environ.update(extra_env)
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    if stdin_text is not None:
+                        with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)):
+                            code = mod.main(list(args))
+                    else:
+                        code = mod.main(list(args))
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            if old_env is None:
+                os.environ.pop("COLAB_PHONE_PORT", None)
+            else:
+                os.environ["COLAB_PHONE_PORT"] = old_env
+        return subprocess.CompletedProcess(
+            list(args), int(code), stdout.getvalue(), stderr.getvalue()
+        )
+
     def test_cli_status_success(self) -> None:
-        proc = self.invoke_cli("--port", str(self.port), "--cli", "phone_status")
+        # Real subprocess smoke test for stdio/CLI execution.
+        proc = self.invoke_subprocess(
+            "--port", str(self.port), "--cli", "phone_status"
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout)
         self.assertFalse(result["isError"])
@@ -1681,7 +2690,8 @@ class TestCli(MockPhoneTestCase):
         self.assertEqual(payload, self.state.status_payload)
 
     def test_cli_with_json_args_and_post(self) -> None:
-        proc = self.invoke_cli(
+        # Real subprocess smoke tests for JSON args and POST through the CLI.
+        proc = self.invoke_subprocess(
             "--port", str(self.port), "--cli", "phone_list_apps", '{"query": "bank"}'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1690,7 +2700,7 @@ class TestCli(MockPhoneTestCase):
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual([app["name"] for app in payload["apps"]], ["MyBank"])
 
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "--cli", "phone_key", '{"key": "home"}'
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1699,7 +2709,7 @@ class TestCli(MockPhoneTestCase):
         self.assertEqual(self.state.requests[-1]["body"], {"key": "home"})
 
     def test_cli_env_port_and_cli_port_precedence(self) -> None:
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--cli", "phone_status", extra_env={"COLAB_PHONE_PORT": str(self.port)}
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1707,7 +2717,7 @@ class TestCli(MockPhoneTestCase):
         self.assertFalse(result["isError"])
 
         # --port overrides COLAB_PHONE_PORT (even if the env value is invalid).
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port",
             str(self.port),
             "--cli",
@@ -1722,7 +2732,7 @@ class TestCli(MockPhoneTestCase):
             "status": 403,
             "body": {"code": "DISARMED", "error": "not armed"},
         }
-        proc = self.invoke_cli("--port", str(self.port), "--cli", "phone_status")
+        proc = self.invoke_main("--port", str(self.port), "--cli", "phone_status")
         self.assertEqual(proc.returncode, 1)
         result = json.loads(proc.stdout)
         self.assertTrue(result["isError"])
@@ -1730,7 +2740,7 @@ class TestCli(MockPhoneTestCase):
         self.assertIn("DISARMED", text)
         self.assertIn("HTTP 403", text)
 
-        proc = self.invoke_cli("--port", str(self.port), "--cli", "phone_nope")
+        proc = self.invoke_main("--port", str(self.port), "--cli", "phone_nope")
         self.assertEqual(proc.returncode, 1)
         result = json.loads(proc.stdout)
         self.assertTrue(result["isError"])
@@ -1738,7 +2748,7 @@ class TestCli(MockPhoneTestCase):
 
     def test_cli_connection_refused_exit_code(self) -> None:
         unused_port = self.unused_port()
-        proc = self.invoke_cli("--port", str(unused_port), "--cli", "phone_status")
+        proc = self.invoke_main("--port", str(unused_port), "--cli", "phone_status")
         self.assertEqual(proc.returncode, 1)
         result = json.loads(proc.stdout)
         self.assertTrue(result["isError"])
@@ -1747,17 +2757,17 @@ class TestCli(MockPhoneTestCase):
         self.assertIn(f"127.0.0.1:{unused_port}", text)
 
     def test_cli_argument_errors_exit_2(self) -> None:
-        proc = self.invoke_cli("--port", str(self.port), "--cli", "phone_status", "{bad")
+        proc = self.invoke_main("--port", str(self.port), "--cli", "phone_status", "{bad")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, "")
         self.assertIn("invalid JSON", proc.stderr)
 
-        proc = self.invoke_cli("--port", str(self.port), "--cli", "phone_status", "[1, 2]")
+        proc = self.invoke_main("--port", str(self.port), "--cli", "phone_status", "[1, 2]")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, "")
         self.assertIn("must be a JSON object", proc.stderr)
 
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "--cli", "phone_status", "{}", "extra"
         )
         self.assertEqual(proc.returncode, 2)
@@ -1769,7 +2779,7 @@ class TestCli(MockPhoneTestCase):
             {"action": "open_app", "package": "com.example.app"},
             {"action": "click", "text": "Continue"},
         ]
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "run", "--steps-json", json.dumps(steps)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1791,7 +2801,7 @@ class TestCli(MockPhoneTestCase):
             "return_ui_tree": True,
             "stop_on_error": True,
         }
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port",
             str(self.port),
             "run",
@@ -1818,7 +2828,7 @@ class TestCli(MockPhoneTestCase):
         )
 
         # Without override flags, the object fields are forwarded unchanged.
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "run", "--steps-json", json.dumps(batch)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1827,7 +2837,7 @@ class TestCli(MockPhoneTestCase):
 
         # Flags also work when the object omits optional fields.
         minimal = {"steps": [{"action": "sleep", "ms": 5}]}
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port",
             str(self.port),
             "run",
@@ -1851,7 +2861,7 @@ class TestCli(MockPhoneTestCase):
 
     def test_cli_run_reads_stdin(self) -> None:
         steps = [{"action": "key", "key": "home"}]
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "run", stdin_text=json.dumps(steps)
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1867,7 +2877,7 @@ class TestCli(MockPhoneTestCase):
             "return_ui_tree": False,
             "stop_on_error": False,
         }
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port",
             str(self.port),
             "run",
@@ -1903,7 +2913,7 @@ class TestCli(MockPhoneTestCase):
         ]
         for extra_args, stdin_text, expected in cases:
             with self.subTest(args=extra_args, stdin=stdin_text):
-                proc = self.invoke_cli(
+                proc = self.invoke_main(
                     "--port", str(self.port), *extra_args, stdin_text=stdin_text
                 )
                 self.assertEqual(proc.returncode, 2, proc.stderr)
@@ -1932,7 +2942,7 @@ class TestCli(MockPhoneTestCase):
             "body": failure_body,
         }
         try:
-            proc = self.invoke_cli(
+            proc = self.invoke_main(
                 "--port",
                 str(self.port),
                 "run",
@@ -1945,14 +2955,18 @@ class TestCli(MockPhoneTestCase):
             text = result["content"][0]["text"]
             self.assertIn("NODE_NOT_FOUND", text)
             self.assertIn("HTTP 400", text)
-            self.assertIn('"failed_step": 0', text)
+            self.assertIn('"failed_step":0', text)
             self.assertIn('"ui_tree"', text)
-            self.assertEqual(json.loads(text.partition("\n\n")[2]), failure_body)
+            _, _, payload_text = text.partition("\n\n")
+            self.assertNotIn("\n", payload_text)
+            self.assertEqual(
+                json.loads(payload_text), mod.compact_batch_payload(failure_body)
+            )
         finally:
             self.state.overrides.pop(("POST", "/v1/batch"), None)
 
         # Invalid steps also exit 1 through the normal tool error path.
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--port", str(self.port), "run", "--steps-json", "[]"
         )
         self.assertEqual(proc.returncode, 1)
@@ -1961,14 +2975,14 @@ class TestCli(MockPhoneTestCase):
         self.assertIn("INVALID_ARGUMENTS", result["content"][0]["text"])
 
     def test_cli_invalid_port_env_exit_2(self) -> None:
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--cli", "phone_status", extra_env={"COLAB_PHONE_PORT": "not-a-port"}
         )
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(proc.stdout, "")
         self.assertIn("Invalid port", proc.stderr)
 
-        proc = self.invoke_cli(
+        proc = self.invoke_main(
             "--cli", "phone_status", extra_env={"COLAB_PHONE_PORT": "70000"}
         )
         self.assertEqual(proc.returncode, 2)
@@ -1996,25 +3010,16 @@ class TestPortResolution(unittest.TestCase):
 
 class TestStdioFraming(MockPhoneTestCase):
     def run_stdio_session(self, lines: list[str]) -> tuple[int, str, str]:
-        env = os.environ.copy()
-        env.pop("COLAB_PHONE_PORT", None)
-        proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "--port", str(self.port)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
+        stdin = io.StringIO("\n".join(lines) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        server = mod.PhoneMCPServer(port=self.port)
         try:
-            stdout, stderr = proc.communicate(
-                input="\n".join(lines) + "\n", timeout=25
-            )
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = proc.communicate()
-            self.fail(f"MCP server timed out. stdout={stdout!r} stderr={stderr!r}")
-        return proc.returncode, stdout, stderr
+            with contextlib.redirect_stderr(stderr):
+                server.serve_stdio(stdin=stdin, stdout=stdout)
+        finally:
+            server.close()
+        return 0, stdout.getvalue(), stderr.getvalue()
 
     @staticmethod
     def parse_responses(stdout: str) -> list[dict]:

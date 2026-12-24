@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import http.client
 import json
 import os
+import socket
 import sys
 import urllib.parse
 from dataclasses import dataclass
@@ -23,6 +25,14 @@ DEFAULT_PORT = 49380
 PORT_ENV_VAR = "COLAB_PHONE_PORT"
 HTTP_TIMEOUT_SECONDS = 45.0
 BATCH_HTTP_TIMEOUT_SECONDS = 90.0
+BATCH_HTTP_TIMEOUT_MAX_SECONDS = 280.0
+BATCH_TIMEOUT_OVERHEAD_SECONDS = 30.0
+STEP_DEFAULT_BUDGET_MS = 2000.0
+STEP_WAIT_BUDGET_CAP_MS = 10000.0
+STEP_SLEEP_BUDGET_CAP_MS = 3000.0
+SCROLL_UNTIL_DEFAULT_MAX_SCROLLS = 6
+SCROLL_UNTIL_DEFAULT_SETTLE_MS = 250.0
+SCROLL_UNTIL_STEP_OVERHEAD_MS = 300.0
 SERVER_NAME = "colab-phone"
 SERVER_VERSION = "0.3.2"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -159,13 +169,34 @@ class PhoneClient:
             detail = type(exc).__name__
         return detail
 
+    def _configure_socket(
+        self, conn: http.client.HTTPConnection, timeout: float
+    ) -> None:
+        conn.timeout = timeout
+        if conn.sock is None:
+            conn.connect()
+        sock = conn.sock
+        if sock is None:
+            return
+        try:
+            sock.settimeout(timeout)
+        except OSError:  # pragma: no cover - mock/non-TCP sockets
+            pass
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:  # pragma: no cover - mock/non-TCP sockets
+            pass
+
     def _apply_connection_timeout(self, timeout: float) -> None:
         conn = self._conn
         if conn is None:
             return
         conn.timeout = timeout
         if conn.sock is not None:
-            conn.sock.settimeout(timeout)
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:  # pragma: no cover - defensive cleanup
+                pass
 
     def request(
         self,
@@ -177,12 +208,14 @@ class PhoneClient:
         body: bytes | None = None
         headers = {
             "Accept": "application/json, image/jpeg, */*",
+            "Accept-Encoding": "gzip",
             "Connection": "keep-alive",
         }
         if json_body is not None:
             body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
+        upper_method = method.upper()
         override_timeout = timeout is not None
         effective_timeout = float(timeout) if override_timeout else self.timeout
         original_timeout = self.timeout
@@ -193,33 +226,38 @@ class PhoneClient:
         try:
             for attempt in range(2):
                 conn = self._ensure_connection()
-                if override_timeout:
-                    # Re-apply after reconnects or connection creation.
-                    conn.timeout = effective_timeout
-                    if conn.sock is not None:
-                        conn.sock.settimeout(effective_timeout)
                 try:
+                    self._configure_socket(conn, effective_timeout)
                     conn.request(method, path, body=body, headers=headers)
                     response = conn.getresponse()
-                    data = response.read()
-                    result = HttpResponse(
-                        status=response.status,
-                        reason=response.reason or "",
-                        content_type=response.getheader("Content-Type") or "",
-                        body=data,
-                    )
-                    if response.will_close:
-                        self.close()
-                    return result
+                    status = response.status
+                    reason = response.reason or ""
+                    content_type = response.getheader("Content-Type") or ""
+                    content_encoding = response.getheader("Content-Encoding") or ""
+                    will_close = response.will_close
+                    raw_data = response.read()
                 except _RETRYABLE_EXCEPTIONS as exc:
                     self.close()
-                    if attempt == 0:
+                    safe_retry = upper_method in ("GET", "HEAD") or isinstance(
+                        exc, http.client.CannotSendRequest
+                    )
+                    if safe_retry and attempt == 0:
                         continue
+                    if not safe_retry:
+                        raise PhoneConnectionError(
+                            self.host,
+                            self.port,
+                            "connection dropped after request was sent "
+                            f"({type(exc).__name__}); the action may have already "
+                            "executed on the phone — verify state before retrying",
+                        ) from exc
                     raise PhoneConnectionError(
                         self.host,
                         self.port,
                         f"connection closed by peer ({type(exc).__name__})",
                     ) from exc
+                except PhoneAPIError:
+                    raise
                 except (OSError, http.client.HTTPException) as exc:
                     self.close()
                     raise PhoneConnectionError(
@@ -227,6 +265,25 @@ class PhoneClient:
                         self.port,
                         self._connection_detail(exc, effective_timeout),
                     ) from exc
+
+                data = raw_data
+                if "gzip" in content_encoding.casefold():
+                    try:
+                        data = gzip.decompress(raw_data)
+                    except Exception as exc:
+                        raise PhoneAPIError(
+                            "INVALID_RESPONSE",
+                            "The phone API returned a corrupt gzip response body "
+                            f"({type(exc).__name__}: {exc}).",
+                        ) from exc
+                if will_close:
+                    self.close()
+                return HttpResponse(
+                    status=status,
+                    reason=reason,
+                    content_type=content_type,
+                    body=data,
+                )
 
             # Unreachable: the loop either returns or raises on attempt 1.
             raise PhoneConnectionError(self.host, self.port, "request failed")
@@ -259,6 +316,231 @@ def error_result(
 
 def pretty_json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+_CLASS_PREFIXES: tuple[str, ...] = (
+    "androidx.appcompat.widget.",
+    "androidx.recyclerview.widget.",
+    "android.widget.",
+    "android.view.",
+)
+
+_FLAG_FIELDS: tuple[tuple[str, str], ...] = (
+    ("clickable", "click"),
+    ("editable", "edit"),
+    ("scrollable", "scroll"),
+    ("checked", "check"),
+    ("focused", "focus"),
+)
+
+
+def _compact_class_name(class_name: Any) -> str:
+    if not isinstance(class_name, str):
+        return ""
+    for prefix in _CLASS_PREFIXES:
+        if class_name.startswith(prefix):
+            return class_name[len(prefix) :]
+    return class_name
+
+
+def _compact_view_id(view_id: Any, package: Any) -> str:
+    if not isinstance(view_id, str):
+        return ""
+    if isinstance(package, str) and package:
+        prefix = f"{package}:id/"
+        if view_id.startswith(prefix):
+            return f":id/{view_id[len(prefix) :]}"
+    return view_id
+
+
+def _compact_window(window: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in window.items():
+        if key in ("focused", "active"):
+            if value:
+                out[key] = True
+            continue
+        if key == "title" and not value:
+            continue
+        out[key] = value
+    return out
+
+
+def _compact_node(node: dict[str, Any], package: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"id": node.get("id", "")}
+    text = node.get("text")
+    if text:
+        out["text"] = text
+    content_desc = node.get("content_desc")
+    if content_desc:
+        out["content_desc"] = content_desc
+    view_id = _compact_view_id(node.get("view_id"), package)
+    if view_id:
+        out["view_id"] = view_id
+    class_name = _compact_class_name(node.get("class_name"))
+    if class_name:
+        out["class_name"] = class_name
+    bounds = node.get("bounds")
+    if bounds:
+        out["bounds"] = bounds
+    raw_flags = node.get("flags")
+    raw_flag_names: set[str] = set()
+    if isinstance(raw_flags, list):
+        for flag in raw_flags:
+            if isinstance(flag, str) and flag.strip():
+                raw_flag_names.add(flag.strip().casefold())
+    flags: list[str] = []
+    for field_name, short_name in _FLAG_FIELDS:
+        if (
+            bool(node.get(field_name))
+            or short_name in raw_flag_names
+            or field_name in raw_flag_names
+        ):
+            flags.append(short_name)
+    if flags:
+        out["flags"] = flags
+    return out
+
+
+def compact_ui_tree(tree: dict[str, Any]) -> dict[str, Any]:
+    """Return a token-compact copy of a UI tree without losing actionable data."""
+    if not isinstance(tree, dict):
+        return tree
+    package = tree.get("package", "")
+    compact: dict[str, Any] = {"package": package}
+    window_title = tree.get("window_title")
+    if window_title:
+        compact["window_title"] = window_title
+    raw_nodes = tree.get("nodes")
+    nodes = raw_nodes if isinstance(raw_nodes, list) else []
+    compact["node_count"] = tree.get("node_count", len(nodes))
+    if tree.get("truncated") is True:
+        compact["truncated"] = True
+    windows = tree.get("windows")
+    if "windows" in tree:
+        if isinstance(windows, list):
+            compact["windows"] = [
+                _compact_window(window) if isinstance(window, dict) else window
+                for window in windows
+            ]
+        elif windows is not None:
+            compact["windows"] = windows
+    compact["nodes"] = [
+        _compact_node(node, package) if isinstance(node, dict) else node
+        for node in nodes
+    ]
+    return compact
+
+
+def format_ui_tree(tree: dict[str, Any], compact: bool = True) -> str:
+    if not compact:
+        return pretty_json(tree)
+    if not isinstance(tree, dict):
+        return json.dumps(tree, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        compact_ui_tree(tree), ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def compact_batch_payload(data: Any) -> Any:
+    """Compact a /v1/batch payload: ui_tree, step results, and redundant ok."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    tree = out.get("ui_tree")
+    if isinstance(tree, dict):
+        out["ui_tree"] = compact_ui_tree(tree)
+    results = out.get("results")
+    if isinstance(results, list):
+        compact_results: list[Any] = []
+        for item in results:
+            if not isinstance(item, dict):
+                compact_results.append(item)
+                continue
+            entry = dict(item)
+            entry.pop("ok", None)
+            nested = entry.get("result")
+            if isinstance(nested, dict):
+                if "package" in nested and "nodes" in nested:
+                    entry["result"] = compact_ui_tree(nested)
+                else:
+                    nested_compact = dict(nested)
+                    nested_compact.pop("ok", None)
+                    entry["result"] = nested_compact
+            compact_results.append(entry)
+        out["results"] = compact_results
+    return out
+
+
+def format_batch_payload(data: Any, compact: bool = True) -> str:
+    if not compact:
+        return pretty_json(data)
+    return json.dumps(
+        compact_batch_payload(data), ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def _use_compact_mode(args: dict[str, Any]) -> bool:
+    if args.get("verbose"):
+        return False
+    compact = args.get("compact", True)
+    return True if compact is None else bool(compact)
+
+
+def _numeric_ms(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(0.0, float(value))
+
+
+def _step_budget_ms(step: dict[str, Any]) -> float:
+    action = str(step.get("action") or "").strip().lower()
+    scroll = step if action == "scroll_until" else step.get("scroll_until")
+    if isinstance(scroll, dict):
+        max_scrolls = scroll.get("max_scrolls")
+        if isinstance(max_scrolls, bool) or not isinstance(
+            max_scrolls, (int, float)
+        ):
+            max_scrolls = SCROLL_UNTIL_DEFAULT_MAX_SCROLLS
+        settle_ms = _numeric_ms(
+            scroll.get("settle_ms"), SCROLL_UNTIL_DEFAULT_SETTLE_MS
+        )
+        return max(0.0, float(max_scrolls)) * (
+            settle_ms + SCROLL_UNTIL_STEP_OVERHEAD_MS
+        )
+    wait_candidates: list[float] = []
+    for key in ("timeout_ms", "wait_ms"):
+        value = step.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            wait_candidates.append(max(0.0, float(value)))
+    ms_value = step.get("ms")
+    has_ms = isinstance(ms_value, (int, float)) and not isinstance(ms_value, bool)
+    if not wait_candidates and not has_ms:
+        return STEP_DEFAULT_BUDGET_MS
+    wait_budget = (
+        min(max(wait_candidates), STEP_WAIT_BUDGET_CAP_MS) if wait_candidates else 0.0
+    )
+    sleep_budget = (
+        min(max(0.0, float(ms_value)), STEP_SLEEP_BUDGET_CAP_MS) if has_ms else 0.0
+    )
+    return wait_budget + sleep_budget
+
+
+def _compute_batch_timeout(args: dict[str, Any]) -> float:
+    steps = args.get("steps") if isinstance(args, dict) else None
+    total_ms = 0.0
+    if isinstance(steps, list):
+        for step in steps:
+            total_ms += (
+                _step_budget_ms(step)
+                if isinstance(step, dict)
+                else STEP_DEFAULT_BUDGET_MS
+            )
+    seconds = total_ms / 1000.0 + BATCH_TIMEOUT_OVERHEAD_SECONDS
+    return max(
+        BATCH_HTTP_TIMEOUT_SECONDS,
+        min(seconds, BATCH_HTTP_TIMEOUT_MAX_SECONDS),
+    )
 
 
 def _error_from_http_response(response: HttpResponse) -> PhoneAPIError:
@@ -333,19 +615,27 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_ui_tree",
         "description": (
-            "Read the pruned Android accessibility tree of the current screen "
-            "(package, window title, node count, truncation flag, and nodes with "
-            "ids, text, and bounds). Optionally target a specific window by "
-            "window_package."
+            "Read the pruned Android accessibility tree (package, window title, "
+            "node count, and nodes with ids, text, view ids, classes, bounds, "
+            "and flags). Returns compact JSON by default; use verbose=true or "
+            "compact=false for full verbose JSON."
         ),
         "inputSchema": _schema(
             {
                 "window_package": {
                     "type": "string",
                     "description": (
-                        "Optional Android package name whose window should be "
-                        "inspected instead of the active window."
+                        "Optional Android package whose window to inspect "
+                        "(default: active window)."
                     ),
+                },
+                "compact": {
+                    "type": "boolean",
+                    "description": "Return compact JSON (default true).",
+                },
+                "verbose": {
+                    "type": "boolean",
+                    "description": "Return full verbose JSON (overrides compact).",
                 },
             }
         ),
@@ -361,9 +651,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_click",
         "description": (
-            "Tap (or long-click) a UI element by accessibility node id, by a "
-            "semantic selector (view_id, text, text_contains, content_desc, "
-            "and optional index), or tap screen coordinates x/y in pixels."
+            "Tap (or long-click) a node by id or selector (view_id, text, "
+            "text_contains, content_desc, index), or by screen coordinates x/y."
         ),
         "inputSchema": _schema(
             {
@@ -381,44 +670,38 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "long_click": {
                     "type": "boolean",
-                    "description": "If true, perform a long-press instead of a tap.",
+                    "description": "Long-press instead of a tap.",
                 },
                 "window_package": {
                     "type": "string",
-                    "description": (
-                        "Optional Android package name of the window to target."
-                    ),
+                    "description": "Optional Android package of the target window.",
                 },
                 "view_id": {
                     "type": "string",
-                    "description": (
-                        "Optional Android resource-id/view id selector for the "
-                        "target node."
-                    ),
+                    "description": "Android resource id selector (e.g. :id/name).",
                 },
                 "text": {
                     "type": "string",
-                    "description": "Optional exact text selector for the target node.",
+                    "description": "Exact node text selector.",
                 },
                 "text_contains": {
                     "type": "string",
-                    "description": (
-                        "Optional substring selector matched against node text."
-                    ),
+                    "description": "Substring node text selector.",
                 },
                 "content_desc": {
                     "type": "string",
-                    "description": (
-                        "Optional content description selector for the target node."
-                    ),
+                    "description": "Content description selector.",
                 },
                 "index": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": (
-                        "Optional zero-based index when multiple nodes match the "
-                        "selector."
-                    ),
+                    "description": "Zero-based index when multiple nodes match.",
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000,
+                    "description": "Settle wait after clicking, in milliseconds.",
                 },
             }
         ),
@@ -426,21 +709,19 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_type",
         "description": (
-            "Type text into the focused field or the UI element identified by "
-            "id or a semantic selector (view_id, target_text, text_contains, "
-            "content_desc, and optional index). Optionally clear the field "
-            "first and submit."
+            "Type text into the focused field or a node by id or selector "
+            "(view_id, target_text, text_contains, content_desc, index)."
         ),
         "inputSchema": _schema(
             {
                 "text": {"type": "string", "description": "Text to type."},
                 "id": {
                     "type": "string",
-                    "description": "Optional accessibility node id of the target field.",
+                    "description": "Optional target node id.",
                 },
                 "clear_first": {
                     "type": "boolean",
-                    "description": "Clear existing field text before typing.",
+                    "description": "Clear the field before typing.",
                 },
                 "submit": {
                     "type": "boolean",
@@ -448,44 +729,34 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "window_package": {
                     "type": "string",
-                    "description": (
-                        "Optional Android package name of the window to target."
-                    ),
+                    "description": "Optional Android package of the target window.",
                 },
                 "view_id": {
                     "type": "string",
-                    "description": (
-                        "Optional Android resource-id/view id selector for the "
-                        "target field."
-                    ),
+                    "description": "Resource id selector for the target field.",
                 },
                 "target_text": {
                     "type": "string",
-                    "description": (
-                        "Optional exact text of the target node used to locate "
-                        "the field; 'text' remains the text to type."
-                    ),
+                    "description": "Exact text selector for the target field.",
                 },
                 "text_contains": {
                     "type": "string",
-                    "description": (
-                        "Optional substring selector matched against target node "
-                        "text to locate the field."
-                    ),
+                    "description": "Substring selector for the target field.",
                 },
                 "content_desc": {
                     "type": "string",
-                    "description": (
-                        "Optional content description selector for the target field."
-                    ),
+                    "description": "Content description selector for the field.",
                 },
                 "index": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": (
-                        "Optional zero-based index when multiple nodes match the "
-                        "selector."
-                    ),
+                    "description": "Zero-based index when multiple nodes match.",
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10000,
+                    "description": "Settle wait after typing, in milliseconds.",
                 },
             },
             required=["text"],
@@ -494,8 +765,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_swipe",
         "description": (
-            "Swipe in a direction, on a node id, or between two screen "
-            "coordinates."
+            "Swipe by direction, on a node id, or between screen coordinates "
+            "x1/y1 and x2/y2."
         ),
         "inputSchema": _schema(
             {
@@ -508,18 +779,23 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional accessibility node id to swipe on.",
                 },
-                "x1": {"type": "integer", "description": "Start X coordinate in pixels."},
-                "y1": {"type": "integer", "description": "Start Y coordinate in pixels."},
-                "x2": {"type": "integer", "description": "End X coordinate in pixels."},
-                "y2": {"type": "integer", "description": "End Y coordinate in pixels."},
+                "x1": {"type": "integer", "description": "Start X in pixels."},
+                "y1": {"type": "integer", "description": "Start Y in pixels."},
+                "x2": {"type": "integer", "description": "End X in pixels."},
+                "y2": {"type": "integer", "description": "End Y in pixels."},
                 "duration_ms": {
                     "type": "integer",
                     "description": "Swipe duration in milliseconds.",
                 },
                 "window_package": {
                     "type": "string",
+                    "description": "Optional Android package of the target window.",
+                },
+                "prefer_accessibility_scroll": {
+                    "type": "boolean",
                     "description": (
-                        "Optional Android package name of the window to target."
+                        "Prefer accessibility scroll actions over gesture "
+                        "injection when supported."
                     ),
                 },
             }
@@ -579,18 +855,24 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_list_apps",
         "description": (
-            "List installed apps (name, package, blocked). Optionally filter "
-            "case-insensitively by app name or package."
+            "List installed apps (name, package, blocked), optionally filtered "
+            "case-insensitively by app name or package and truncated by limit."
         ),
         "inputSchema": _schema(
             {
                 "query": {
                     "type": "string",
+                    "description": "Optional case-insensitive app name/package filter.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
                     "description": (
-                        "Optional case-insensitive substring filter on app name "
-                        "or package."
+                        "Optional maximum apps to return after filtering; total "
+                        "and count are preserved."
                     ),
-                }
+                },
             }
         ),
     },
@@ -671,10 +953,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "phone_run",
         "description": (
-            "Run a multi-step phone automation batch in one request "
-            "(POST /v1/batch). Each step runs in order and the response includes "
+            "Run a multi-step phone automation batch (POST /v1/batch). Returns "
             "per-step results, completed_steps, failed_step, and optionally the "
-            "final UI tree."
+            "final ui_tree (compact JSON by default)."
         ),
         "inputSchema": _schema(
             {
@@ -684,37 +965,40 @@ TOOLS: list[dict[str, Any]] = [
                     "maxItems": 25,
                     "items": {"type": "object"},
                     "description": (
-                        "Ordered list of 1-25 step objects. Each step requires an "
-                        "'action' string; supported actions: open_app, wait_for, "
-                        "click, type, swipe, key, media, clipboard_set, done, "
-                        "ui_tree, sleep. Steps may use semantic selector fields: "
-                        "id, view_id, text, target_text, text_contains, "
-                        "content_desc, and index (zero-based match index). Steps "
-                        "may also include window_package, timeout_ms (wait_for "
-                        "timeout in milliseconds), and ms (sleep duration in "
-                        "milliseconds)."
+                        "Ordered 1-25 step objects with 'action': open_app, "
+                        "wait_for, click, type, swipe, scroll_until, key, media, "
+                        "clipboard_set, done, ui_tree, sleep. Selector fields: id, "
+                        "view_id, text, target_text, text_contains, content_desc, "
+                        "index. Also window_package, timeout_ms (wait_for), "
+                        "wait_ms (click/type settle <=10000), ms (sleep <=3000), "
+                        "and for scroll_until: direction (forward|backward), "
+                        "max_scrolls (1..15, default 6), settle_ms (50..1000, "
+                        "default 250), click_when_found."
                     ),
                 },
                 "window_package": {
                     "type": "string",
-                    "description": (
-                        "Optional Android package name to target for steps that "
-                        "do not set their own window_package."
-                    ),
+                    "description": "Default Android package for steps without one.",
                 },
                 "return_ui_tree": {
                     "type": "boolean",
-                    "description": (
-                        "If true (default), include the final ui_tree in the "
-                        "batch response."
-                    ),
+                    "description": "Include final ui_tree (default true).",
                 },
                 "stop_on_error": {
                     "type": "boolean",
                     "description": (
-                        "If true (default), stop the batch on the first failing "
-                        "step; if false, continue with remaining steps."
+                        "Stop on first failing step (default true); false continues."
                     ),
+                },
+                "compact": {
+                    "type": "boolean",
+                    "description": (
+                        "Compact results and ui_tree JSON (default true)."
+                    ),
+                },
+                "verbose": {
+                    "type": "boolean",
+                    "description": "Return full verbose JSON (overrides compact).",
                 },
             },
             required=["steps"],
@@ -866,7 +1150,11 @@ class PhoneMCPServer:
             if stripped:
                 query = urllib.parse.urlencode({"window_package": stripped})
                 path = f"/v1/ui-tree?{query}"
-        return self._json_tool("GET", path)
+        response = self._http("GET", path)
+        data = _parse_json_body(response)
+        return text_result(
+            format_ui_tree(data, compact=_use_compact_mode(args))
+        )
 
     def _tool_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
         response = self._http("GET", "/v1/screenshot")
@@ -913,9 +1201,13 @@ class PhoneMCPServer:
                 if needle in str(app.get("name", "")).casefold()
                 or needle in str(app.get("package", "")).casefold()
             ]
+        matched_count = len(apps)
+        limit = args.get("limit")
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            apps = apps[:limit]
         payload: dict[str, Any] = {
             "apps": apps,
-            "count": len(apps),
+            "count": matched_count,
             "total": len(raw_apps),
         }
         if query is not None:
@@ -941,27 +1233,38 @@ class PhoneMCPServer:
         return self._json_tool("POST", "/v1/done", dict(args))
 
     def _tool_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        use_compact = _use_compact_mode(args)
+        payload = {
+            key: value
+            for key, value in args.items()
+            if key not in ("compact", "verbose")
+        }
         response = self.client.request(
             "POST",
             "/v1/batch",
-            dict(args),
-            timeout=BATCH_HTTP_TIMEOUT_SECONDS,
+            payload,
+            timeout=_compute_batch_timeout(payload),
         )
         if 200 <= response.status < 300:
-            return text_result(pretty_json(_parse_json_body(response)))
+            parsed = _parse_json_body(response)
+            return text_result(format_batch_payload(parsed, compact=use_compact))
 
         error = _error_from_http_response(response)
-        parsed: Any = None
+        parsed_error: Any = None
         if response.body and response.body.strip():
             try:
-                parsed = json.loads(response.body.decode("utf-8", errors="replace"))
+                parsed_error = json.loads(
+                    response.body.decode("utf-8", errors="replace")
+                )
             except json.JSONDecodeError:
-                parsed = None
-        if isinstance(parsed, dict) and "results" in parsed:
+                parsed_error = None
+        if isinstance(parsed_error, dict) and "results" in parsed_error:
             result = error_result(
                 error.code, error.message, http_status=error.http_status
             )
-            result["content"][0]["text"] += "\n\n" + pretty_json(parsed)
+            result["content"][0]["text"] += "\n\n" + format_batch_payload(
+                parsed_error, compact=use_compact
+            )
             return result
         raise error
 
