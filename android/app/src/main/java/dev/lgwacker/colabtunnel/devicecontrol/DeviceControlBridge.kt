@@ -31,6 +31,9 @@ object DeviceControlBridge {
 
         @Volatile
         var cancelled: Boolean = false
+
+        @Volatile
+        var grantSession: Boolean = false
     }
 
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
@@ -47,9 +50,11 @@ object DeviceControlBridge {
      * Resolves a waiting approval request. Returns `false` when the request is unknown
      * (for example after the request already timed out or was cancelled on disarm).
      */
-    fun resolveApproval(requestId: String, approved: Boolean): Boolean {
+    @JvmOverloads
+    fun resolveApproval(requestId: String, approved: Boolean, grantSession: Boolean = false): Boolean {
         val pending = pendingApprovals[requestId] ?: return false
         pending.approved = approved
+        pending.grantSession = approved && grantSession
         pending.latch.countDown()
         return true
     }
@@ -64,6 +69,7 @@ object DeviceControlBridge {
         for (pending in snapshot) {
             pending.cancelled = true
             pending.approved = false
+            pending.grantSession = false
             pending.latch.countDown()
         }
     }

@@ -10,7 +10,14 @@ import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /** Outcome recorded for every device-control request in the append-only audit log. */
 enum class AuditOutcome(val wireValue: String) {
@@ -42,8 +49,11 @@ data class AuditEntry(
 /**
  * Append-only, ring-buffered audit log persisted to a JSON file.
  *
- * Writes are atomic (`.tmp` + `fd.sync()` + rename) and serialized across threads
- * (in-process monitor) and processes (advisory file lock on `<file>.lock`).
+ * `append` is non-blocking: entries are queued in memory and coalesced onto a single
+ * shared daemon writer thread. Each flush drains the queue, then writes atomically
+ * (`.tmp` + `fd.sync()` + rename) serialized across threads (in-process monitor) and
+ * processes (advisory file lock on `<file>.lock`). [readAll] and [flush] synchronously
+ * drain pending entries before reading; [flush] bounds waiting on an in-flight write.
  * No delete/clear/edit API is exposed by design.
  */
 class AuditLogStore(
@@ -55,25 +65,61 @@ class AuditLogStore(
     )
 
     private val capacity: Int = maxEntries.coerceAtLeast(1)
+    private val queue: PendingQueue = pendingQueueFor(file)
 
     fun append(entry: AuditEntry) {
-        withLock(createDir = true) {
-            val existing = readAllUnlocked()
-            val updated = ArrayList<AuditEntry>(existing.size + 1)
-            updated.addAll(existing)
-            updated.add(entry)
-            val trimmed = if (updated.size > capacity) {
-                updated.subList(updated.size - capacity, updated.size).toList()
-            } else {
-                updated
+        val target = queue
+        val pending = PendingEntry(entry, capacity)
+        var shouldSchedule = false
+        synchronized(target.stateLock) {
+            target.entries.addLast(pending)
+            if (!target.scheduled) {
+                target.scheduled = true
+                shouldSchedule = true
             }
-            writeUnlocked(trimmed)
+        }
+        if (shouldSchedule) {
+            try {
+                WRITER_EXECUTOR.execute { runScheduledFlush(target) }
+            } catch (_: RejectedExecutionException) {
+                synchronized(target.stateLock) {
+                    target.scheduled = false
+                }
+            }
         }
     }
 
-    fun readAll(): List<AuditEntry> = withLock(createDir = false) {
-        val entries = readAllUnlocked()
-        if (entries.size > capacity) entries.takeLast(capacity) else entries
+    fun flush(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS): Boolean {
+        val target = queue
+        val deadlineNanos = System.nanoTime() +
+            TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
+        while (true) {
+            synchronized(target.stateLock) {
+                if (target.entries.isEmpty() && !target.flushMutex.isLocked) {
+                    return true
+                }
+            }
+            if (!acquireFlushMutex(target, deadlineNanos)) return false
+            try {
+                val batch = synchronized(target.stateLock) {
+                    if (target.entries.isEmpty()) {
+                        return true
+                    }
+                    ArrayList(target.entries).also { target.entries.clear() }
+                }
+                if (!persistBatch(target, batch)) return false
+            } finally {
+                target.flushMutex.unlock()
+            }
+        }
+    }
+
+    fun readAll(): List<AuditEntry> {
+        flushIfPending()
+        return withFileLock(file, createDir = false) {
+            val entries = readAllUnlocked(file)
+            if (entries.size > capacity) entries.takeLast(capacity) else entries
+        }
     }
 
     fun readRecent(limit: Int = capacity): List<AuditEntry> {
@@ -82,26 +128,107 @@ class AuditLogStore(
         return readAll().asReversed().take(safeLimit)
     }
 
-    private fun <T> withLock(createDir: Boolean, block: () -> T): T = synchronized(PROCESS_LOCK) {
-        val parent = file.absoluteFile.parentFile
-        if (createDir && parent != null) {
-            ensureDirectory(parent)
+    private fun flushIfPending() {
+        val target = queue
+        val hasPending = synchronized(target.stateLock) {
+            target.entries.isNotEmpty() || target.flushMutex.isLocked
         }
-        if (parent == null || !parent.isDirectory) {
-            return@synchronized block()
+        if (!hasPending) return
+        flush()
+    }
+
+    private fun acquireFlushMutex(target: PendingQueue, deadlineNanos: Long): Boolean {
+        val remainingNanos = deadlineNanos - System.nanoTime()
+        return try {
+            if (remainingNanos <= 0L) {
+                target.flushMutex.tryLock()
+            } else {
+                target.flushMutex.tryLock(remainingNanos, TimeUnit.NANOSECONDS)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
-        val lockFile = File(parent, file.name + LOCK_SUFFIX)
-        RandomAccessFile(lockFile, "rw").use { raf ->
-            raf.channel.lock().use {
-                block()
+    }
+
+    private fun runScheduledFlush(target: PendingQueue) {
+        while (true) {
+            target.flushMutex.lock()
+            try {
+                val batch = synchronized(target.stateLock) {
+                    if (target.entries.isEmpty()) {
+                        target.scheduled = false
+                        return
+                    }
+                    ArrayList(target.entries).also { target.entries.clear() }
+                }
+                if (!persistBatch(target, batch)) {
+                    synchronized(target.stateLock) {
+                        target.scheduled = false
+                    }
+                    return
+                }
+            } finally {
+                target.flushMutex.unlock()
             }
         }
     }
 
-    private fun readAllUnlocked(): List<AuditEntry> {
-        if (!file.isFile) return emptyList()
+    private fun persistBatch(target: PendingQueue, batch: List<PendingEntry>): Boolean {
+        if (batch.isEmpty()) return true
+        val effectiveCapacity = batch.minOf { it.capacity }
+        val persisted = try {
+            withFileLock(target.file, createDir = true) {
+                val existing = readAllUnlocked(target.file)
+                val updated = ArrayList<AuditEntry>(existing.size + batch.size)
+                updated.addAll(existing)
+                for (pending in batch) {
+                    updated.add(pending.entry)
+                }
+                val trimmed = if (updated.size > effectiveCapacity) {
+                    updated.subList(updated.size - effectiveCapacity, updated.size).toList()
+                } else {
+                    updated
+                }
+                writeUnlocked(target.file, trimmed)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!persisted) {
+            synchronized(target.stateLock) {
+                val merged = ArrayDeque<PendingEntry>(target.entries.size + batch.size)
+                merged.addAll(batch)
+                merged.addAll(target.entries)
+                target.entries.clear()
+                target.entries.addAll(merged)
+            }
+        }
+        return persisted
+    }
+
+    private fun <T> withFileLock(target: File, createDir: Boolean, block: () -> T): T =
+        synchronized(PROCESS_LOCK) {
+            val parent = target.absoluteFile.parentFile
+            if (createDir && parent != null) {
+                ensureDirectory(parent)
+            }
+            if (parent == null || !parent.isDirectory) {
+                return@synchronized block()
+            }
+            val lockFile = File(parent, target.name + LOCK_SUFFIX)
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    block()
+                }
+            }
+        }
+
+    private fun readAllUnlocked(target: File): List<AuditEntry> {
+        if (!target.isFile) return emptyList()
         val raw = try {
-            file.readText(Charsets.UTF_8)
+            target.readText(Charsets.UTF_8)
         } catch (_: IOException) {
             return emptyList()
         }
@@ -137,11 +264,11 @@ class AuditLogStore(
         return entries
     }
 
-    private fun writeUnlocked(entries: List<AuditEntry>) {
-        val parent = file.absoluteFile.parentFile
+    private fun writeUnlocked(target: File, entries: List<AuditEntry>) {
+        val parent = target.absoluteFile.parentFile
             ?: throw IOException("Diretório inválido para o log de auditoria")
         ensureDirectory(parent)
-        val tmp = File(parent, file.name + TMP_SUFFIX)
+        val tmp = File(parent, target.name + TMP_SUFFIX)
         val payload = JSONObject().apply {
             put(KEY_VERSION, FORMAT_VERSION)
             put(
@@ -162,12 +289,25 @@ class AuditLogStore(
                 },
             )
         }.toString().toByteArray(Charsets.UTF_8)
-        writeAtomically(file, tmp, payload)
+        writeAtomically(target, tmp, payload)
+    }
+
+    private data class PendingEntry(
+        val entry: AuditEntry,
+        val capacity: Int,
+    )
+
+    private class PendingQueue(val file: File) {
+        val stateLock = Any()
+        val entries = ArrayDeque<PendingEntry>()
+        var scheduled = false
+        val flushMutex = ReentrantLock()
     }
 
     companion object {
         const val DEFAULT_MAX_ENTRIES = 200
         const val AUDIT_FILE_NAME = "device_control_audit.json"
+        const val DEFAULT_FLUSH_TIMEOUT_MS = 5_000L
 
         private const val LOCK_SUFFIX = ".lock"
         private const val TMP_SUFFIX = ".tmp"
@@ -183,6 +323,32 @@ class AuditLogStore(
 
         /** Serializes read-modify-write across threads within the process. */
         private val PROCESS_LOCK = Any()
+
+        /** Shared per-file pending queues so independent stores in one process coalesce writes. */
+        private val PENDING_QUEUES = ConcurrentHashMap<String, PendingQueue>()
+
+        /** Single daemon writer thread; append only schedules coalesced flushes here. */
+        private val WRITER_EXECUTOR: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "AuditLogStore-writer").apply { isDaemon = true }
+        }
+
+        init {
+            // Warm the daemon thread so the first append never pays thread creation cost.
+            WRITER_EXECUTOR.execute {}
+        }
+
+        private fun pendingQueueFor(target: File): PendingQueue {
+            val key = try {
+                target.canonicalPath
+            } catch (_: IOException) {
+                target.absolutePath
+            } catch (_: SecurityException) {
+                target.absolutePath
+            }
+            return PENDING_QUEUES.computeIfAbsent(key) { canonical ->
+                PendingQueue(File(canonical))
+            }
+        }
     }
 }
 

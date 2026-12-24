@@ -9,7 +9,10 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.time.Instant
 
 /** App-level preferences persisted outside SharedPreferences so they can be shared across processes. */
 data class AppPrefsSnapshot(
@@ -34,7 +37,34 @@ data class AppPrefsSnapshot(
 class AppPrefs(private val dir: File) {
     constructor(context: Context) : this((context.applicationContext ?: context).filesDir)
 
-    fun read(): AppPrefsSnapshot = withLock(createDir = false) { readUnlocked() }
+    @Volatile
+    private var cachedSnapshot: CachedSnapshot? = null
+
+    fun read(): AppPrefsSnapshot {
+        val target = prefsFile()
+        val stat = readFileStat(target)
+        if (stat == null) {
+            invalidateCache()
+            return AppPrefsSnapshot()
+        }
+        val cached = cachedSnapshot
+        if (cached != null && cached.stat == stat) {
+            return cached.snapshot
+        }
+        val (snapshot, valid) = withLock(createDir = false) {
+            readUnlockedWithValidity()
+        }
+        if (valid) {
+            cachedSnapshot = CachedSnapshot(stat, snapshot)
+        } else {
+            cachedSnapshot = null
+        }
+        return snapshot
+    }
+
+    fun invalidateCache() {
+        cachedSnapshot = null
+    }
 
     fun isAutoStartOnBoot(): Boolean = read().autoStartOnBoot
 
@@ -80,8 +110,9 @@ class AppPrefs(private val dir: File) {
 
     fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot =
         withLock(createDir = true) {
-            val next = transform(readUnlocked())
+            val next = transform(readUnlockedWithValidity().first)
             writeUnlocked(next)
+            refreshCacheAfterWrite(next)
             next
         }
 
@@ -107,18 +138,43 @@ class AppPrefs(private val dir: File) {
         }
     }
 
-    private fun readUnlocked(): AppPrefsSnapshot {
-        val file = File(dir, PREFS_FILE_NAME)
-        if (!file.isFile) return AppPrefsSnapshot()
+    private fun prefsFile(): File = File(dir, PREFS_FILE_NAME)
+
+    private fun readFileStat(target: File): FileStat? {
+        if (!target.isFile) return null
+        return try {
+            val attrs = Files.readAttributes(target.toPath(), BasicFileAttributes::class.java)
+            FileStat(
+                fileKey = attrs.fileKey(),
+                size = attrs.size(),
+                modifiedInstant = attrs.lastModifiedTime().toInstant(),
+            )
+        } catch (_: NoSuchFileException) {
+            null
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    private fun refreshCacheAfterWrite(snapshot: AppPrefsSnapshot) {
+        val stat = readFileStat(prefsFile())
+        cachedSnapshot = if (stat != null) CachedSnapshot(stat, snapshot) else null
+    }
+
+    private fun readUnlockedWithValidity(): Pair<AppPrefsSnapshot, Boolean> {
+        val file = prefsFile()
+        if (!file.isFile) return AppPrefsSnapshot() to false
         val raw = try {
             file.readText(Charsets.UTF_8)
         } catch (_: IOException) {
-            return AppPrefsSnapshot()
+            return AppPrefsSnapshot() to false
         }
-        if (raw.isBlank()) return AppPrefsSnapshot()
+        if (raw.isBlank()) return AppPrefsSnapshot() to false
         return try {
             val root = JSONObject(raw)
-            AppPrefsSnapshot(
+            val snapshot = AppPrefsSnapshot(
                 autoStartOnBoot = root.optBoolean(KEY_AUTO_START_ON_BOOT, true),
                 explicitlyStopped = root.optBoolean(KEY_EXPLICITLY_STOPPED, false),
                 deviceControlEnabled = root.optBoolean(KEY_DEVICE_CONTROL_ENABLED, false),
@@ -136,8 +192,9 @@ class AppPrefs(private val dir: File) {
                     true,
                 ),
             )
+            snapshot to true
         } catch (_: Exception) {
-            AppPrefsSnapshot()
+            AppPrefsSnapshot() to false
         }
     }
 
@@ -221,6 +278,17 @@ class AppPrefs(private val dir: File) {
 
         private fun normalizePackages(packages: List<String>): List<String> =
             packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
+
+        private data class FileStat(
+            val fileKey: Any?,
+            val size: Long,
+            val modifiedInstant: Instant,
+        )
+
+        private data class CachedSnapshot(
+            val stat: FileStat,
+            val snapshot: AppPrefsSnapshot,
+        )
 
         /** Serializes read-modify-write across threads within the process. */
         private val PROCESS_LOCK = Any()

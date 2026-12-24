@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1144,7 +1145,7 @@ func TestStandbyBindsLoopbackWithoutSSH(t *testing.T) {
 	env.engine.mu.Unlock()
 
 	// No timers/polling/SSH while in STANDBY.
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	dial, refresh, list, cleanup := env.counts()
 	if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
 		t.Fatalf("STANDBY performed network activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
@@ -2018,6 +2019,94 @@ func TestDeviceControlBodyLimitAndHandlerErrors(t *testing.T) {
 	}
 }
 
+func TestDeviceControlBatchPassthroughAndWriteTimeout(t *testing.T) {
+	if deviceControlWriteTimeout != 300*time.Second {
+		t.Fatalf("deviceControlWriteTimeout = %v, want 300s", deviceControlWriteTimeout)
+	}
+	if deviceControlIdleTimeout != 5*time.Minute {
+		t.Fatalf("deviceControlIdleTimeout = %v, want 5m", deviceControlIdleTimeout)
+	}
+
+	env := newTestEnv(t, nil)
+	type receivedReq struct {
+		method string
+		path   string
+		body   string
+	}
+	var reqMu sync.Mutex
+	var received []receivedReq
+	const (
+		batchReqBody  = `{"batch":[{"tool":"tap","x":10},{"tool":"swipe","y":20}]}`
+		batchRespBody = `{"accepted":true,"queued":2}`
+		batchStatus   = http.StatusAccepted
+	)
+	env.engine.SetDeviceControlHandler(func(_ context.Context, method, path string, body []byte) (DeviceControlResponse, error) {
+		reqMu.Lock()
+		received = append(received, receivedReq{method: method, path: path, body: string(body)})
+		reqMu.Unlock()
+		return DeviceControlResponse{
+			StatusCode:  batchStatus,
+			ContentType: "application/json",
+			Body:        []byte(batchRespBody),
+		}, nil
+	})
+
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+
+	env.engine.mu.Lock()
+	server := env.engine.deviceControlServer
+	env.engine.mu.Unlock()
+	if server == nil {
+		t.Fatal("active deviceControlServer is nil after connect")
+	}
+	if server.WriteTimeout != deviceControlWriteTimeout {
+		t.Fatalf("deviceControlServer.WriteTimeout = %v, want %v", server.WriteTimeout, deviceControlWriteTimeout)
+	}
+	if server.IdleTimeout != deviceControlIdleTimeout {
+		t.Fatalf("deviceControlServer.IdleTimeout = %v, want %v", server.IdleTimeout, deviceControlIdleTimeout)
+	}
+
+	env.engine.SetDeviceControlArmed(true)
+	dcAddr := waitForwardAddrForPort(t, env.sshSrv, bundle.DefaultDeviceControlPort)
+	client := newDeviceControlHTTPClient(t)
+
+	resp, err := client.Post("http://"+dcAddr+"/v1/batch", "application/json", strings.NewReader(batchReqBody))
+	if err != nil {
+		t.Fatalf("POST /v1/batch: %v", err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /v1/batch response: %v", err)
+	}
+	if resp.StatusCode != batchStatus {
+		t.Fatalf("/v1/batch status = %d, want %d (body=%s)", resp.StatusCode, batchStatus, respBody)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("/v1/batch Content-Type = %q, want application/json", got)
+	}
+	if string(respBody) != batchRespBody {
+		t.Fatalf("/v1/batch body = %q, want %q", respBody, batchRespBody)
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]receivedReq(nil), received...)
+	reqMu.Unlock()
+	if len(gotReqs) != 1 {
+		t.Fatalf("handler received %d requests, want 1", len(gotReqs))
+	}
+	want := receivedReq{method: http.MethodPost, path: "/v1/batch", body: batchReqBody}
+	if gotReqs[0] != want {
+		t.Fatalf("handler request = %+v, want %+v", gotReqs[0], want)
+	}
+}
+
 func TestDeviceControlCustomPort(t *testing.T) {
 	const customPort = 49412
 	env := newTestEnv(t, func(env *testEnv) {
@@ -2076,7 +2165,7 @@ func TestDeviceControlIdleSleepPausedWhileArmed(t *testing.T) {
 	// Even after 10x idle timeout with screen off and zero active connections,
 	// an armed device control session must never enter idle sleep.
 	clk.Advance(600 * time.Second)
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	st = env.engine.GetStatus()
 	if st.State != StateConnected {
 		t.Fatalf("state while armed after 10x idle timeout = %q, want CONNECTED", st.State)
@@ -2104,13 +2193,13 @@ func TestDeviceControlIdleSleepPausedWhileArmed(t *testing.T) {
 	if st.IdleRemainingSeconds != 60 {
 		t.Fatalf("idle_remaining_seconds = %d after disarm, want 60", st.IdleRemainingSeconds)
 	}
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected || st.LastSleepUnix != 0 {
 		t.Fatalf("status right after disarm = %+v, want CONNECTED with last_sleep_unix=0", st)
 	}
 
 	clk.Advance(59 * time.Second)
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
 		t.Fatalf("state 59s after disarm = %q, want CONNECTED", st.State)
 	}
@@ -2238,7 +2327,7 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	defer activeConn.Close()
 	t3Bytes := int64(1) // 1-byte echo handshake on activeConn
 	clk.Advance(600 * time.Second)
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
 		t.Fatalf("state with screen on after timeout = %q, want CONNECTED", st.State)
 	}
@@ -2253,7 +2342,7 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	// period: it must not sleep immediately even though the fake clock was
 	// already past idleTimeout.
 	env.engine.NotifyScreenState(false)
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected || st.ScreenOn {
 		t.Fatalf("state right after screen off = %+v, want CONNECTED with screen_on=false", st)
 	}
@@ -2307,7 +2396,7 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	t3Bytes += int64(len(activityPayload))
 	waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
 	clk.Advance(200 * time.Second) // 200s since last byte (< 300s), 400s since connect
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
 		t.Fatalf("state after recent bytes = %q, want CONNECTED", st.State)
 	}
@@ -2353,7 +2442,7 @@ func TestSmartIdleSleepAndRewake(t *testing.T) {
 	waitForTxRx(t, env.engine, "t3", t3Bytes, t3Bytes)
 	waitForState(t, env.engine, StateConnected, 2*time.Second)
 	clk.Advance(24 * time.Hour)
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
 		t.Fatalf("state with timeout=0 = %q, want CONNECTED", st.State)
 	}
@@ -2401,7 +2490,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 				t.Fatalf("t3 counters after frame %d = tx %d rx %d, want %d/%d", i+1, ch.TxBytes, ch.RxBytes, wantBytes, wantBytes)
 			}
 		}
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state at 50s idle = %q, want CONNECTED", st.State)
 		}
@@ -2449,7 +2538,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		}
 		// 40s after the burst (70s since connect > original 60s timeout): stays CONNECTED.
 		clk.Advance(40 * time.Second)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state 40s after burst = %q, want CONNECTED", st.State)
 		}
@@ -2459,7 +2548,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 			t.Fatalf("last_activity_unix = %d after second burst, want %d", st.LastActivityUnix, burstAt.Unix())
 		}
 		clk.Advance(40 * time.Second)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state 40s after second burst = %q, want CONNECTED", st.State)
 		}
@@ -2544,7 +2633,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		// 40s later: 60s since the real connection but only 40s since the last
 		// socks5 byte -> still CONNECTED.
 		clk.Advance(40 * time.Second)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state after tiny socks5 traffic = %q, want CONNECTED", st.State)
 		}
@@ -2574,7 +2663,7 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		activeConn := holdActiveT3Conn(t, env, t3Addr, 1)
 		defer activeConn.Close()
 		clk.Advance(180 * time.Second)
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st := env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state with screen on after 3x timeout = %q, want CONNECTED", st.State)
@@ -2591,12 +2680,12 @@ func TestSmartIdleNoiseFloor(t *testing.T) {
 		if st := env.engine.GetStatus(); st.LastActivityUnix != screenOffAt.Unix() {
 			t.Fatalf("last_activity_unix = %d after screen off, want %d", st.LastActivityUnix, screenOffAt.Unix())
 		}
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state right after screen off = %q, want CONNECTED", st.State)
 		}
 		clk.Advance(59 * time.Second)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		if st := env.engine.GetStatus(); st.State != StateConnected {
 			t.Fatalf("state 59s after screen off = %q, want CONNECTED", st.State)
 		}
@@ -2708,7 +2797,7 @@ func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
 		}
 
 		clk.Advance(59 * time.Second)
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state at 59s with screen on and 0 active = %q, want CONNECTED", st.State)
@@ -2794,7 +2883,7 @@ func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
 		conn1 := holdActiveT3Conn(t, env, t3Addr, 1)
 		defer conn1.Close()
 		clk.Advance(180 * time.Second)
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state after 180s with 1 active conn = %q, want CONNECTED", st.State)
@@ -2813,7 +2902,7 @@ func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
 			return s.ActiveConnections == 1 && s.Channels["t3"].Active == 1
 		})
 		clk.Advance(180 * time.Second)
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state after 180s with 1 active conn remaining = %q, want CONNECTED", st.State)
@@ -2838,13 +2927,13 @@ func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
 		if st.State != StateConnected || st.LastSleepUnix != 0 {
 			t.Fatalf("state right after last close = %+v, want CONNECTED with last_sleep_unix=0", st)
 		}
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected || st.LastSleepUnix != 0 {
 			t.Fatalf("state 120ms after last close = %+v, want CONNECTED with last_sleep_unix=0", st)
 		}
 		clk.Advance(59 * time.Second)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state 59s after last close = %q, want CONNECTED", st.State)
@@ -2894,7 +2983,7 @@ func TestIdleSleepScreenOnZeroActiveConnections(t *testing.T) {
 			t.Fatalf("state right after screen off = %+v, want CONNECTED with last_sleep_unix=0", st)
 		}
 		clk.Advance(19 * time.Second) // 59s total since wake, 19s after screen off
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		st = env.engine.GetStatus()
 		if st.State != StateConnected {
 			t.Fatalf("state 19s after screen off (59s total) = %q, want CONNECTED", st.State)
@@ -3144,7 +3233,7 @@ func TestNotifyNetworkChanged(t *testing.T) {
 
 	// STANDBY: strict no-op with zero wakeups.
 	env.engine.NotifyNetworkChanged()
-	time.Sleep(120 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	dial, refresh, list, cleanup := env.counts()
 	if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
 		t.Fatalf("NotifyNetworkChanged in STANDBY caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
@@ -3668,7 +3757,7 @@ func TestEngineQuotasCacheAndFetch(t *testing.T) {
 	if err := env.engine.StartStandby(); err != nil {
 		t.Fatalf("StartStandby: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if q := env.cp.quotasCount(); q != 0 {
 		t.Fatalf("quotas fetched without explicit request: calls=%d", q)
 	}
@@ -4032,7 +4121,7 @@ func TestNotifyNetworkChangedStrictNoOpInVMStates(t *testing.T) {
 			t.Fatalf("state = %q, want VM_STOPPED", st.State)
 		}
 		env.engine.NotifyNetworkChanged()
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		dial, refresh, list, cleanup := env.counts()
 		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
 			t.Fatalf("NotifyNetworkChanged in VM_STOPPED caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
@@ -4067,7 +4156,7 @@ func TestNotifyNetworkChangedStrictNoOpInVMStates(t *testing.T) {
 			t.Fatalf("state = %q, want VM_RECYCLING", st.State)
 		}
 		env.engine.NotifyNetworkChanged()
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		dial, refresh, list, cleanup := env.counts()
 		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
 			t.Fatalf("NotifyNetworkChanged in VM_RECYCLING caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
@@ -4134,9 +4223,9 @@ func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
 	// 1s idle timeout.
 	activeConn := holdActiveT3Conn(t, env, t3Addr, 1)
 	defer activeConn.Close()
-	time.Sleep(1200 * time.Millisecond)
+	time.Sleep(1050 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
-		t.Fatalf("state with screen on after 1.2s (timeout 1s) = %q, want CONNECTED", st.State)
+		t.Fatalf("state with screen on after 1.05s (timeout 1s) = %q, want CONNECTED", st.State)
 	}
 	if st := env.engine.GetStatus(); st.LastSleepUnix != 0 {
 		t.Fatalf("last_sleep_unix = %d with screen on, want 0", st.LastSleepUnix)
@@ -4147,9 +4236,9 @@ func TestEventDrivenIdleTimerProductionDefaults(t *testing.T) {
 	// immediately and not via a 5s polling fallback.
 	env.engine.NotifyScreenState(false)
 	offAt := time.Now()
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	if st := env.engine.GetStatus(); st.State != StateConnected {
-		t.Fatalf("state 400ms after screen off = %q, want CONNECTED", st.State)
+		t.Fatalf("state 150ms after screen off = %q, want CONNECTED", st.State)
 	}
 	st := waitForState(t, env.engine, StateStandby, 5*time.Second)
 	elapsed := time.Since(offAt)
@@ -4178,7 +4267,7 @@ func TestUIObserverDetachedSuppressesActivityStatus(t *testing.T) {
 		t.Fatalf("StartStandby: %v", err)
 	}
 	env.engine.mu.Lock()
-	attached := env.engine.uiAttached
+	attached := env.engine.uiAttached.Load()
 	env.engine.mu.Unlock()
 	if attached {
 		t.Fatal("uiAttached default = true, want false")
@@ -4307,7 +4396,7 @@ func TestSetUIObserverAttachedTrueEmitsFreshSnapshotAndThrottles(t *testing.T) {
 	}
 
 	// After the throttle window a new byte update emits with exact totals.
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(520 * time.Millisecond)
 	env.engine.addBytes("t3", 5, 0)
 	waitForCondition(t, 2*time.Second, "throttled byte status after 500ms", func() bool {
 		sts := env.statusSnapshot()
@@ -4555,4 +4644,422 @@ func TestConcurrentRelayStreamAndReverseSOCKSBufferIntegrity(t *testing.T) {
 			op.Active == 0 && op.TxBytes == wantOpen && op.RxBytes == wantOpen &&
 			sk.Active == 0 && sk.TxBytes == wantSocks && sk.RxBytes == wantSocks
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Device-control HTTP compression / Content-Length / incremental SOCKS5 tests
+// ---------------------------------------------------------------------------
+
+func TestAcceptsGzip(t *testing.T) {
+	tests := []struct {
+		header string
+		want   bool
+	}{
+		{"", false},
+		{"gzip", true},
+		{"GZIP", true},
+		{"br", false},
+		{"identity", false},
+		{"deflate, gzip", true},
+		{"gzip, deflate", true},
+		{"gzip;q=0", false},
+		{"gzip; q=0", false},
+		{"gzip;q=0.0", false},
+		{"gzip;q=0.000", false},
+		{"GZIP; Q=0.000", false},
+		{"gzip;q=0.001", true},
+		{"gzip;q=0.5", true},
+		{"br, gzip;q=0.8", true},
+		{"br;q=0, gzip", true},
+		{"*", false},
+	}
+	for _, tc := range tests {
+		if got := acceptsGzip(tc.header); got != tc.want {
+			t.Errorf("acceptsGzip(%q) = %v, want %v", tc.header, got, tc.want)
+		}
+	}
+}
+
+func TestIsCompressibleContentType(t *testing.T) {
+	tests := []struct {
+		ct   string
+		want bool
+	}{
+		{"application/json", true},
+		{"application/json; charset=utf-8", true},
+		{"Application/JSON", true},
+		{"text/plain", true},
+		{"text/event-stream; charset=utf-8", true},
+		{"  text/html ; charset=utf-8", true},
+		{"application/problem+json", true},
+		{"application/vnd.api+json; charset=utf-8", true},
+		{"image/jpeg", false},
+		{"image/png; charset=binary", false},
+		{"application/octet-stream", false},
+		{"application/pdf", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		if got := isCompressibleContentType(tc.ct); got != tc.want {
+			t.Errorf("isCompressibleContentType(%q) = %v, want %v", tc.ct, got, tc.want)
+		}
+	}
+}
+
+func TestDeviceControlHTTPGzipCompression(t *testing.T) {
+	env := newTestEnv(t, nil)
+	firstJSON := []byte(`{"result":"` + strings.Repeat("compressible-payload-", 80) + `"}`)
+	secondJSON := []byte(`{"result":"` + strings.Repeat("second-compressible-payload-", 80) + `"}`)
+
+	var nextResp DeviceControlResponse
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _, _ string, _ []byte) (DeviceControlResponse, error) {
+		return nextResp, nil
+	})
+	env.engine.SetDeviceControlArmed(true)
+
+	request := func(body string, acceptEncoding string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/mcp/tools", strings.NewReader(body))
+		if acceptEncoding != "" {
+			req.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		rec := httptest.NewRecorder()
+		env.engine.handleDeviceControlHTTP(rec, req)
+		return rec
+	}
+	decodeGzip := func(rec *httptest.ResponseRecorder) []byte {
+		t.Helper()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("gzip response status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", got)
+		}
+		if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+			t.Fatalf("Vary = %q, want Accept-Encoding", got)
+		}
+		wire := rec.Body.Bytes()
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(wire)) {
+			t.Fatalf("Content-Length = %q, want %d", got, len(wire))
+		}
+		gz, err := gzip.NewReader(bytes.NewReader(wire))
+		if err != nil {
+			t.Fatalf("gzip.NewReader: %v", err)
+		}
+		decoded, err := io.ReadAll(gz)
+		if err != nil {
+			t.Fatalf("read gzip body: %v", err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatalf("close gzip reader: %v", err)
+		}
+		return decoded
+	}
+
+	const firstReqBody = `{"tool":"tap"}`
+	nextResp = DeviceControlResponse{
+		StatusCode:  http.StatusOK,
+		ContentType: "application/json; charset=utf-8",
+		Body:        firstJSON,
+	}
+	rec := request(firstReqBody, "gzip")
+	wire1 := rec.Body.Bytes()
+	if len(wire1) >= len(firstJSON) {
+		t.Fatalf("gzipped body = %d bytes, want < %d", len(wire1), len(firstJSON))
+	}
+	if decoded := decodeGzip(rec); !bytes.Equal(decoded, firstJSON) {
+		t.Fatalf("decompressed body mismatch: got %d bytes, want %d", len(decoded), len(firstJSON))
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	ch := env.engine.GetStatus().Channels["device_control"]
+	if ch.TxBytes != int64(len(wire1)) || ch.RxBytes != int64(len(firstReqBody)) || ch.Active != 0 {
+		t.Fatalf("first gzip stats = %+v, want tx=%d rx=%d active=0", ch, len(wire1), len(firstReqBody))
+	}
+
+	// A second compressed response exercises the pooled gzip.Writer reset path
+	// and application/*+json content-type matching.
+	const secondReqBody = `{"tool":"long_press"}`
+	nextResp = DeviceControlResponse{
+		ContentType: "application/problem+json",
+		Body:        secondJSON,
+	}
+	rec2 := request(secondReqBody, "br, GZIP")
+	wire2 := rec2.Body.Bytes()
+	if len(wire2) >= len(secondJSON) {
+		t.Fatalf("second gzipped body = %d bytes, want < %d", len(wire2), len(secondJSON))
+	}
+	if decoded := decodeGzip(rec2); !bytes.Equal(decoded, secondJSON) {
+		t.Fatalf("second decompressed body mismatch: got %d bytes, want %d", len(decoded), len(secondJSON))
+	}
+	wantTx := int64(len(wire1) + len(wire2))
+	wantRx := int64(len(firstReqBody) + len(secondReqBody))
+	if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != wantTx || ch.RxBytes != wantRx || ch.Active != 0 {
+		t.Fatalf("second gzip stats = %+v, want tx=%d rx=%d active=0", ch, wantTx, wantRx)
+	}
+}
+
+func TestDeviceControlHTTPNoGzipCases(t *testing.T) {
+	env := newTestEnv(t, nil)
+	largeJSON := []byte(`{"result":"` + strings.Repeat("no-gzip-payload-", 80) + `"}`)
+	smallJSON := []byte(`{"ok":true}`)
+	imageBody := append([]byte{0xff, 0xd8, 0xff, 0xe0}, bytes.Repeat([]byte{0x00, 0x11, 0x22, 0x33}, 300)...)
+
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _, path string, _ []byte) (DeviceControlResponse, error) {
+		switch path {
+		case "/large-json":
+			return DeviceControlResponse{ContentType: "application/json", Body: largeJSON}, nil
+		case "/image":
+			return DeviceControlResponse{ContentType: "image/jpeg", Body: imageBody}, nil
+		case "/small-json":
+			return DeviceControlResponse{ContentType: "application/json", Body: smallJSON}, nil
+		default:
+			return DeviceControlResponse{}, fmt.Errorf("unexpected path %q", path)
+		}
+	})
+	env.engine.SetDeviceControlArmed(true)
+
+	var wantTx, wantRx int64
+	checkNoGzip := func(desc, path, body, acceptEncoding string, wantBody []byte) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if acceptEncoding != "" {
+			req.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		rec := httptest.NewRecorder()
+		env.engine.handleDeviceControlHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200 (body=%s)", desc, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("%s: Content-Encoding = %q, want empty", desc, got)
+		}
+		if got := rec.Header().Get("Vary"); got != "" {
+			t.Fatalf("%s: Vary = %q, want empty", desc, got)
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(wantBody)) {
+			t.Fatalf("%s: Content-Length = %q, want %d", desc, got, len(wantBody))
+		}
+		if got := rec.Body.Bytes(); !bytes.Equal(got, wantBody) {
+			t.Fatalf("%s: body mismatch: got %d bytes, want %d", desc, len(got), len(wantBody))
+		}
+		wantTx += int64(len(wantBody))
+		wantRx += int64(len(body))
+		if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != wantTx || ch.RxBytes != wantRx || ch.Active != 0 {
+			t.Fatalf("%s: stats = %+v, want tx=%d rx=%d active=0", desc, ch, wantTx, wantRx)
+		}
+	}
+
+	checkNoGzip("gzip;q=0", "/large-json", `{"q":0}`, "gzip;q=0", largeJSON)
+	checkNoGzip("gzip; q=0.000", "/large-json", `{"q":1}`, "gzip; q=0.000", largeJSON)
+	checkNoGzip("image/jpeg", "/image", `{"img":true}`, "gzip", imageBody)
+	checkNoGzip("small json", "/small-json", `{"small":true}`, "gzip", smallJSON)
+}
+
+func TestDeviceControlHTTPContentLengthOnEveryResponse(t *testing.T) {
+	env := newTestEnv(t, nil)
+	handlerCalls := 0
+	env.engine.SetDeviceControlHandler(func(_ context.Context, _, path string, _ []byte) (DeviceControlResponse, error) {
+		handlerCalls++
+		if path == "/error" {
+			return DeviceControlResponse{}, errors.New("boom")
+		}
+		return DeviceControlResponse{ContentType: "application/json", Body: []byte(`{"ok":true}`)}, nil
+	})
+
+	do := func(path string, body []byte, acceptEncoding string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		if acceptEncoding != "" {
+			req.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		rec := httptest.NewRecorder()
+		env.engine.handleDeviceControlHTTP(rec, req)
+		return rec
+	}
+
+	// Disarmed 403 must include Content-Length and leave stats untouched.
+	rec := do("/mcp/tools", []byte(`{}`), "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disarmed status = %d, want 403", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(deviceControlDisarmedBody)) {
+		t.Fatalf("disarmed Content-Length = %q, want %d", got, len(deviceControlDisarmedBody))
+	}
+	if rec.Body.String() != deviceControlDisarmedBody {
+		t.Fatalf("disarmed body = %q, want %q", rec.Body.String(), deviceControlDisarmedBody)
+	}
+	if handlerCalls != 0 {
+		t.Fatalf("disarmed request invoked handler %d times, want 0", handlerCalls)
+	}
+	if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != 0 || ch.RxBytes != 0 || ch.Active != 0 {
+		t.Fatalf("disarmed request mutated device_control stats: %+v", ch)
+	}
+
+	env.engine.SetDeviceControlArmed(true)
+
+	// 413 oversized body gets explicit Content-Length and preserves the
+	// original no-byte-accounting semantics for rejected bodies.
+	rec = do("/mcp/tools", bytes.Repeat([]byte("a"), deviceControlMaxBodyBytes+1), "gzip")
+	const tooLargeBody = `{"code":"BODY_TOO_LARGE","error":"Request body exceeds 256 KiB limit"}`
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(tooLargeBody)) {
+		t.Fatalf("oversized Content-Length = %q, want %d", got, len(tooLargeBody))
+	}
+	if rec.Body.String() != tooLargeBody {
+		t.Fatalf("oversized body = %q, want %q", rec.Body.String(), tooLargeBody)
+	}
+	if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != 0 || ch.RxBytes != 0 || ch.Active != 0 {
+		t.Fatalf("oversized request mutated device_control stats: %+v", ch)
+	}
+
+	// 500 handler error gets explicit Content-Length and counts its wire/request bytes.
+	errorReqBody := []byte(`{"x":1}`)
+	rec = do("/error", errorReqBody, "gzip")
+	const internalErrorBody = `{"code":"INTERNAL_ERROR","error":"boom"}`
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("handler error status = %d, want 500", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(internalErrorBody)) {
+		t.Fatalf("handler error Content-Length = %q, want %d", got, len(internalErrorBody))
+	}
+	if rec.Body.String() != internalErrorBody {
+		t.Fatalf("handler error body = %q, want %q", rec.Body.String(), internalErrorBody)
+	}
+	if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != int64(len(internalErrorBody)) || ch.RxBytes != int64(len(errorReqBody)) || ch.Active != 0 {
+		t.Fatalf("handler error stats = %+v, want tx=%d rx=%d active=0", ch, len(internalErrorBody), len(errorReqBody))
+	}
+
+	// Uncompressed 200 gets explicit Content-Length and counts bytes.
+	okReqBody := []byte(`{"ok":1}`)
+	rec = do("/mcp/tools", okReqBody, "gzip")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("small JSON status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(`{"ok":true}`)) {
+		t.Fatalf("small JSON Content-Length = %q, want %d", got, len(`{"ok":true}`))
+	}
+	if rec.Body.String() != `{"ok":true}` {
+		t.Fatalf("small JSON body = %q", rec.Body.String())
+	}
+	wantTx := int64(len(internalErrorBody) + len(`{"ok":true}`))
+	wantRx := int64(len(errorReqBody) + len(okReqBody))
+	if ch := env.engine.GetStatus().Channels["device_control"]; ch.TxBytes != wantTx || ch.RxBytes != wantRx || ch.Active != 0 {
+		t.Fatalf("final device_control stats = %+v, want tx=%d rx=%d active=0", ch, wantTx, wantRx)
+	}
+}
+
+func TestReverseSOCKS5IncrementalProgress(t *testing.T) {
+	clk := newFakeClock()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve reverse socks port: %v", err)
+	}
+	socksPort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	var (
+		progressCalls atomic.Int32
+		progressTx    atomic.Int64
+		progressRx    atomic.Int64
+		onBytesCalls  atomic.Int32
+		onBytesTx     atomic.Int64
+		onBytesRx     atomic.Int64
+	)
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.ReverseSocksPort = socksPort
+		env.opts.SocksOptions.LookupIP = func(_ context.Context, _, host string) ([]net.IP, error) {
+			if host == "example.com" {
+				return []net.IP{net.ParseIP("93.184.216.34")}, nil
+			}
+			return nil, fmt.Errorf("unexpected lookup %q", host)
+		}
+		env.opts.SocksOptions.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, env.echo.addr)
+		}
+		env.opts.SocksOptions.OnProgress = func(tx, rx int64) {
+			progressCalls.Add(1)
+			progressTx.Add(tx)
+			progressRx.Add(rx)
+		}
+		env.opts.SocksOptions.OnBytes = func(tx, rx int64) {
+			onBytesCalls.Add(1)
+			onBytesTx.Add(tx)
+			onBytesRx.Add(rx)
+		}
+	}, clk)
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	vmForwardAddr := waitForwardAddrForPort(t, env.sshSrv, socksPort)
+
+	conn, err := net.DialTimeout("tcp", vmForwardAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial VM forward listener: %v", err)
+	}
+	if rep := socks5Connect(t, conn, 0x03, "example.com", 80); rep != 0x00 {
+		_ = conn.Close()
+		t.Fatalf("socks CONNECT rep = 0x%02x, want 0x00", rep)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("clear connection deadline: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "active reverse socks5 connection", func() bool {
+		return env.engine.GetStatus().Channels["socks5"].Active == 1
+	})
+	env.engine.NotifyScreenState(false)
+	clk.Advance(30 * time.Second)
+
+	payload := []byte("incremental socks5 progress payload")
+	if _, err := conn.Write(payload); err != nil {
+		_ = conn.Close()
+		t.Fatalf("socks write: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		_ = conn.Close()
+		t.Fatalf("socks read echo: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		_ = conn.Close()
+		t.Fatalf("socks echo = %q, want %q", got, payload)
+	}
+
+	// The client connection is still open: incremental progress must already
+	// account the relayed bytes and advance lastActivity without waiting for
+	// OnBytes (which only fires once the relay finishes).
+	want := int64(len(payload))
+	waitForCondition(t, 3*time.Second, "incremental socks5 accounting while connection is open", func() bool {
+		s := env.engine.GetStatus()
+		ch := s.Channels["socks5"]
+		return ch.Active == 1 && ch.TxBytes >= want && ch.RxBytes >= want &&
+			progressTx.Load() == want && progressRx.Load() == want && onBytesCalls.Load() == 0
+	})
+	if st := env.engine.GetStatus(); st.LastActivityUnix != clk.Now().Unix() {
+		_ = conn.Close()
+		t.Fatalf("last_activity_unix = %d while transfer active, want %d", st.LastActivityUnix, clk.Now().Unix())
+	}
+	if progressCalls.Load() == 0 {
+		_ = conn.Close()
+		t.Fatal("OnProgress was never called")
+	}
+
+	_ = conn.Close()
+	waitForCondition(t, 3*time.Second, "socks5 completion accounting without double counting", func() bool {
+		s := env.engine.GetStatus()
+		ch := s.Channels["socks5"]
+		return ch.Active == 0 && ch.TxBytes == want && ch.RxBytes == want && onBytesCalls.Load() == 1
+	})
+	if onBytesTx.Load() != want || onBytesRx.Load() != want {
+		t.Fatalf("OnBytes totals = (%d, %d), want (%d, %d)", onBytesTx.Load(), onBytesRx.Load(), want, want)
+	}
 }

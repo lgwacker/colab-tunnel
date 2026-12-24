@@ -89,6 +89,7 @@ android {
             isIncludeAndroidResources = true
             isReturnDefaultValues = true
             all {
+                it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
                 it.systemProperty(
                     "visualSnapshotDir",
                     System.getProperty("visualSnapshotDir")

@@ -227,8 +227,9 @@ Somente `core/mobile` é compilado pelo `gomobile bind`:
 
 ```bash
 gomobile bind -javapkg=dev.lgwacker.colabtunnel \
-  -target=android/arm64,android/arm \
+  -target=android/arm64 \
   -androidapi 29 \
+  -ldflags="-s -w" \
   -o android/app/libs/colabtunnel.aar \
   ./mobile
 ```

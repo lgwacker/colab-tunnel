@@ -1260,6 +1260,17 @@ func sendJupyterFrame(t *testing.T, ws *websocket.Conn, parentMsgID, msgType str
 	}
 }
 
+// holdWebSocketOpen blocks a test WebSocket server handler until the client
+// closes the connection, keeping the socket open after a terminal frame while
+// letting the handler return promptly instead of sleeping a fixed duration.
+func holdWebSocketOpen(ws *websocket.Conn) {
+	for {
+		if _, _, err := ws.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
 func decodeExecuteRequest(t *testing.T, data []byte) (jupyterMessage, jupyterExecuteContent) {
 	t.Helper()
 	var msg jupyterMessage
@@ -1333,7 +1344,7 @@ func TestCleanupStaleSSHDExistingKernel(t *testing.T) {
 			sendJupyterFrame(t, ws, "other-msg-id", "stream", map[string]any{"name": "stdout", "text": "wrong-parent\n"})
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "status", map[string]any{"execution_state": "idle"})
 			// Keep the socket open after idle so the client must stop on its own.
-			time.Sleep(50 * time.Millisecond)
+			holdWebSocketOpen(ws)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1471,7 +1482,7 @@ func TestCleanupStaleSSHDCreatesKernelWhenNone(t *testing.T) {
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "stream", map[string]any{"name": "stdout", "text": "killed=42\n"})
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "execute_reply", map[string]any{"status": "ok", "execution_count": 1})
 			// Keep the socket open after execute_reply so the client must stop on it.
-			time.Sleep(50 * time.Millisecond)
+			holdWebSocketOpen(ws)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1561,7 +1572,7 @@ func TestCleanupStaleSSHDWithProvidedKernelID(t *testing.T) {
 		}
 		executeContentCh <- content
 		sendJupyterFrame(t, ws, msg.Header.MsgID, "execute_reply", map[string]any{"status": "ok", "execution_count": 1})
-		time.Sleep(50 * time.Millisecond)
+		holdWebSocketOpen(ws)
 	}))
 	defer server.Close()
 
@@ -1672,7 +1683,7 @@ func TestCleanupStaleSSHDFallsBackWhenProvidedKernelNotFound(t *testing.T) {
 					executeMsgCh <- msg
 					sendJupyterFrame(t, ws, msg.Header.MsgID, "stream", map[string]any{"name": "stdout", "text": "killed=9\n"})
 					sendJupyterFrame(t, ws, msg.Header.MsgID, "status", map[string]any{"execution_state": "idle"})
-					time.Sleep(50 * time.Millisecond)
+					holdWebSocketOpen(ws)
 				default:
 					http.NotFound(w, r)
 				}
@@ -1829,7 +1840,7 @@ func TestCleanupStaleSSHDErrorBeforeIdleReturnsError(t *testing.T) {
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "stream", map[string]any{"name": "stdout", "text": "killed=1\n"})
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "error", map[string]any{"ename": "RuntimeError", "evalue": "boom"})
 			sendJupyterFrame(t, ws, msg.Header.MsgID, "status", map[string]any{"execution_state": "idle"})
-			time.Sleep(50 * time.Millisecond)
+			holdWebSocketOpen(ws)
 		default:
 			http.NotFound(w, r)
 		}

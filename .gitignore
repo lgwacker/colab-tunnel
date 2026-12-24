@@ -16,3 +16,7 @@ android/app/libs/*.jar
 core/bin/
 .DS_Store
 *.swp
+
+# Python
+__pycache__/
+*.py[cod]
