@@ -135,7 +135,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/app/libs/colabtunnel.aar
-          key: ${{ runner.os }}-aar-arm64-arm-${{ hashFiles('core/**') }}-v1
+          key: ${{ runner.os }}-aar-arm64-${{ hashFiles('core/**') }}-v2
 
       - name: Ensure Android SDK packages
         if: steps.changes.outputs.should_run == 'true'
@@ -239,8 +239,9 @@ jobs:
           mkdir -p ../android/app/libs
           gomobile bind \
             -javapkg=dev.lgwacker.colabtunnel \
-            -target=android/arm64,android/arm \
+            -target=android/arm64 \
             -androidapi 29 \
+            -ldflags="-s -w" \
             -o ../android/app/libs/colabtunnel.aar \
             ./mobile
 
