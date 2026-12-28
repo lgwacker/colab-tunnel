@@ -609,6 +609,57 @@ func (m *mockControlPlane) quotasCount() int {
 	return m.quotasCalls
 }
 
+// parallelBarrierControlPlane blocks each of the three cold-path R2 reads until
+// all three have entered concurrently. It proves true parallel fetching rather
+// than sequential short-circuiting.
+type parallelBarrierControlPlane struct {
+	*mockControlPlane
+	entered chan string
+	release chan struct{}
+}
+
+func newParallelBarrierControlPlane(base *mockControlPlane) *parallelBarrierControlPlane {
+	return &parallelBarrierControlPlane{
+		mockControlPlane: base,
+		entered:          make(chan string, 3),
+		release:          make(chan struct{}),
+	}
+}
+
+func (p *parallelBarrierControlPlane) gate(ctx context.Context, label string) error {
+	select {
+	case p.entered <- label:
+	default:
+	}
+	select {
+	case <-p.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *parallelBarrierControlPlane) GetControlState(ctx context.Context, sessionName string) (*r2crypt.ControlState, error) {
+	if err := p.gate(ctx, "control"); err != nil {
+		return nil, err
+	}
+	return p.mockControlPlane.GetControlState(ctx, sessionName)
+}
+
+func (p *parallelBarrierControlPlane) GetLease(ctx context.Context, sessionName string) (*r2crypt.LeaseState, error) {
+	if err := p.gate(ctx, "lease"); err != nil {
+		return nil, err
+	}
+	return p.mockControlPlane.GetLease(ctx, sessionName)
+}
+
+func (p *parallelBarrierControlPlane) GetSession(ctx context.Context, sessionName string) (*r2crypt.SessionEntry, map[string]any, error) {
+	if err := p.gate(ctx, "session"); err != nil {
+		return nil, nil, err
+	}
+	return p.mockControlPlane.GetSession(ctx, sessionName)
+}
+
 func defaultTestSession(runtimeURL, token string) (*r2crypt.SessionEntry, map[string]any) {
 	sess := &r2crypt.SessionEntry{
 		Name:         "work",
@@ -669,6 +720,7 @@ type testEnv struct {
 
 	mu             sync.Mutex
 	dialCalls      int
+	dialTimes      []time.Time
 	dialDelay      time.Duration
 	dialFail       func(attempt int) error
 	lastDialSess   *r2crypt.SessionEntry
@@ -778,6 +830,7 @@ func newTestEnv(t *testing.T, tweak func(env *testEnv), clocks ...*fakeClock) *t
 func (env *testEnv) dialTransport(ctx context.Context, sess *r2crypt.SessionEntry, proxyToken string) (sshclient.Transport, error) {
 	env.mu.Lock()
 	env.dialCalls++
+	env.dialTimes = append(env.dialTimes, time.Now())
 	attempt := env.dialCalls
 	delay := env.dialDelay
 	failFn := env.dialFail
@@ -875,6 +928,58 @@ func (env *testEnv) setDialDelay(d time.Duration) {
 	env.mu.Lock()
 	env.dialDelay = d
 	env.mu.Unlock()
+}
+
+func (env *testEnv) setDialFail(fn func(attempt int) error) {
+	env.mu.Lock()
+	env.dialFail = fn
+	env.mu.Unlock()
+}
+
+func (env *testEnv) setRefreshErr(err error) {
+	env.mu.Lock()
+	env.refreshErr = err
+	env.mu.Unlock()
+}
+
+func (env *testEnv) setAssignments(assignments []colab.Assignment, err error) {
+	env.mu.Lock()
+	env.assignments = assignments
+	env.assignmentsErr = err
+	env.mu.Unlock()
+}
+
+func (env *testEnv) dialTimesSnapshot() []time.Time {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	out := make([]time.Time, len(env.dialTimes))
+	copy(out, env.dialTimes)
+	return out
+}
+
+func startConnected(t *testing.T, env *testEnv) {
+	t.Helper()
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow: %v", err)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+}
+
+func isTimeoutError(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func statusSnapshotContains(statuses []Status, want func(Status) bool) bool {
+	for _, st := range statuses {
+		if want(st) {
+			return true
+		}
+	}
+	return false
 }
 
 func (env *testEnv) lastDial() (*r2crypt.SessionEntry, string) {
@@ -1310,9 +1415,9 @@ func TestControlPlaneVMStoppedAndRecycling(t *testing.T) {
 		if dial != 0 || refresh != 0 || list != 0 {
 			t.Fatalf("blocked connect performed network work: dial=%d refresh=%d list=%d", dial, refresh, list)
 		}
-		_, cc, lc := env.cp.counts()
-		if cc != 1 || lc != 0 {
-			t.Fatalf("control/lease calls = %d/%d, want 1/0 (step A short-circuits)", cc, lc)
+		sc, cc, lc := env.cp.counts()
+		if sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = session:%d control:%d lease:%d, want 1/1/1 (parallel fetch)", sc, cc, lc)
 		}
 
 		// Socket activation into VM_STOPPED also must not dial SSH.
@@ -3500,7 +3605,10 @@ func TestDefaultWebSocketTransportOAuthAssignmentsEndToEnd(t *testing.T) {
 }
 
 func TestUnexpectedSSHDropRewakesTransparently(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t, func(env *testEnv) {
+		disabled := 0
+		env.cfg.ReconnectGraceSeconds = &disabled
+	})
 	if err := env.engine.StartStandby(); err != nil {
 		t.Fatalf("StartStandby: %v", err)
 	}
@@ -3616,6 +3724,7 @@ func TestStatusJSONSchemaAndLifecycleUpdates(t *testing.T) {
 		"state": true, "detail": true, "session_name": true, "screen_on": true,
 		"device_control_armed": true,
 		"idle_timeout_seconds": true, "idle_remaining_seconds": true,
+		"reconnect_grace_seconds": true, "reconnect_remaining_seconds": true,
 		"active_connections": true, "connected_since_unix": true,
 		"last_activity_unix": true, "last_sleep_unix": true,
 		"channels": true, "last_error": true,
@@ -3915,7 +4024,7 @@ func TestNewEngineConflictRetryDelays(t *testing.T) {
 			env.opts.ConflictFastRetryDelay = 0
 		})
 		got := env.engine.opts.ConflictRetryDelays
-		want := []time.Duration{4 * time.Second, 8 * time.Second, 12 * time.Second, 15 * time.Second}
+		want := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 12 * time.Second}
 		if len(got) != len(want) {
 			t.Fatalf("ConflictRetryDelays = %v, want %v", got, want)
 		}
@@ -5061,5 +5170,1728 @@ func TestReverseSOCKS5IncrementalProgress(t *testing.T) {
 	})
 	if onBytesTx.Load() != want || onBytesRx.Load() != want {
 		t.Fatalf("OnBytes totals = (%d, %d), want (%d, %d)", onBytesTx.Load(), onBytesRx.Load(), want, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Sustained tunnel (reconnect grace), fast-path resume, parallel R2 and hold
+// ---------------------------------------------------------------------------
+
+func TestNewEngineReconnectOptionDefaults(t *testing.T) {
+	t.Run("zero_values_use_production_defaults", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		wantBackoff := []time.Duration{
+			1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second,
+		}
+		gotBackoff := env.engine.opts.ReconnectBackoff
+		if len(gotBackoff) != len(wantBackoff) {
+			t.Fatalf("ReconnectBackoff = %v, want %v", gotBackoff, wantBackoff)
+		}
+		for i := range wantBackoff {
+			if gotBackoff[i] != wantBackoff[i] {
+				t.Fatalf("ReconnectBackoff[%d] = %v, want %v (full: %v)", i, gotBackoff[i], wantBackoff[i], gotBackoff)
+			}
+		}
+		if env.engine.opts.OfflineProbeInterval != 15*time.Second {
+			t.Fatalf("OfflineProbeInterval = %v, want 15s", env.engine.opts.OfflineProbeInterval)
+		}
+		if env.engine.opts.WarmCacheTTL != 15*time.Minute {
+			t.Fatalf("WarmCacheTTL = %v, want 15m", env.engine.opts.WarmCacheTTL)
+		}
+		if env.engine.opts.LocalHoldTimeout != 25*time.Second {
+			t.Fatalf("LocalHoldTimeout = %v, want 25s", env.engine.opts.LocalHoldTimeout)
+		}
+	})
+
+	t.Run("explicit_values_preserved_and_slice_copied", func(t *testing.T) {
+		var input []time.Duration
+		env := newTestEnv(t, func(env *testEnv) {
+			input = []time.Duration{7 * time.Millisecond, 9 * time.Millisecond}
+			env.opts.ReconnectBackoff = input
+			env.opts.OfflineProbeInterval = 123 * time.Millisecond
+			env.opts.WarmCacheTTL = 7 * time.Minute
+			env.opts.LocalHoldTimeout = 1500 * time.Millisecond
+		})
+		input[0] = time.Hour
+		got := env.engine.opts.ReconnectBackoff
+		if len(got) != 2 || got[0] != 7*time.Millisecond || got[1] != 9*time.Millisecond {
+			t.Fatalf("ReconnectBackoff = %v, want [7ms 9ms]", got)
+		}
+		if env.engine.opts.OfflineProbeInterval != 123*time.Millisecond ||
+			env.engine.opts.WarmCacheTTL != 7*time.Minute ||
+			env.engine.opts.LocalHoldTimeout != 1500*time.Millisecond {
+			t.Fatalf("custom reconnect options not preserved: %+v", env.engine.opts)
+		}
+	})
+}
+
+func TestReconnectGraceDefaultsAndRuntimeUpdates(t *testing.T) {
+	t.Run("default_120_and_explicit_zero", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		st := env.engine.GetStatus()
+		if st.ReconnectGraceSeconds != 120 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("default status reconnect fields = grace:%d remaining:%d, want 120/0",
+				st.ReconnectGraceSeconds, st.ReconnectRemainingSeconds)
+		}
+		if env.engine.reconnectGraceSeconds != 120 {
+			t.Fatalf("engine.reconnectGraceSeconds = %d, want 120", env.engine.reconnectGraceSeconds)
+		}
+
+		envZero := newTestEnv(t, func(env *testEnv) {
+			zero := 0
+			env.cfg.ReconnectGraceSeconds = &zero
+		})
+		stz := envZero.engine.GetStatus()
+		if stz.ReconnectGraceSeconds != 0 || stz.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("explicit zero status reconnect fields = grace:%d remaining:%d, want 0/0",
+				stz.ReconnectGraceSeconds, stz.ReconnectRemainingSeconds)
+		}
+	})
+
+	t.Run("standby_updates_clamp_and_emit", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		before := len(env.statusSnapshot())
+		env.engine.UpdateReconnectGraceSeconds(300)
+		st := env.engine.GetStatus()
+		if st.ReconnectGraceSeconds != 300 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("after Update(300) = grace:%d remaining:%d", st.ReconnectGraceSeconds, st.ReconnectRemainingSeconds)
+		}
+		if len(env.statusSnapshot()) <= before {
+			t.Fatal("UpdateReconnectGraceSeconds(300) did not emit status")
+		}
+		afterUpdate := len(env.statusSnapshot())
+		env.engine.UpdateReconnectGraceSeconds(-5)
+		st = env.engine.GetStatus()
+		if st.ReconnectGraceSeconds != 0 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("after Update(-5) = grace:%d remaining:%d", st.ReconnectGraceSeconds, st.ReconnectRemainingSeconds)
+		}
+		if len(env.statusSnapshot()) <= afterUpdate {
+			t.Fatal("UpdateReconnectGraceSeconds(-5) did not emit status")
+		}
+	})
+
+	t.Run("clamps_deadline_and_disables_mid_reconnect", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+		}, clk)
+		startConnected(t, env)
+		env.engine.NotifyNetworkLost()
+		st := waitForState(t, env.engine, StateReconnecting, time.Second)
+		if st.Detail != "Sem rede — aguardando retorno..." {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		if st.ReconnectRemainingSeconds != 120 {
+			t.Fatalf("remaining = %d, want 120", st.ReconnectRemainingSeconds)
+		}
+
+		clk.Advance(30 * time.Second)
+		st = env.engine.GetStatus()
+		if st.ReconnectRemainingSeconds != 90 {
+			t.Fatalf("remaining after 30s = %d, want 90", st.ReconnectRemainingSeconds)
+		}
+		env.engine.UpdateReconnectGraceSeconds(30)
+		st = env.engine.GetStatus()
+		if st.ReconnectGraceSeconds != 30 || st.ReconnectRemainingSeconds != 30 {
+			t.Fatalf("after Update(30) = grace:%d remaining:%d, want 30/30",
+				st.ReconnectGraceSeconds, st.ReconnectRemainingSeconds)
+		}
+		// A larger grace value must not extend an earlier deadline.
+		env.engine.UpdateReconnectGraceSeconds(600)
+		st = env.engine.GetStatus()
+		if st.ReconnectGraceSeconds != 600 || st.ReconnectRemainingSeconds != 30 {
+			t.Fatalf("after Update(600) = grace:%d remaining:%d, want 600/30",
+				st.ReconnectGraceSeconds, st.ReconnectRemainingSeconds)
+		}
+
+		before := len(env.statusSnapshot())
+		dialBefore, _, _, _ := env.counts()
+		env.engine.UpdateReconnectGraceSeconds(0)
+		st = waitForState(t, env.engine, StateStandby, time.Second)
+		if st.Detail != "Em espera" || st.ReconnectGraceSeconds != 0 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("disabled mid-reconnect status = %+v", st)
+		}
+		if len(env.statusSnapshot()) <= before {
+			t.Fatal("UpdateReconnectGraceSeconds(0) did not emit status")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if dialAfter, _, _, _ := env.counts(); dialAfter != dialBefore {
+			t.Fatalf("dial calls after disabling grace = %d, want %d", dialAfter, dialBefore)
+		}
+		if final := env.engine.GetStatus(); final.State != StateStandby || final.Detail != "Em espera" {
+			t.Fatalf("state drifted after disable: %+v", final)
+		}
+		env.engine.mu.Lock()
+		cancel := env.engine.reconnectCancel
+		deadline := env.engine.reconnectDeadline
+		env.engine.mu.Unlock()
+		if cancel != nil || !deadline.IsZero() {
+			t.Fatalf("reconnect loop not cleared: cancel=%v deadline=%v", cancel != nil, deadline)
+		}
+	})
+}
+
+func TestSustainedAutoReconnectOnSSHDrop(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+	}, clk)
+	startConnected(t, env)
+	entries := len(env.statusSnapshot())
+	_, refresh, list, cleanup := env.counts()
+
+	env.sshSrv.DropConnections()
+	waitForCondition(t, 3*time.Second, "sustained fast-path reconnect after ssh drop", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 2 && env.engine.GetStatus().State == StateConnected &&
+			statusSnapshotContains(env.statusSnapshot()[entries:], func(st Status) bool {
+				return st.State == StateReconnecting &&
+					st.ReconnectGraceSeconds == 120 &&
+					st.ReconnectRemainingSeconds > 0 &&
+					st.Detail != ""
+			})
+	})
+
+	dial, refresh2, list2, cleanup2 := env.counts()
+	if dial != 2 || refresh2 != refresh || list2 != list || cleanup2 != cleanup {
+		t.Fatalf("counts after drop = dial:%d refresh:%d list:%d cleanup:%d, want dial:2 refresh:%d list:%d cleanup:%d",
+			dial, refresh2, list2, cleanup2, refresh, list, cleanup)
+	}
+	sc, cc, lc := env.cp.counts()
+	if sc != 1 || cc != 1 || lc != 1 {
+		t.Fatalf("R2 calls after fast-path drop reconnect = session:%d control:%d lease:%d, want 1/1/1", sc, cc, lc)
+	}
+	payload := []byte("through-sustained-reconnect")
+	if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo after sustained reconnect mismatch: %q", got)
+	}
+}
+
+func TestActiveReconnectOfflineWaitAndImmediateWake(t *testing.T) {
+	t.Run("offline_no_polling_then_interactive_wake", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{10 * time.Millisecond}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+		}, clk)
+		startConnected(t, env)
+		entries := len(env.statusSnapshot())
+
+		env.engine.NotifyNetworkLost()
+		st := waitForState(t, env.engine, StateReconnecting, time.Second)
+		if st.Detail != "Sem rede — aguardando retorno..." {
+			t.Fatalf("detail after network lost = %q", st.Detail)
+		}
+		if st.ReconnectRemainingSeconds != 120 {
+			t.Fatalf("remaining after network lost = %d, want 120", st.ReconnectRemainingSeconds)
+		}
+
+		// Must not busy-poll with the 10ms reconnect backoff while offline.
+		time.Sleep(150 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 1 || refresh != 1 || list != 1 || cleanup != 0 {
+			t.Fatalf("offline wait caused activity: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("offline wait hit R2: session=%d control=%d lease=%d", sc, cc, lc)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateReconnecting || cur.Detail != "Sem rede — aguardando retorno..." {
+			t.Fatalf("offline status drifted: %+v", cur)
+		}
+
+		env.engine.NotifyNetworkChanged()
+		waitForCondition(t, 2*time.Second, "immediate wake reconnect", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateConnected
+		})
+		if !statusSnapshotContains(env.statusSnapshot()[entries:], func(st Status) bool {
+			return st.State == StateReconnecting && st.Detail == "Rede disponível — reconectando..."
+		}) {
+			t.Fatalf("missing 'Rede disponível — reconectando...' status: %+v", env.statusSnapshot()[entries:])
+		}
+		dial, refresh, list, cleanup = env.counts()
+		if dial != 2 || refresh != 1 || list != 1 || cleanup != 0 {
+			t.Fatalf("post-wake counts = dial:%d refresh:%d list:%d cleanup:%d, want 2/1/1/0",
+				dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("post-wake R2 calls = %d/%d/%d, want 1/1/1", sc, cc, lc)
+		}
+		payload := []byte("recovered-after-offline-wait")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after wake mismatch: %q", got)
+		}
+	})
+
+	t.Run("network_lost_while_reconnecting_cancels_dial_and_keeps_deadline", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+		}, clk)
+		startConnected(t, env)
+		env.setDialDelay(5 * time.Second)
+		env.engine.NotifyNetworkChanged()
+		waitForCondition(t, 2*time.Second, "reconnect dial in flight", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateReconnecting
+		})
+		clk.Advance(30 * time.Second)
+		before := env.engine.GetStatus()
+		if before.ReconnectRemainingSeconds != 90 {
+			t.Fatalf("remaining before network lost = %d, want 90", before.ReconnectRemainingSeconds)
+		}
+		env.engine.NotifyNetworkLost()
+		waitForCondition(t, 2*time.Second, "detail sem rede after network lost during dial", func() bool {
+			st := env.engine.GetStatus()
+			return st.State == StateReconnecting && st.Detail == "Sem rede — aguardando retorno..."
+		})
+		after := env.engine.GetStatus()
+		if after.ReconnectRemainingSeconds != 90 {
+			t.Fatalf("remaining after network lost = %d, want existing deadline (90)", after.ReconnectRemainingSeconds)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls after offline switch = %d, want 2 (stuck dial canceled, no new dial)", dial)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateReconnecting || cur.ReconnectRemainingSeconds != 90 {
+			t.Fatalf("status after offline switch = %+v", cur)
+		}
+	})
+
+	t.Run("network_lost_while_connecting_recovers_on_network_changed", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{10 * time.Millisecond}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		env.setDialDelay(5 * time.Second)
+		wakeDone := make(chan error, 1)
+		go func() { wakeDone <- env.engine.WakeNow() }()
+		waitForCondition(t, 2*time.Second, "initial connecting dial in flight", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 1 && env.engine.GetStatus().State == StateConnecting
+		})
+		env.engine.NotifyNetworkLost()
+		st := waitForState(t, env.engine, StateReconnecting, time.Second)
+		if st.Detail != "Sem rede — aguardando retorno..." {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		select {
+		case <-wakeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WakeNow did not return after network lost during CONNECTING")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls while offline after connecting loss = %d, want 1", dial)
+		}
+		env.setDialDelay(0)
+		env.engine.NotifyNetworkChanged()
+		waitForCondition(t, 3*time.Second, "connected after network returns", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateConnected
+		})
+		payload := []byte("connected-after-connecting-network-loss")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo mismatch: %q", got)
+		}
+	})
+
+	t.Run("grace_disabled_network_lost_transitions_to_error", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			zero := 0
+			env.cfg.ReconnectGraceSeconds = &zero
+			env.opts.ReconnectBackoff = []time.Duration{10 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.engine.NotifyNetworkLost()
+		st := waitForState(t, env.engine, StateError, time.Second)
+		if st.Detail == "" || st.LastError == "" {
+			t.Fatalf("grace-disabled network loss should populate detail/last_error: %+v", st)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls after grace-disabled network loss = %d, want 1", dial)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateError || cur.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("status after grace-disabled loss = %+v", cur)
+		}
+	})
+}
+
+func TestReconnectBackoffTransientRecovery(t *testing.T) {
+	t.Run("retries_with_capped_backoff_then_recovers", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		// Clear the warm cache so every reconnect attempt performs a single
+		// Cold-Path dial, making attempt timing deterministic.
+		env.engine.clearWarmCache()
+		env.setDialFail(func(attempt int) error {
+			if attempt == 2 || attempt == 3 {
+				return errors.New("transient dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 4*time.Second, "eventual recovery after backoff retries", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 4 && env.engine.GetStatus().State == StateConnected
+		})
+		times := env.dialTimesSnapshot()
+		if len(times) != 4 {
+			t.Fatalf("dial attempts recorded = %d, want 4", len(times))
+		}
+		gap1 := times[2].Sub(times[1])
+		gap2 := times[3].Sub(times[2])
+		if gap1 < 35*time.Millisecond {
+			t.Fatalf("first retry gap = %v, want >= ~50ms", gap1)
+		}
+		if gap2 < 80*time.Millisecond {
+			t.Fatalf("second retry gap = %v, want >= ~100ms", gap2)
+		}
+		if st := env.engine.GetStatus(); st.State != StateConnected || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("final status = %+v", st)
+		}
+		payload := []byte("recovered-from-transient")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after transient recovery mismatch: %q", got)
+		}
+	})
+
+	t.Run("network_changed_wakes_backoff_and_resets", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Second}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+		}, clk)
+		startConnected(t, env)
+		env.engine.clearWarmCache()
+		env.setDialFail(func(attempt int) error {
+			if attempt == 2 {
+				return errors.New("transient dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 2*time.Second, "first retry failed and entered backoff", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateReconnecting
+		})
+		start := time.Now()
+		env.engine.NotifyNetworkChanged()
+		waitForCondition(t, 2*time.Second, "wake from backoff immediate reconnect", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 3 && env.engine.GetStatus().State == StateConnected
+		})
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("network change wake took %v, want immediate (< 5s backoff)", elapsed)
+		}
+	})
+}
+
+func TestReconnectTerminalConditions(t *testing.T) {
+	t.Run("vm_stopped", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.cp.setControl(&r2crypt.ControlState{Status: "stopped", TS: clk.Now().Unix()})
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		entries := len(env.statusSnapshot())
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateVMStopped, 2*time.Second)
+		if st.Detail != "VM parada intencionalmente (control.json)" || st.LastError != "" {
+			t.Fatalf("VM_STOPPED status = %+v", st)
+		}
+		if st.ConnectedSinceUnix != 0 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("VM_STOPPED stale fields: %+v", st)
+		}
+		if !statusSnapshotContains(env.statusSnapshot()[entries:], func(s Status) bool {
+			return s.State == StateReconnecting
+		}) {
+			t.Fatalf("missing RECONNECTING status before VM_STOPPED: %+v", env.statusSnapshot()[entries:])
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on VM_STOPPED")
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2 (initial + failed fast-path attempt)", dial)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("VM_STOPPED retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateVMStopped {
+			t.Fatalf("state drifted after VM_STOPPED: %+v", cur)
+		}
+	})
+
+	t.Run("vm_recycling", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.cp.setLease(&r2crypt.LeaseState{
+			Owner:     "github-actions",
+			RunID:     "run-42",
+			Op:        "recycle",
+			ExpiresTS: float64(clk.Now().Unix() + 600),
+		})
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateVMRecycling, 2*time.Second)
+		if st.Detail != "VM em reciclagem por github-actions" || st.LastError != "" {
+			t.Fatalf("VM_RECYCLING status = %+v", st)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on VM_RECYCLING")
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2", dial)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("VM_RECYCLING retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateVMRecycling {
+			t.Fatalf("state drifted after VM_RECYCLING: %+v", cur)
+		}
+	})
+
+	t.Run("cpu_only_policy_error", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setAssignments([]colab.Assignment{{
+			Endpoint:    "cpu-endpoint-1",
+			Accelerator: "T4",
+			Variant:     1,
+		}}, nil)
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateError, 2*time.Second)
+		if st.Detail != "Falha ao conectar" {
+			t.Fatalf("detail = %q, want Falha ao conectar", st.Detail)
+		}
+		if !strings.Contains(strings.ToLower(st.LastError), "cpu-only") {
+			t.Fatalf("last_error = %q, want CPU-only policy error", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on policy terminal error")
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2", dial)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("policy terminal error retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateError {
+			t.Fatalf("state drifted after policy error: %+v", cur)
+		}
+	})
+
+	t.Run("host_key_mismatch_without_recycle", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.sshSrv.RotateHostKey(t)
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateError, 3*time.Second)
+		lowerErr := strings.ToLower(st.LastError)
+		if !strings.Contains(lowerErr, "host key") && !strings.Contains(lowerErr, "mismatch") {
+			t.Fatalf("last_error = %q, want host key mismatch", st.LastError)
+		}
+		if st.ReconnectRemainingSeconds != 0 || st.ConnectedSinceUnix != 0 {
+			t.Fatalf("terminal host key status fields = %+v", st)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on host key mismatch")
+		}
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 3 {
+			t.Fatalf("dial calls = %d, want 3 (initial + fast-path mismatch + cold-path mismatch)", dial)
+		}
+		if refresh != 2 || list != 2 || cleanup != 0 {
+			t.Fatalf("refresh/list/cleanup = %d/%d/%d, want 2/2/0", refresh, list, cleanup)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("host key mismatch retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateError {
+			t.Fatalf("state drifted after host key mismatch: %+v", cur)
+		}
+	})
+
+	t.Run("oauth_auth_error_invalid_grant", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setRefreshErr(&colab.ColabError{
+			Kind:       colab.ErrKindAuth,
+			StatusCode: http.StatusUnauthorized,
+			Message:    "invalid_grant: refresh token revoked",
+		})
+		env.engine.tokenMu.Lock()
+		env.engine.cachedToken = "stale-access-token"
+		env.engine.cachedExpiry = clk.Now().Add(time.Hour)
+		env.engine.tokenMu.Unlock()
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateError, 2*time.Second)
+		if !strings.Contains(st.LastError, "invalid_grant") || !strings.Contains(st.LastError, "OAuth") {
+			t.Fatalf("last_error = %q, want OAuth invalid_grant", st.LastError)
+		}
+		if st.ReconnectRemainingSeconds != 0 || st.ConnectedSinceUnix != 0 {
+			t.Fatalf("auth terminal status fields = %+v", st)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on auth terminal error")
+		}
+		env.engine.tokenMu.Lock()
+		cached := env.engine.cachedToken
+		env.engine.tokenMu.Unlock()
+		if cached != "" {
+			t.Fatalf("cached OAuth token = %q, want cleared", cached)
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2", dial)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("auth terminal error retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateError {
+			t.Fatalf("state drifted after auth error: %+v", cur)
+		}
+	})
+
+	t.Run("assignments_auth_error_403", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setAssignments(nil, &colab.ColabError{
+			Kind:       colab.ErrKindAuth,
+			StatusCode: http.StatusForbidden,
+			Message:    "request forbidden (HTTP 403)",
+		})
+		env.engine.tokenMu.Lock()
+		env.engine.cachedToken = "stale-access-token"
+		env.engine.cachedExpiry = clk.Now().Add(time.Hour)
+		env.engine.tokenMu.Unlock()
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateError, 2*time.Second)
+		if !strings.Contains(st.LastError, "listar assignments") || !strings.Contains(st.LastError, "403") {
+			t.Fatalf("last_error = %q, want assignments 403 auth failure", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on assignments auth error")
+		}
+		env.engine.tokenMu.Lock()
+		cached := env.engine.cachedToken
+		env.engine.tokenMu.Unlock()
+		if cached != "" {
+			t.Fatalf("cached OAuth token = %q, want cleared", cached)
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2", dial)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("assignments auth error retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateError {
+			t.Fatalf("state drifted after assignments auth error: %+v", cur)
+		}
+	})
+}
+
+func TestReconnectCancelledBySleepNowAndStop(t *testing.T) {
+	t.Run("sleep_now_cancels_reconnect", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setDialDelay(5 * time.Second)
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 2*time.Second, "reconnect dial in flight", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateReconnecting
+		})
+		time.Sleep(40 * time.Millisecond)
+		start := time.Now()
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("SleepNow during reconnect took %v, want immediate", elapsed)
+		}
+		st := waitForState(t, env.engine, StateStandby, time.Second)
+		if st.Detail != "Em espera" || st.ReconnectRemainingSeconds != 0 || st.ConnectedSinceUnix != 0 {
+			t.Fatalf("status after SleepNow = %+v", st)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls after SleepNow = %d, want 2", dial)
+		}
+		env.engine.mu.Lock()
+		cancel := env.engine.reconnectCancel
+		deadline := env.engine.reconnectDeadline
+		env.engine.mu.Unlock()
+		if cancel != nil || !deadline.IsZero() {
+			t.Fatalf("reconnect loop not cleared by SleepNow: cancel=%v deadline=%v", cancel != nil, deadline)
+		}
+	})
+
+	t.Run("stop_cancels_reconnect", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setDialDelay(5 * time.Second)
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 2*time.Second, "reconnect dial in flight before Stop", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateReconnecting
+		})
+		time.Sleep(40 * time.Millisecond)
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- env.engine.Stop() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Stop hung during reconnect")
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("Stop during reconnect took %v, want immediate", elapsed)
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateStopped || st.ReconnectRemainingSeconds != 0 || st.ConnectedSinceUnix != 0 {
+			t.Fatalf("status after Stop = %+v", st)
+		}
+		if dial, _, _, _ := env.counts(); dial != 2 {
+			t.Fatalf("dial calls after Stop = %d, want 2", dial)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on Stop")
+		}
+	})
+}
+
+func TestGraceExpiryTransitionsToStandbyAndSocketActivation(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		env.opts.OfflineProbeInterval = 150 * time.Millisecond
+	}, clk)
+	startConnected(t, env)
+	// Prevent an offline probe that races before the fake-clock advance from
+	// re-establishing SSH; it will fail transiently and stay RECONNECTING.
+	env.setDialFail(func(attempt int) error {
+		if attempt >= 2 {
+			return errors.New("offline probe failure")
+		}
+		return nil
+	})
+	env.engine.NotifyNetworkLost()
+	st := waitForState(t, env.engine, StateReconnecting, time.Second)
+	if st.Detail != "Sem rede — aguardando retorno..." {
+		t.Fatalf("detail = %q", st.Detail)
+	}
+	if st.ReconnectRemainingSeconds != 120 || st.LastSleepUnix != 0 {
+		t.Fatalf("pre-expiry status = %+v", st)
+	}
+
+	clk.Advance(120 * time.Second)
+	st = waitForState(t, env.engine, StateStandby, 2*time.Second)
+	if st.Detail != "Em espera (sem rede após 2 min)" {
+		t.Fatalf("expiry detail = %q, want Em espera (sem rede após 2 min)", st.Detail)
+	}
+	if st.ReconnectRemainingSeconds != 0 || st.ReconnectGraceSeconds != 120 {
+		t.Fatalf("expiry reconnect fields = %+v", st)
+	}
+	if st.LastSleepUnix != clk.Now().Unix() || st.LastError != "" || st.ConnectedSinceUnix != 0 {
+		t.Fatalf("expiry status fields = %+v", st)
+	}
+	dialAtExpiry, _, _, _ := env.counts()
+	time.Sleep(80 * time.Millisecond)
+	if dialLater, _, _, _ := env.counts(); dialLater != dialAtExpiry {
+		t.Fatalf("dial calls after grace expiry = %d, want %d", dialLater, dialAtExpiry)
+	}
+	if cur := env.engine.GetStatus(); cur.State != StateStandby {
+		t.Fatalf("state drifted after grace expiry: %+v", cur)
+	}
+
+	// Socket activation remains ready after expiry and wakes the tunnel again.
+	env.setDialFail(nil)
+	t3Addr := localAddr(st.Channels["t3"].Port)
+	payload := []byte("socket-activation-after-grace-expiry")
+	if got := echoThrough(t, t3Addr, payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo after socket activation mismatch: %q", got)
+	}
+	waitForState(t, env.engine, StateConnected, 2*time.Second)
+	if dialNow, _, _, _ := env.counts(); dialNow <= dialAtExpiry {
+		t.Fatalf("socket activation did not dial after expiry: %d <= %d", dialNow, dialAtExpiry)
+	}
+}
+
+func TestNetworkEventsStrictNoOpInInactiveStates(t *testing.T) {
+	t.Run("stopped", func(t *testing.T) {
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		})
+		before := env.engine.GetStatus()
+		env.engine.NotifyNetworkLost()
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(30 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+			t.Fatalf("activity in STOPPED: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 0 || cc != 0 || lc != 0 {
+			t.Fatalf("R2 activity in STOPPED: %d/%d/%d", sc, cc, lc)
+		}
+		if got := env.engine.GetStatus(); got.State != before.State || got.Detail != before.Detail {
+			t.Fatalf("state changed in STOPPED: %+v -> %+v", before, got)
+		}
+		if len(env.statusSnapshot()) != 0 {
+			t.Fatalf("STOPPED no-op emitted statuses: %+v", env.statusSnapshot())
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls in STOPPED = %d", rt.closeCalls.Load())
+		}
+	})
+
+	t.Run("standby", func(t *testing.T) {
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		beforeStatuses := len(env.statusSnapshot())
+		before := env.engine.GetStatus()
+		env.engine.NotifyNetworkLost()
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(30 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 0 || refresh != 0 || list != 0 || cleanup != 0 {
+			t.Fatalf("activity in STANDBY: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 0 || cc != 0 || lc != 0 {
+			t.Fatalf("R2 activity in STANDBY: %d/%d/%d", sc, cc, lc)
+		}
+		got := env.engine.GetStatus()
+		if got.State != StateStandby || got.Detail != before.Detail {
+			t.Fatalf("state changed in STANDBY: %+v", got)
+		}
+		if len(env.statusSnapshot()) != beforeStatuses {
+			t.Fatalf("STANDBY no-op emitted %d statuses", len(env.statusSnapshot())-beforeStatuses)
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls in STANDBY = %d", rt.closeCalls.Load())
+		}
+		env.engine.mu.Lock()
+		online := env.engine.networkOnline
+		env.engine.mu.Unlock()
+		if !online {
+			t.Fatal("strict no-op in STANDBY changed networkOnline")
+		}
+	})
+
+	t.Run("vm_stopped", func(t *testing.T) {
+		clk := newFakeClock()
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		}, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "stopped", TS: clk.Now().Unix()})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with stopped control")
+		}
+		beforeStatuses := len(env.statusSnapshot())
+		before := env.engine.GetStatus()
+		dialBefore, refreshBefore, listBefore, cleanupBefore := env.counts()
+		env.engine.NotifyNetworkLost()
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(30 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != dialBefore || refresh != refreshBefore || list != listBefore || cleanup != cleanupBefore {
+			t.Fatalf("activity in VM_STOPPED: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("VM_STOPPED no-op hit R2: %d/%d/%d", sc, cc, lc)
+		}
+		got := env.engine.GetStatus()
+		if got.State != StateVMStopped || got.Detail != before.Detail {
+			t.Fatalf("VM_STOPPED no-op changed state: %+v", got)
+		}
+		if len(env.statusSnapshot()) != beforeStatuses {
+			t.Fatalf("VM_STOPPED no-op emitted statuses")
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls in VM_STOPPED = %d", rt.closeCalls.Load())
+		}
+	})
+
+	t.Run("vm_recycling", func(t *testing.T) {
+		clk := newFakeClock()
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+		}, clk)
+		env.cp.setLease(&r2crypt.LeaseState{
+			Owner:     "github-actions",
+			RunID:     "run-42",
+			Op:        "recycle",
+			ExpiresTS: float64(clk.Now().Unix() + 600),
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with active lease")
+		}
+		beforeStatuses := len(env.statusSnapshot())
+		before := env.engine.GetStatus()
+		dialBefore, refreshBefore, listBefore, cleanupBefore := env.counts()
+		env.engine.NotifyNetworkLost()
+		env.engine.NotifyNetworkChanged()
+		time.Sleep(30 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != dialBefore || refresh != refreshBefore || list != listBefore || cleanup != cleanupBefore {
+			t.Fatalf("activity in VM_RECYCLING: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("VM_RECYCLING no-op hit R2: %d/%d/%d", sc, cc, lc)
+		}
+		got := env.engine.GetStatus()
+		if got.State != StateVMRecycling || got.Detail != before.Detail {
+			t.Fatalf("VM_RECYCLING no-op changed state: %+v", got)
+		}
+		if len(env.statusSnapshot()) != beforeStatuses {
+			t.Fatalf("VM_RECYCLING no-op emitted statuses")
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls in VM_RECYCLING = %d", rt.closeCalls.Load())
+		}
+	})
+
+	t.Run("error", func(t *testing.T) {
+		clk := newFakeClock()
+		rt := &closeIdleCounterTransport{}
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.HTTPClient = &http.Client{Transport: rt}
+			env.dialFail = func(_ int) error { return errors.New("eager dial failure") }
+		}, clk)
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded despite eager dial failure")
+		}
+		st := waitForState(t, env.engine, StateError, time.Second)
+		beforeStatuses := len(env.statusSnapshot())
+		dialBefore, refreshBefore, listBefore, cleanupBefore := env.counts()
+		env.engine.NotifyNetworkLost()
+		time.Sleep(30 * time.Millisecond)
+		dial, refresh, list, cleanup := env.counts()
+		if dial != dialBefore || refresh != refreshBefore || list != listBefore || cleanup != cleanupBefore {
+			t.Fatalf("activity in ERROR: dial=%d refresh=%d list=%d cleanup=%d", dial, refresh, list, cleanup)
+		}
+		got := env.engine.GetStatus()
+		if got.State != StateError || got.Detail != st.Detail || got.LastError != st.LastError {
+			t.Fatalf("ERROR state changed on NotifyNetworkLost: %+v -> %+v", st, got)
+		}
+		if len(env.statusSnapshot()) != beforeStatuses {
+			t.Fatalf("ERROR NotifyNetworkLost emitted statuses")
+		}
+		if rt.closeCalls.Load() != 0 {
+			t.Fatalf("CloseIdleConnections calls in ERROR = %d", rt.closeCalls.Load())
+		}
+		env.engine.mu.Lock()
+		online := env.engine.networkOnline
+		env.engine.mu.Unlock()
+		if !online {
+			t.Fatal("strict no-op in ERROR changed networkOnline")
+		}
+	})
+}
+
+func TestConflict429RetryDuringReconnectPreservesReconnecting(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		env.opts.ConflictRetryDelays = []time.Duration{20 * time.Millisecond}
+	}, clk)
+	startConnected(t, env)
+	entries := len(env.statusSnapshot())
+	env.setDialFail(func(attempt int) error {
+		if attempt == 2 {
+			return &colab.ColabError{
+				Kind:       colab.ErrKindConflict429,
+				StatusCode: http.StatusTooManyRequests,
+				Message:    "already-active SSH session (HTTP 429)",
+			}
+		}
+		return nil
+	})
+	env.sshSrv.DropConnections()
+	waitForCondition(t, 3*time.Second, "fast-path 429 recovery during reconnect", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 3 && env.engine.GetStatus().State == StateConnected
+	})
+	statuses := env.statusSnapshot()[entries:]
+	if !statusSnapshotContains(statuses, func(st Status) bool {
+		return st.State == StateReconnecting && st.Detail == "Limpando sessão antiga (1/1)..."
+	}) {
+		t.Fatalf("missing RECONNECTING cleanup detail status: %+v", statuses)
+	}
+	for _, st := range statuses {
+		if st.State == StateConnecting {
+			t.Fatalf("reconnect attempt clobbered RECONNECTING back to CONNECTING: %+v", statuses)
+		}
+		if st.State == StateError {
+			t.Fatalf("unexpected ERROR during 429 recovery in reconnect: %+v", statuses)
+		}
+	}
+	_, refresh, list, cleanup := env.counts()
+	if refresh != 1 || list != 1 || cleanup != 1 {
+		t.Fatalf("refresh/list/cleanup = %d/%d/%d, want 1/1/1", refresh, list, cleanup)
+	}
+	if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+		t.Fatalf("resolved fast-path 429 fell back to R2: %d/%d/%d", sc, cc, lc)
+	}
+}
+
+func TestConflict429FiveAttemptProgression(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.ConflictRetryDelays = []time.Duration{
+			1 * time.Millisecond,
+			1 * time.Millisecond,
+			1 * time.Millisecond,
+			1 * time.Millisecond,
+			1 * time.Millisecond,
+		}
+		env.dialFail = func(_ int) error {
+			return &colab.ColabError{
+				Kind:       colab.ErrKindConflict429,
+				StatusCode: http.StatusTooManyRequests,
+				Message:    "SSH session limit reached (HTTP 429)",
+				Limit:      1,
+			}
+		}
+	})
+	if err := env.engine.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	err := env.engine.WakeNow()
+	if err == nil {
+		t.Fatal("WakeNow succeeded despite persistent 429")
+	}
+	if !strings.Contains(err.Error(), "5 tentativas") {
+		t.Fatalf("WakeNow error = %q, want 5 attempts text", err.Error())
+	}
+	if st := env.engine.GetStatus(); st.State != StateError {
+		t.Fatalf("state = %q, want ERROR", st.State)
+	}
+	dial, _, _, cleanup := env.counts()
+	if dial != 6 {
+		t.Fatalf("dial calls = %d, want 6 (initial + 5 retries)", dial)
+	}
+	if cleanup != 2 {
+		t.Fatalf("cleanup calls = %d, want 2 (attempts 1 and 3)", cleanup)
+	}
+	statuses := env.statusSnapshot()
+	for _, want := range []string{
+		"Limpando sessão antiga (1/5)...",
+		"Limpando sessão antiga (2/5)...",
+		"Limpando sessão antiga (3/5)...",
+		"Limpando sessão antiga (4/5)...",
+		"Limpando sessão antiga (5/5)...",
+	} {
+		if !statusSnapshotContains(statuses, func(st Status) bool {
+			return st.State == StateConnecting && st.Detail == want
+		}) {
+			t.Fatalf("missing CONNECTING status with detail %q", want)
+		}
+	}
+}
+
+func TestFastPathResume(t *testing.T) {
+	t.Run("cache_hit_on_ssh_drop_skips_r2_oauth_assignments", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		startConnected(t, env)
+		warm := env.engine.loadWarmCache()
+		if warm == nil {
+			t.Fatal("warm cache empty after successful cold connect")
+		}
+		if warm.runtimeURL != "http://127.0.0.1:9" || warm.proxyToken != "session-token" ||
+			warm.kernelID != "kernel-1" || warm.endpoint != "cpu-endpoint-1" ||
+			warm.sessionFingerprint == "" || !warm.verifiedAt.Equal(clk.Now()) {
+			t.Fatalf("unexpected warm session: %+v", warm)
+		}
+		entries := len(env.statusSnapshot())
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 3*time.Second, "fast-path reconnect after drop", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateConnected &&
+				statusSnapshotContains(env.statusSnapshot()[entries:], func(st Status) bool {
+					return st.State == StateReconnecting
+				})
+		})
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 2 || refresh != 1 || list != 1 || cleanup != 0 {
+			t.Fatalf("counts = dial:%d refresh:%d list:%d cleanup:%d, want 2/1/1/0",
+				dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = session:%d control:%d lease:%d, want 1/1/1", sc, cc, lc)
+		}
+		if env.engine.loadWarmCache() == nil {
+			t.Fatal("warm cache unexpectedly cleared on fast-path success")
+		}
+		payload := []byte("fast-path-cache-hit-traffic")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after fast-path reconnect mismatch: %q", got)
+		}
+		waitForCondition(t, 3*time.Second, "fast-path traffic accounting", func() bool {
+			ch := env.engine.GetStatus().Channels["t3"]
+			n := int64(len(payload))
+			return ch.TxBytes >= n && ch.RxBytes >= n && ch.Active == 0
+		})
+	})
+
+	t.Run("warm_cache_expiry_uses_cold_path", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 0
+		}, clk)
+		startConnected(t, env)
+		clk.Advance(15*time.Minute + time.Second)
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 3*time.Second, "cold path reconnect after warm TTL expiry", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateConnected
+		})
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 2 || refresh != 2 || list != 2 || cleanup != 0 {
+			t.Fatalf("counts after TTL expiry = dial:%d refresh:%d list:%d cleanup:%d, want 2/2/2/0",
+				dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 2 || cc != 2 || lc != 2 {
+			t.Fatalf("R2 calls after TTL expiry = %d/%d/%d, want 2/2/2", sc, cc, lc)
+		}
+		payload := []byte("after-warm-cache-expiry")
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+			t.Fatalf("echo after cold reconnect mismatch: %q", got)
+		}
+	})
+
+	t.Run("fast_path_failures_fall_back_to_cold_in_same_attempt", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "http_401",
+				err: &colab.ColabError{
+					Kind:       colab.ErrKindAuth,
+					StatusCode: http.StatusUnauthorized,
+					Message:    "authentication failed (HTTP 401)",
+				},
+			},
+			{
+				name: "http_403",
+				err: &colab.ColabError{
+					Kind:       colab.ErrKindAuth,
+					StatusCode: http.StatusForbidden,
+					Message:    "request forbidden (HTTP 403)",
+				},
+			},
+			{
+				name: "http_404",
+				err: &colab.ColabError{
+					Kind:       colab.ErrKindNotFound,
+					StatusCode: http.StatusNotFound,
+					Message:    "endpoint not found (HTTP 404)",
+				},
+			},
+			{
+				name: "connect_error",
+				err:  errors.New("temporary fast-path connect failure"),
+			},
+			{
+				name: "host_key_mismatch",
+				err:  &sshclient.HostKeyMismatchError{Expected: "ssh-ed25519 AAAAold", Actual: "ssh-ed25519 AAAAnew"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clk := newFakeClock()
+				env := newTestEnv(t, nil, clk)
+				startConnected(t, env)
+				entries := len(env.statusSnapshot())
+				env.setDialFail(func(attempt int) error {
+					if attempt == 2 {
+						return tc.err
+					}
+					return nil
+				})
+				env.sshSrv.DropConnections()
+				waitForCondition(t, 3*time.Second, "cold fallback in same reconnect attempt", func() bool {
+					d, _, _, _ := env.counts()
+					return d == 3 && env.engine.GetStatus().State == StateConnected
+				})
+				dial, refresh, list, cleanup := env.counts()
+				if dial != 3 || refresh != 2 || list != 2 || cleanup != 0 {
+					t.Fatalf("counts = dial:%d refresh:%d list:%d cleanup:%d, want 3/2/2/0",
+						dial, refresh, list, cleanup)
+				}
+				if sc, cc, lc := env.cp.counts(); sc != 2 || cc != 2 || lc != 2 {
+					t.Fatalf("R2 calls = %d/%d/%d, want 2/2/2", sc, cc, lc)
+				}
+				statuses := env.statusSnapshot()[entries:]
+				if !statusSnapshotContains(statuses, func(st Status) bool {
+					return st.State == StateReconnecting
+				}) {
+					t.Fatalf("missing RECONNECTING status: %+v", statuses)
+				}
+				for _, st := range statuses {
+					if st.State == StateError {
+						t.Fatalf("unexpected ERROR during fast-path fallback: %+v", statuses)
+					}
+				}
+				if env.engine.loadWarmCache() == nil {
+					t.Fatal("warm cache not repopulated after successful cold fallback")
+				}
+				payload := []byte("fallback-relayed")
+				if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+					t.Fatalf("echo after cold fallback mismatch: %q", got)
+				}
+			})
+		}
+	})
+
+	t.Run("resolved_429_retries_on_fast_path_without_cold_fallback", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ConflictRetryDelays = []time.Duration{15 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		entries := len(env.statusSnapshot())
+		env.setDialFail(func(attempt int) error {
+			if attempt == 2 {
+				return &colab.ColabError{
+					Kind:       colab.ErrKindConflict429,
+					StatusCode: http.StatusTooManyRequests,
+					Message:    "already-active SSH session (HTTP 429)",
+				}
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 3*time.Second, "resolved 429 fast-path retry", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 3 && env.engine.GetStatus().State == StateConnected
+		})
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 3 || refresh != 1 || list != 1 || cleanup != 1 {
+			t.Fatalf("counts = dial:%d refresh:%d list:%d cleanup:%d, want 3/1/1/1",
+				dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("resolved fast-path 429 hit R2: %d/%d/%d", sc, cc, lc)
+		}
+		if !statusSnapshotContains(env.statusSnapshot()[entries:], func(st Status) bool {
+			return st.State == StateReconnecting && st.Detail == "Limpando sessão antiga (1/1)..."
+		}) {
+			t.Fatalf("missing 429 cleanup detail during fast-path reconnect: %+v", env.statusSnapshot()[entries:])
+		}
+	})
+
+	t.Run("exhausted_429_on_fast_path_falls_back_to_cold", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ConflictRetryDelays = []time.Duration{10 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.setDialFail(func(attempt int) error {
+			if attempt == 2 || attempt == 3 {
+				return &colab.ColabError{
+					Kind:       colab.ErrKindConflict429,
+					StatusCode: http.StatusTooManyRequests,
+					Message:    "already-active SSH session (HTTP 429)",
+				}
+			}
+			return nil
+		})
+		env.sshSrv.DropConnections()
+		waitForCondition(t, 3*time.Second, "cold fallback after exhausted fast-path 429", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 4 && env.engine.GetStatus().State == StateConnected
+		})
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 4 || refresh != 2 || list != 2 || cleanup != 1 {
+			t.Fatalf("counts = dial:%d refresh:%d list:%d cleanup:%d, want 4/2/2/1",
+				dial, refresh, list, cleanup)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 2 || cc != 2 || lc != 2 {
+			t.Fatalf("R2 calls = %d/%d/%d, want 2/2/2", sc, cc, lc)
+		}
+		if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), []byte("after-exhausted-429")); string(got) != "after-exhausted-429" {
+			t.Fatalf("echo mismatch: %q", got)
+		}
+	})
+}
+
+func TestWarmCacheClearedOnSleepNowIdleSleepAndStop(t *testing.T) {
+	t.Run("sleep_now_clears_warm_cache", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		startConnected(t, env)
+		if env.engine.loadWarmCache() == nil {
+			t.Fatal("warm cache empty after connect")
+		}
+		if err := env.engine.SleepNow(); err != nil {
+			t.Fatalf("SleepNow: %v", err)
+		}
+		waitForState(t, env.engine, StateStandby, time.Second)
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on SleepNow")
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after SleepNow: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if _, refresh, list, _ := env.counts(); refresh != 2 || list != 2 {
+			t.Fatalf("refresh/list after SleepNow wake = %d/%d, want 2/2 (cold path)", refresh, list)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 2 || cc != 2 || lc != 2 {
+			t.Fatalf("R2 calls after SleepNow wake = %d/%d/%d, want 2/2/2", sc, cc, lc)
+		}
+	})
+
+	t.Run("idle_sleep_clears_warm_cache", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.cfg.IdleTimeoutSeconds = 60
+		}, clk)
+		startConnected(t, env)
+		if env.engine.loadWarmCache() == nil {
+			t.Fatal("warm cache empty after connect")
+		}
+		clk.Advance(61 * time.Second)
+		waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on idle sleep")
+		}
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after idle sleep: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if _, refresh, list, _ := env.counts(); refresh != 2 || list != 2 {
+			t.Fatalf("refresh/list after idle sleep wake = %d/%d, want 2/2 (cold path)", refresh, list)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 2 || cc != 2 || lc != 2 {
+			t.Fatalf("R2 calls after idle sleep wake = %d/%d/%d, want 2/2/2", sc, cc, lc)
+		}
+	})
+}
+
+func TestColdPathParallelR2FetchAndPrecedence(t *testing.T) {
+	t.Run("all_three_r2_reads_overlap_concurrently", func(t *testing.T) {
+		sess, raw := defaultTestSession("http://127.0.0.1:9", "session-token")
+		base := &mockControlPlane{session: sess, raw: raw}
+		barrier := newParallelBarrierControlPlane(base)
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(barrier.release) }) }
+		defer release()
+
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ControlPlane = barrier
+		})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		wakeCh := make(chan error, 1)
+		go func() { wakeCh <- env.engine.WakeNow() }()
+
+		seen := make(map[string]bool, 3)
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for len(seen) < 3 {
+			select {
+			case label := <-barrier.entered:
+				seen[label] = true
+			case <-deadline.C:
+				release()
+				t.Fatalf("R2 calls did not overlap concurrently; seen=%v", seen)
+			}
+		}
+		release()
+		select {
+		case err := <-wakeCh:
+			if err != nil {
+				t.Fatalf("WakeNow: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("WakeNow did not finish after barrier release")
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if sc, cc, lc := base.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = session:%d control:%d lease:%d, want 1/1/1", sc, cc, lc)
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 1 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 1/1/1", dial, refresh, list)
+		}
+	})
+
+	t.Run("precedence_control_stopped_beats_lease_and_session_error", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "stopped", TS: clk.Now().Unix()})
+		env.cp.setLease(&r2crypt.LeaseState{Owner: "github-actions", ExpiresTS: float64(clk.Now().Unix() + 600)})
+		env.cp.mu.Lock()
+		env.cp.sessionErr = errors.New("sessions boom")
+		env.cp.mu.Unlock()
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with stopped control")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped || st.Detail != "VM parada intencionalmente (control.json)" {
+			t.Fatalf("status = %+v, want VM_STOPPED", st)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = %d/%d/%d, want parallel 1/1/1", sc, cc, lc)
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 0 || list != 0 {
+			t.Fatalf("network work despite stopped control: %d/%d/%d", dial, refresh, list)
+		}
+	})
+
+	t.Run("precedence_lease_active_beats_session_error", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		env.cp.setLease(&r2crypt.LeaseState{Owner: "github-actions", ExpiresTS: float64(clk.Now().Unix() + 600)})
+		env.cp.mu.Lock()
+		env.cp.sessionErr = errors.New("sessions boom")
+		env.cp.mu.Unlock()
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with active lease and session error")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMRecycling || st.Detail != "VM em reciclagem por github-actions" {
+			t.Fatalf("status = %+v, want VM_RECYCLING", st)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = %d/%d/%d, want parallel 1/1/1", sc, cc, lc)
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 0 || list != 0 {
+			t.Fatalf("network work despite active lease: %d/%d/%d", dial, refresh, list)
+		}
+	})
+
+	t.Run("precedence_sessions_error_surfaces_when_control_and_lease_ok", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, nil, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		env.cp.mu.Lock()
+		env.cp.sessionErr = errors.New("sessions boom")
+		env.cp.mu.Unlock()
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		err := env.engine.WakeNow()
+		if err == nil {
+			t.Fatal("WakeNow succeeded despite sessions error")
+		}
+		if !strings.Contains(err.Error(), "ler sessions.json") || !strings.Contains(err.Error(), "sessions boom") {
+			t.Fatalf("WakeNow error = %q, want sessions error", err.Error())
+		}
+		if st := env.engine.GetStatus(); st.State != StateError {
+			t.Fatalf("state = %q, want ERROR", st.State)
+		}
+		if sc, cc, lc := env.cp.counts(); sc != 1 || cc != 1 || lc != 1 {
+			t.Fatalf("R2 calls = %d/%d/%d, want parallel 1/1/1", sc, cc, lc)
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 0 || list != 0 {
+			t.Fatalf("network work despite sessions error: %d/%d/%d", dial, refresh, list)
+		}
+	})
+}
+
+func TestLocalConnectionHoldAcrossReconnect(t *testing.T) {
+	t.Run("held_during_reconnecting_and_relayed_after_recovery", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{10 * time.Millisecond}
+			env.opts.OfflineProbeInterval = 5 * time.Second
+			env.opts.LocalHoldTimeout = 2 * time.Second
+		}, clk)
+		startConnected(t, env)
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+		env.engine.NotifyNetworkLost()
+		waitForState(t, env.engine, StateReconnecting, time.Second)
+
+		conn, err := net.DialTimeout("tcp", t3Addr, time.Second)
+		if err != nil {
+			t.Fatalf("dial t3 while reconnecting: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		buf := make([]byte, 1)
+		if n, err := conn.Read(buf); err == nil {
+			t.Fatalf("unexpected data before reconnect: n=%d", n)
+		} else if !isTimeoutError(err) {
+			t.Fatalf("local connection was not held during RECONNECTING: %v", err)
+		}
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls while connection held = %d, want 1", dial)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateReconnecting {
+			t.Fatalf("state while held = %q, want RECONNECTING", cur.State)
+		}
+
+		env.engine.NotifyNetworkChanged()
+		waitForCondition(t, 3*time.Second, "connected while local connection held", func() bool {
+			d, _, _, _ := env.counts()
+			return d == 2 && env.engine.GetStatus().State == StateConnected
+		})
+		payload := []byte("held-connection-relayed-after-reconnect")
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, err := conn.Write(payload); err != nil {
+			t.Fatalf("write payload on held connection: %v", err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			t.Fatalf("read echo on held connection: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("held connection echo = %q, want %q", got, payload)
+		}
+		_ = conn.Close()
+		waitForCondition(t, 3*time.Second, "held connection relayed accounting", func() bool {
+			s := env.engine.GetStatus()
+			ch := s.Channels["t3"]
+			n := int64(len(payload))
+			return s.ActiveConnections == 0 && ch.Active == 0 && ch.TxBytes >= n && ch.RxBytes >= n
+		})
+		dial, refresh, list, cleanup := env.counts()
+		if dial != 2 || refresh != 1 || list != 1 || cleanup != 0 {
+			t.Fatalf("counts after held relay = dial:%d refresh:%d list:%d cleanup:%d, want 2/1/1/0",
+				dial, refresh, list, cleanup)
+		}
+	})
+
+	t.Run("released_cleanly_when_hold_timeout_expires", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.OfflineProbeInterval = 5 * time.Second
+			env.opts.LocalHoldTimeout = 80 * time.Millisecond
+		}, clk)
+		startConnected(t, env)
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+		env.engine.NotifyNetworkLost()
+		waitForState(t, env.engine, StateReconnecting, time.Second)
+
+		conn, err := net.DialTimeout("tcp", t3Addr, time.Second)
+		if err != nil {
+			t.Fatalf("dial t3: %v", err)
+		}
+		defer conn.Close()
+		start := time.Now()
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err == nil || isTimeoutError(err) {
+			t.Fatalf("held connection did not close after LocalHoldTimeout (err=%v)", err)
+		}
+		if elapsed := time.Since(start); elapsed < 40*time.Millisecond || elapsed > 800*time.Millisecond {
+			t.Fatalf("hold timeout close elapsed = %v, want ~80ms", elapsed)
+		}
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls after hold timeout = %d, want 1", dial)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateReconnecting {
+			t.Fatalf("state after hold timeout = %q, want RECONNECTING", cur.State)
+		}
+	})
+
+	t.Run("released_cleanly_when_grace_expires", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.OfflineProbeInterval = 50 * time.Millisecond
+			env.opts.LocalHoldTimeout = 10 * time.Second
+		}, clk)
+		startConnected(t, env)
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("offline probe failure")
+			}
+			return nil
+		})
+		t3Addr := localAddr(env.engine.GetStatus().Channels["t3"].Port)
+		env.engine.NotifyNetworkLost()
+		waitForState(t, env.engine, StateReconnecting, time.Second)
+
+		conn, err := net.DialTimeout("tcp", t3Addr, time.Second)
+		if err != nil {
+			t.Fatalf("dial t3: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err == nil || !isTimeoutError(err) {
+			t.Fatalf("connection not held before grace expiry: err=%v", err)
+		}
+
+		clk.Advance(121 * time.Second)
+		st := waitForState(t, env.engine, StateStandby, 2*time.Second)
+		if st.Detail != "Em espera (sem rede após 2 min)" || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("expiry status = %+v", st)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := conn.Read(buf); err == nil || isTimeoutError(err) {
+			t.Fatalf("held connection not released on grace expiry (err=%v)", err)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateStandby {
+			t.Fatalf("state after expiry release = %+v", cur)
+		}
+	})
+}
+
+func TestWakeNowDuringReconnectingCancelsLoopAndConnectsImmediately(t *testing.T) {
+	clk := newFakeClock()
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		env.opts.OfflineProbeInterval = 5 * time.Second
+	}, clk)
+	startConnected(t, env)
+	env.engine.NotifyNetworkLost()
+	st := waitForState(t, env.engine, StateReconnecting, time.Second)
+	if st.Detail != "Sem rede — aguardando retorno..." {
+		t.Fatalf("detail = %q", st.Detail)
+	}
+	start := time.Now()
+	if err := env.engine.WakeNow(); err != nil {
+		t.Fatalf("WakeNow during RECONNECTING: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("WakeNow during RECONNECTING took %v, want immediate", elapsed)
+	}
+	st = env.engine.GetStatus()
+	if st.State != StateConnected || st.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("status after WakeNow = %+v, want CONNECTED", st)
+	}
+	time.Sleep(80 * time.Millisecond)
+	dial, refresh, list, cleanup := env.counts()
+	if dial != 2 || refresh != 1 || list != 1 || cleanup != 0 {
+		t.Fatalf("counts after WakeNow = dial:%d refresh:%d list:%d cleanup:%d, want 2/1/1/0",
+			dial, refresh, list, cleanup)
+	}
+	if cur := env.engine.GetStatus(); cur.State != StateConnected {
+		t.Fatalf("old reconnect loop changed state after WakeNow: %+v", cur)
+	}
+	payload := []byte("wake-now-during-reconnecting")
+	if got := echoThrough(t, localAddr(env.engine.GetStatus().Channels["t3"].Port), payload); !bytes.Equal(got, payload) {
+		t.Fatalf("echo after WakeNow mismatch: %q", got)
+	}
+}
+
+func TestGraceExpiryDuringInFlightDialCancelsAtDeadline(t *testing.T) {
+	// Grace of 1s with a dial delay longer than the window: the attempt must be
+	// bounded by the grace deadline and the engine must transition to STANDBY.
+	grace := 1
+	env := newTestEnv(t, func(env *testEnv) {
+		env.cfg.ReconnectGraceSeconds = &grace
+		env.cfg.IdleTimeoutSeconds = 0
+		env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+	})
+	startConnected(t, env)
+	env.setDialDelay(5 * time.Second)
+	env.sshSrv.DropConnections()
+	waitForCondition(t, 2*time.Second, "reconnect dial in flight", func() bool {
+		d, _, _, _ := env.counts()
+		return d == 2 && env.engine.GetStatus().State == StateReconnecting
+	})
+	st := waitForState(t, env.engine, StateStandby, 3*time.Second)
+	if st.Detail != "Em espera (sem rede após 1 s)" {
+		t.Fatalf("detail = %q, want Em espera (sem rede após 1 s)", st.Detail)
+	}
+	if st.ReconnectRemainingSeconds != 0 || st.LastError != "" {
+		t.Fatalf("expiry status = %+v", st)
 	}
 }

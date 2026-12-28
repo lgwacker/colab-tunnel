@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.lgwacker.colabtunnel.BuildConfig
+import dev.lgwacker.colabtunnel.model.TunnelStatus
 import dev.lgwacker.colabtunnel.model.formatBytes
 import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.Vault
@@ -90,6 +91,7 @@ fun SettingsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var idleTimeout by remember { mutableStateOf(300) }
+    var reconnectGrace by remember { mutableStateOf(TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS) }
     var opencodeEnabled by remember { mutableStateOf(true) }
     var socksEnabled by remember { mutableStateOf(true) }
     var autoStartOnBoot by remember { mutableStateOf(true) }
@@ -113,6 +115,7 @@ fun SettingsSheet(
         val settings = result.getOrNull()
         if (settings != null) {
             idleTimeout = settings.idleTimeoutSeconds
+            reconnectGrace = settings.reconnectGraceSeconds
             opencodeEnabled = settings.opencodeEnabled
             socksEnabled = settings.socksEnabled
         } else {
@@ -158,6 +161,7 @@ fun SettingsSheet(
                 runCatching {
                     vault.updateTunnelSettings(
                         idleTimeoutSeconds = idleTimeout,
+                        reconnectGraceSeconds = reconnectGrace,
                         opencodeEnabled = opencodeEnabled,
                         socksEnabled = socksEnabled,
                     )
@@ -222,13 +226,45 @@ fun SettingsSheet(
                     color = TunnelColors.TextSecondary,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    IdleTimeoutChip(60, "1 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
-                    IdleTimeoutChip(300, "5 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
-                    IdleTimeoutChip(600, "10 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                    DurationOptionChip(60, "1 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                    DurationOptionChip(300, "5 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                    DurationOptionChip(600, "10 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    IdleTimeoutChip(900, "15 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
-                    IdleTimeoutChip(0, "Nunca", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                    DurationOptionChip(900, "15 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                    DurationOptionChip(0, "Nunca", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
+                }
+            }
+
+            HorizontalDivider(color = TunnelColors.BorderSubtle, thickness = 1.dp)
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Janela de reconexão",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TunnelColors.TextPrimary,
+                )
+                Text(
+                    text = "Tempo tentando reconectar ao trocar de Wi-Fi/dados ou perder sinal.",
+                    fontSize = 12.sp,
+                    color = TunnelColors.TextSecondary,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DurationOptionChip(0, "Desligado", reconnectGrace, enabled = !loading && !saving) {
+                        reconnectGrace = it
+                    }
+                    DurationOptionChip(120, "2 min (padrão)", reconnectGrace, enabled = !loading && !saving) {
+                        reconnectGrace = it
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DurationOptionChip(300, "5 min", reconnectGrace, enabled = !loading && !saving) {
+                        reconnectGrace = it
+                    }
+                    DurationOptionChip(900, "15 min", reconnectGrace, enabled = !loading && !saving) {
+                        reconnectGrace = it
+                    }
                 }
             }
 
@@ -574,7 +610,7 @@ fun SettingsSheet(
 }
 
 @Composable
-private fun IdleTimeoutChip(
+private fun DurationOptionChip(
     seconds: Int,
     label: String,
     selectedSeconds: Int,

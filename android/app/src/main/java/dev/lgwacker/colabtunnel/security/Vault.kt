@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Log
 import dev.lgwacker.colabtunnel.model.TunnelPorts
+import dev.lgwacker.colabtunnel.model.TunnelStatus
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -30,6 +31,7 @@ data class OAuthCredentials(
 /** User-tunable tunnel settings backed by the encrypted config. */
 data class TunnelSettings(
     val idleTimeoutSeconds: Int = 300,
+    val reconnectGraceSeconds: Int = TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS,
     val opencodeEnabled: Boolean = true,
     val socksEnabled: Boolean = true,
 )
@@ -124,8 +126,19 @@ class Vault(context: Context) {
             ?: throw IllegalStateException("Configuração não encontrada no cofre seguro")
         val root = JSONObject(raw)
         val forwards = root.optJSONArray("forwards")
+        val reconnectGraceSeconds = if (
+            root.has("reconnect_grace_seconds") && !root.isNull("reconnect_grace_seconds")
+        ) {
+            root.optInt(
+                "reconnect_grace_seconds",
+                TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS,
+            ).coerceAtLeast(0)
+        } else {
+            TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS
+        }
         return TunnelSettings(
             idleTimeoutSeconds = root.optInt("idle_timeout_seconds", 300).coerceAtLeast(0),
+            reconnectGraceSeconds = reconnectGraceSeconds,
             opencodeEnabled = resolveOpencodeEnabled(forwards),
             socksEnabled = root.optInt("reverse_socks_port", 0) > 0,
         )
@@ -133,6 +146,7 @@ class Vault(context: Context) {
 
     fun updateTunnelSettings(
         idleTimeoutSeconds: Int,
+        reconnectGraceSeconds: Int = TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS,
         opencodeEnabled: Boolean,
         socksEnabled: Boolean,
     ) {
@@ -143,6 +157,9 @@ class Vault(context: Context) {
 
             // Matches bundle.Payload.idle_timeout_seconds in the Go core.
             root.put("idle_timeout_seconds", idleTimeoutSeconds.coerceAtLeast(0))
+
+            // Matches bundle.Payload.reconnect_grace_seconds in the Go core.
+            root.put("reconnect_grace_seconds", reconnectGraceSeconds.coerceAtLeast(0))
 
             // Matches bundle.Payload.forwards[] (ForwardRule.name == "opencode").
             val forwards = root.optJSONArray("forwards")

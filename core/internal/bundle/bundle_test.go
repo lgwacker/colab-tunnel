@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -587,6 +588,168 @@ func TestPayloadDeviceControlPort(t *testing.T) {
 			}
 			if _, encErr := Encrypt(p, "pw"); encErr == nil {
 				t.Fatalf("Encrypt accepted DeviceControlPort %d", port)
+			}
+		}
+	})
+}
+
+func TestPayloadReconnectGraceSeconds(t *testing.T) {
+	if DefaultReconnectGraceSeconds != 120 {
+		t.Fatalf("DefaultReconnectGraceSeconds = %d, want 120", DefaultReconnectGraceSeconds)
+	}
+
+	t.Run("nil_receiver_default", func(t *testing.T) {
+		var nilPayload *Payload
+		if got := nilPayload.EffectiveReconnectGraceSeconds(); got != 120 {
+			t.Fatalf("nil Payload.EffectiveReconnectGraceSeconds() = %d, want 120", got)
+		}
+	})
+
+	// Backward compatibility: an existing encrypted bundle without the
+	// reconnect_grace_seconds field decrypts with a nil pointer, defaults to
+	// 120, and remains valid.
+	t.Run("backward_compatible_omitted_default", func(t *testing.T) {
+		passphrase := "legacy-reconnect-bundle-passphrase"
+		legacyPayload := validPayload()
+		if legacyPayload.ReconnectGraceSeconds != nil {
+			t.Fatalf("validPayload ReconnectGraceSeconds = %v, want nil default", *legacyPayload.ReconnectGraceSeconds)
+		}
+		rawPayload, err := json.Marshal(legacyPayload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rawPayload, &rawMap); err != nil {
+			t.Fatalf("unmarshal payload map: %v", err)
+		}
+		if _, ok := rawMap["reconnect_grace_seconds"]; ok {
+			t.Fatal("nil ReconnectGraceSeconds should be omitted from JSON")
+		}
+		legacyBundle := sealEnvelope(t, rawPayload, passphrase, minIterations, BundleAAD)
+		decrypted, err := Decrypt(legacyBundle, passphrase)
+		if err != nil {
+			t.Fatalf("Decrypt(legacy bundle): %v", err)
+		}
+		if decrypted.ReconnectGraceSeconds != nil {
+			t.Fatalf("decrypted legacy ReconnectGraceSeconds = %d, want nil", *decrypted.ReconnectGraceSeconds)
+		}
+		if got := decrypted.EffectiveReconnectGraceSeconds(); got != DefaultReconnectGraceSeconds {
+			t.Fatalf("decrypted legacy EffectiveReconnectGraceSeconds() = %d, want %d", got, DefaultReconnectGraceSeconds)
+		}
+		if err := decrypted.Validate(); err != nil {
+			t.Fatalf("legacy decrypted payload Validate: %v", err)
+		}
+	})
+
+	// Explicit 0 disables the reconnect grace period and must be preserved
+	// through JSON and Encrypt/Decrypt (non-nil pointer to 0).
+	t.Run("explicit_zero_roundtrip", func(t *testing.T) {
+		zero := 0
+		payload := validPayload()
+		payload.ReconnectGraceSeconds = &zero
+		if err := payload.Validate(); err != nil {
+			t.Fatalf("explicit 0 Validate: %v", err)
+		}
+		if got := payload.EffectiveReconnectGraceSeconds(); got != 0 {
+			t.Fatalf("EffectiveReconnectGraceSeconds() = %d, want 0", got)
+		}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		if !strings.Contains(string(encoded), `"reconnect_grace_seconds":0`) {
+			t.Fatalf("payload JSON missing reconnect_grace_seconds:0: %s", encoded)
+		}
+		var jsonDecoded Payload
+		if err := json.Unmarshal(encoded, &jsonDecoded); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if jsonDecoded.ReconnectGraceSeconds == nil || *jsonDecoded.ReconnectGraceSeconds != 0 {
+			t.Fatalf("JSON roundtrip ReconnectGraceSeconds = %v, want non-nil pointer to 0", jsonDecoded.ReconnectGraceSeconds)
+		}
+		if got := jsonDecoded.EffectiveReconnectGraceSeconds(); got != 0 {
+			t.Fatalf("JSON roundtrip EffectiveReconnectGraceSeconds() = %d, want 0", got)
+		}
+
+		passphrase := "reconnect-grace-zero-passphrase"
+		bundleBytes, err := Encrypt(payload, passphrase)
+		if err != nil {
+			t.Fatalf("Encrypt: %v", err)
+		}
+		decrypted, err := Decrypt(bundleBytes, passphrase)
+		if err != nil {
+			t.Fatalf("Decrypt: %v", err)
+		}
+		if decrypted.ReconnectGraceSeconds == nil || *decrypted.ReconnectGraceSeconds != 0 {
+			t.Fatalf("Encrypt/Decrypt roundtrip ReconnectGraceSeconds = %v, want non-nil pointer to 0", decrypted.ReconnectGraceSeconds)
+		}
+		if got := decrypted.EffectiveReconnectGraceSeconds(); got != 0 {
+			t.Fatalf("Encrypt/Decrypt roundtrip EffectiveReconnectGraceSeconds() = %d, want 0", got)
+		}
+		if err := decrypted.Validate(); err != nil {
+			t.Fatalf("decrypted payload Validate: %v", err)
+		}
+	})
+
+	t.Run("positive_values_roundtrip", func(t *testing.T) {
+		passphrase := "reconnect-grace-positive-passphrase"
+		for _, grace := range []int{120, 300, 900} {
+			g := grace
+			payload := validPayload()
+			payload.ReconnectGraceSeconds = &g
+			if err := payload.Validate(); err != nil {
+				t.Fatalf("ReconnectGraceSeconds %d rejected: %v", grace, err)
+			}
+			if got := payload.EffectiveReconnectGraceSeconds(); got != grace {
+				t.Fatalf("EffectiveReconnectGraceSeconds() = %d, want %d", got, grace)
+			}
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatalf("marshal payload (%d): %v", grace, err)
+			}
+			if !strings.Contains(string(encoded), fmt.Sprintf(`"reconnect_grace_seconds":%d`, grace)) {
+				t.Fatalf("payload JSON missing reconnect_grace_seconds:%d: %s", grace, encoded)
+			}
+			var jsonDecoded Payload
+			if err := json.Unmarshal(encoded, &jsonDecoded); err != nil {
+				t.Fatalf("unmarshal payload (%d): %v", grace, err)
+			}
+			if jsonDecoded.ReconnectGraceSeconds == nil || *jsonDecoded.ReconnectGraceSeconds != grace {
+				t.Fatalf("JSON roundtrip ReconnectGraceSeconds = %v, want %d", jsonDecoded.ReconnectGraceSeconds, grace)
+			}
+			// Seal at minIterations so the -race run stays fast; full
+			// Encrypt/Decrypt is covered by explicit_zero_roundtrip.
+			bundleBytes := sealEnvelope(t, encoded, passphrase, minIterations, BundleAAD)
+			decrypted, err := Decrypt(bundleBytes, passphrase)
+			if err != nil {
+				t.Fatalf("Decrypt (%d): %v", grace, err)
+			}
+			if decrypted.ReconnectGraceSeconds == nil || *decrypted.ReconnectGraceSeconds != grace {
+				t.Fatalf("Encrypt/Decrypt roundtrip ReconnectGraceSeconds = %v, want %d", decrypted.ReconnectGraceSeconds, grace)
+			}
+			if got := decrypted.EffectiveReconnectGraceSeconds(); got != grace {
+				t.Fatalf("Encrypt/Decrypt roundtrip EffectiveReconnectGraceSeconds() = %d, want %d", got, grace)
+			}
+			if err := decrypted.Validate(); err != nil {
+				t.Fatalf("decrypted payload (%d) Validate: %v", grace, err)
+			}
+		}
+	})
+
+	t.Run("negative_values_rejected", func(t *testing.T) {
+		for _, grace := range []int{-1, -120} {
+			g := grace
+			p := validPayload()
+			p.ReconnectGraceSeconds = &g
+			err := p.Validate()
+			if err == nil {
+				t.Fatalf("ReconnectGraceSeconds %d accepted, want error", grace)
+			}
+			if !strings.Contains(err.Error(), "reconnect_grace_seconds") {
+				t.Fatalf("error %q does not mention reconnect_grace_seconds", err)
+			}
+			if _, encErr := Encrypt(p, "pw"); encErr == nil {
+				t.Fatalf("Encrypt accepted ReconnectGraceSeconds %d", grace)
 			}
 		}
 	})

@@ -67,8 +67,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * IPC ([TunnelIpc]); all state is instance-local to this service.
  *
  * The wake lock is held only while [TunnelIpc.shouldHoldWakeLock] is true
- * (CONNECTING, or CONNECTED with the screen off) with a re-armed 30-minute timeout,
- * and released immediately otherwise.
+ * (CONNECTING, RECONNECTING, or CONNECTED with the screen off) with a re-armed
+ * 30-minute timeout, and released immediately otherwise.
  */
 class TunnelForegroundService : Service(), DeviceControlApprovalHost {
 
@@ -110,6 +110,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private var hasObservedInitialNetwork: Boolean = false
     private var activeNetworkHandle: Long = NO_NETWORK_HANDLE
     private var activeTransportSignature: Int = NO_TRANSPORT_SIGNATURE
+    private var activeNetworkValidated: Boolean = false
     private var pendingNetworkNotifyRunnable: Runnable? = null
 
     private val powerManager: PowerManager by lazy {
@@ -997,6 +998,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             root.put("screen_on", status.screenOn)
             root.put("idle_timeout_seconds", status.idleTimeoutSeconds)
             root.put("idle_remaining_seconds", status.idleRemainingSeconds)
+            root.put("reconnect_grace_seconds", status.reconnectGraceSeconds)
+            root.put("reconnect_remaining_seconds", status.reconnectRemainingSeconds)
             root.put("active_connections", status.activeConnections)
             root.put("connected_since_unix", status.connectedSinceUnix)
             root.put("last_activity_unix", status.lastActivityUnix)
@@ -1042,7 +1045,10 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         return signature
     }
 
-    private fun scheduleNetworkChangedNotify() {
+    private fun isNetworkValidated(caps: NetworkCapabilities?): Boolean =
+        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+    private fun scheduleNetworkChangedNotify(delayMs: Long = NETWORK_STABILIZE_DELAY_MS) {
         synchronized(networkStateGuard) {
             pendingNetworkNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
             val runnable = object : Runnable {
@@ -1053,19 +1059,44 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                         }
                     }
                     if (destroyed || stopping) return
-                    engineExecutor.execute {
-                        if (destroyed || stopping) return@execute
-                        val eng = engine ?: return@execute
-                        try {
-                            eng.notifyNetworkChanged()
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Falha ao notificar mudança de rede", t)
+                    try {
+                        engineExecutor.execute {
+                            if (destroyed || stopping) return@execute
+                            val eng = engine ?: return@execute
+                            try {
+                                eng.notifyNetworkChanged()
+                            } catch (t: Throwable) {
+                                Log.w(TAG, "Falha ao notificar mudança de rede", t)
+                            }
                         }
+                    } catch (e: RejectedExecutionException) {
+                        Log.w(TAG, "Executor do engine já encerrado ao notificar mudança de rede", e)
                     }
                 }
             }
             pendingNetworkNotifyRunnable = runnable
-            mainHandler.postDelayed(runnable, NETWORK_STABILIZE_DELAY_MS)
+            mainHandler.postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun submitNetworkLost() {
+        synchronized(networkStateGuard) {
+            pendingNetworkNotifyRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingNetworkNotifyRunnable = null
+        }
+        if (destroyed || stopping) return
+        try {
+            engineExecutor.execute {
+                if (destroyed || stopping) return@execute
+                val eng = engine ?: return@execute
+                try {
+                    eng.notifyNetworkLost()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao notificar perda de rede", t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Executor do engine já encerrado ao notificar perda de rede", e)
         }
     }
 
@@ -1073,34 +1104,42 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val handle = network.networkHandle
-                val sig = try {
+                val caps = try {
                     connectivityManager.getNetworkCapabilities(network)
-                        ?.let(::transportSignature)
-                        ?: NO_TRANSPORT_SIGNATURE
                 } catch (t: Throwable) {
                     Log.w(TAG, "Falha ao ler capacidades de rede em onAvailable", t)
-                    NO_TRANSPORT_SIGNATURE
+                    null
                 }
-                val shouldNotify = synchronized(networkStateGuard) {
+                val sig = caps?.let(::transportSignature) ?: NO_TRANSPORT_SIGNATURE
+                val validated = isNetworkValidated(caps)
+                var notifyDelayMs: Long? = null
+                synchronized(networkStateGuard) {
                     if (!hasObservedInitialNetwork) {
                         hasObservedInitialNetwork = true
                         activeNetworkHandle = handle
                         activeTransportSignature = sig
-                        false
+                        activeNetworkValidated = validated
                     } else if (handle != activeNetworkHandle) {
                         activeNetworkHandle = handle
                         activeTransportSignature = sig
-                        true
+                        activeNetworkValidated = validated
+                        notifyDelayMs = if (validated) {
+                            NETWORK_VALIDATED_NOTIFY_DELAY_MS
+                        } else {
+                            NETWORK_STABILIZE_DELAY_MS
+                        }
                     } else {
+                        val becameValidated = !activeNetworkValidated && validated
                         if (sig != NO_TRANSPORT_SIGNATURE) {
                             activeTransportSignature = sig
                         }
-                        false
+                        activeNetworkValidated = validated
+                        if (becameValidated) {
+                            notifyDelayMs = NETWORK_VALIDATED_NOTIFY_DELAY_MS
+                        }
                     }
                 }
-                if (shouldNotify) {
-                    scheduleNetworkChangedNotify()
-                }
+                notifyDelayMs?.let { scheduleNetworkChangedNotify(it) }
             }
 
             override fun onCapabilitiesChanged(
@@ -1109,38 +1148,67 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             ) {
                 val handle = network.networkHandle
                 val sig = transportSignature(networkCapabilities)
-                val shouldNotify = synchronized(networkStateGuard) {
-                    if (!hasObservedInitialNetwork) {
-                        hasObservedInitialNetwork = true
-                        activeNetworkHandle = handle
-                        activeTransportSignature = sig
-                        false
-                    } else if (handle != activeNetworkHandle) {
-                        activeNetworkHandle = handle
-                        activeTransportSignature = sig
-                        true
-                    } else if (activeTransportSignature == NO_TRANSPORT_SIGNATURE) {
-                        activeTransportSignature = sig
-                        false
-                    } else if (sig != activeTransportSignature) {
-                        activeTransportSignature = sig
+                val validated = isNetworkValidated(networkCapabilities)
+                val notifyDelayMs: Long? = synchronized(networkStateGuard) {
+                    when {
+                        !hasObservedInitialNetwork -> {
+                            hasObservedInitialNetwork = true
+                            activeNetworkHandle = handle
+                            activeTransportSignature = sig
+                            activeNetworkValidated = validated
+                            null
+                        }
+                        handle != activeNetworkHandle -> {
+                            activeNetworkHandle = handle
+                            activeTransportSignature = sig
+                            activeNetworkValidated = validated
+                            if (validated) {
+                                NETWORK_VALIDATED_NOTIFY_DELAY_MS
+                            } else {
+                                NETWORK_STABILIZE_DELAY_MS
+                            }
+                        }
+                        !activeNetworkValidated && validated -> {
+                            activeTransportSignature = sig
+                            activeNetworkValidated = true
+                            NETWORK_VALIDATED_NOTIFY_DELAY_MS
+                        }
+                        activeTransportSignature != NO_TRANSPORT_SIGNATURE &&
+                            sig != activeTransportSignature -> {
+                            activeTransportSignature = sig
+                            activeNetworkValidated = validated
+                            if (validated) {
+                                NETWORK_VALIDATED_NOTIFY_DELAY_MS
+                            } else {
+                                NETWORK_STABILIZE_DELAY_MS
+                            }
+                        }
+                        else -> {
+                            activeNetworkValidated = validated
+                            if (activeTransportSignature == NO_TRANSPORT_SIGNATURE) {
+                                activeTransportSignature = sig
+                            }
+                            null
+                        }
+                    }
+                }
+                notifyDelayMs?.let { scheduleNetworkChangedNotify(it) }
+            }
+
+            override fun onLost(network: Network) {
+                val handle = network.networkHandle
+                val lostActiveNetwork = synchronized(networkStateGuard) {
+                    if (hasObservedInitialNetwork && handle == activeNetworkHandle) {
+                        activeNetworkHandle = NO_NETWORK_HANDLE
+                        activeTransportSignature = NO_TRANSPORT_SIGNATURE
+                        activeNetworkValidated = false
                         true
                     } else {
                         false
                     }
                 }
-                if (shouldNotify) {
-                    scheduleNetworkChangedNotify()
-                }
-            }
-
-            override fun onLost(network: Network) {
-                val handle = network.networkHandle
-                synchronized(networkStateGuard) {
-                    if (hasObservedInitialNetwork && handle == activeNetworkHandle) {
-                        activeNetworkHandle = NO_NETWORK_HANDLE
-                        activeTransportSignature = NO_TRANSPORT_SIGNATURE
-                    }
+                if (lostActiveNetwork) {
+                    submitNetworkLost()
                 }
             }
         }
@@ -1159,6 +1227,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             hasObservedInitialNetwork = false
             activeNetworkHandle = NO_NETWORK_HANDLE
             activeTransportSignature = NO_TRANSPORT_SIGNATURE
+            activeNetworkValidated = false
             pendingRunnable
         }
         if (pending != null) {
@@ -1632,6 +1701,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         private const val WAKE_LOCK_TAG = "ColabTunnel:ActiveSSH"
         private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
         private const val NETWORK_STABILIZE_DELAY_MS = 1_000L
+        private const val NETWORK_VALIDATED_NOTIFY_DELAY_MS = 150L
         private const val NO_NETWORK_HANDLE = -1L
         private const val NO_TRANSPORT_SIGNATURE = -1
         private const val TRANSPORT_WIFI_BIT = 1 shl 0

@@ -475,7 +475,9 @@ class UiVisualVerificationTest {
         composeTestRule.onNodeWithText("Configurações").assertIsDisplayed()
         composeTestRule.onNodeWithText("Timeout de ociosidade").assertIsDisplayed()
         composeTestRule.onNodeWithText("10 min").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Janela de reconexão").assertIsDisplayed()
+        composeTestRule.onNodeWithText("2 min (padrão)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Desligado").assertIsDisplayed()
 
         // Wait for the sheet's initial vault/prefs load to settle so the captured frame is deterministic.
         waitForUiCondition("settings sheet initial load") {
@@ -489,6 +491,10 @@ class UiVisualVerificationTest {
             composeTestRule.onNode(isDialog()).captureToImage().asAndroidBitmap()
         }
         savePng(sheetBitmap, "04-settings-sheet.png")
+
+        composeTestRule.onNodeWithText("Iniciar em espera ao reiniciar")
+            .performScrollTo()
+            .assertIsDisplayed()
 
         val versionText = "Versão atual: v${BuildConfig.VERSION_NAME}"
         composeTestRule.onNodeWithText(versionText).performScrollTo()

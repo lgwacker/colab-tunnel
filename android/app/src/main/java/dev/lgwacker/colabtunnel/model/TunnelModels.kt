@@ -16,6 +16,7 @@ enum class TunnelState(val wireValue: String) {
     STOPPED("STOPPED"),
     STANDBY("STANDBY"),
     CONNECTING("CONNECTING"),
+    RECONNECTING("RECONNECTING"),
     CONNECTED("CONNECTED"),
     VM_RECYCLING("VM_RECYCLING"),
     VM_STOPPED("VM_STOPPED"),
@@ -34,6 +35,7 @@ val TunnelState.displayLabel: String
         TunnelState.STOPPED -> "Parado"
         TunnelState.STANDBY -> "Em espera"
         TunnelState.CONNECTING -> "Conectando..."
+        TunnelState.RECONNECTING -> "Reconectando..."
         TunnelState.CONNECTED -> "Conectado"
         TunnelState.VM_RECYCLING -> "VM reciclando"
         TunnelState.VM_STOPPED -> "VM parada"
@@ -45,6 +47,7 @@ val TunnelState.shortDescription: String
         TunnelState.STOPPED -> "Serviço parado. Toque em Conectar para iniciar o túnel."
         TunnelState.STANDBY -> "Aguardando atividade do T3 ou um toque em Conectar."
         TunnelState.CONNECTING -> "Estabelecendo túnel SSH com a VM Colab..."
+        TunnelState.RECONNECTING -> "Sustentando túnel — reconectando automaticamente..."
         TunnelState.CONNECTED -> "Túnel ativo — conexões abertas sob demanda."
         TunnelState.VM_RECYCLING -> "A VM está sendo reciclada pelo GitHub Actions."
         TunnelState.VM_STOPPED -> "A VM Colab está desligada no momento."
@@ -118,15 +121,19 @@ data class TunnelStatus(
     val channels: Map<String, ChannelStatus> = emptyMap(),
     val lastError: String = "",
     val deviceControlArmed: Boolean = false,
+    val reconnectGraceSeconds: Int = TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS,
+    val reconnectRemainingSeconds: Int = 0,
 ) {
     val t3: ChannelStatus get() = channels[KEY_T3] ?: DEFAULT_T3
     val opencode: ChannelStatus get() = channels[KEY_OPENCODE] ?: DEFAULT_OPENCODE
     val socks5: ChannelStatus get() = channels[KEY_SOCKS5] ?: DEFAULT_SOCKS5
     val deviceControl: ChannelStatus get() = channels[KEY_DEVICE_CONTROL] ?: DEFAULT_DEVICE_CONTROL
 
-    /** True only while the tunnel holds a wake lock for an active/connecting SSH session. */
+    /** True only while the tunnel holds a wake lock for an active/connecting/reconnecting SSH session. */
     val isActive: Boolean
-        get() = state == TunnelState.CONNECTING || state == TunnelState.CONNECTED
+        get() = state == TunnelState.CONNECTING ||
+            state == TunnelState.RECONNECTING ||
+            state == TunnelState.CONNECTED
 
     val isRunning: Boolean
         get() = state != TunnelState.STOPPED
@@ -136,6 +143,7 @@ data class TunnelStatus(
         const val KEY_OPENCODE = "opencode"
         const val KEY_SOCKS5 = "socks5"
         const val KEY_DEVICE_CONTROL = "device_control"
+        const val DEFAULT_RECONNECT_GRACE_SECONDS = 120
 
         private val DEFAULT_T3 = ChannelStatus(TunnelPorts.T3, false, 0, 0L, 0L)
         private val DEFAULT_OPENCODE = ChannelStatus(TunnelPorts.OPENCODE, false, 0, 0L, 0L)
@@ -165,6 +173,14 @@ data class TunnelStatus(
                 }
             }
 
+            val reconnectGraceSeconds = if (
+                root.has("reconnect_grace_seconds") && !root.isNull("reconnect_grace_seconds")
+            ) {
+                root.optInt("reconnect_grace_seconds", DEFAULT_RECONNECT_GRACE_SECONDS).coerceAtLeast(0)
+            } else {
+                DEFAULT_RECONNECT_GRACE_SECONDS
+            }
+
             return TunnelStatus(
                 state = TunnelState.fromWire(root.optString("state", "")),
                 detail = root.optString("detail", ""),
@@ -179,6 +195,8 @@ data class TunnelStatus(
                 channels = channels,
                 lastError = root.optString("last_error", ""),
                 deviceControlArmed = root.optBoolean("device_control_armed", false),
+                reconnectGraceSeconds = reconnectGraceSeconds,
+                reconnectRemainingSeconds = root.optInt("reconnect_remaining_seconds", 0).coerceAtLeast(0),
             )
         }
     }
@@ -258,6 +276,18 @@ fun formatBytes(bytes: Long): String {
 fun formatIdleCountdown(idleTimeoutSeconds: Int, idleRemainingSeconds: Int): String {
     if (idleTimeoutSeconds <= 0) return "Sem timeout"
     val remaining = idleRemainingSeconds.coerceAtLeast(0)
+    val minutes = remaining / 60
+    val seconds = remaining % 60
+    return if (minutes > 0) {
+        "${minutes}m ${seconds.toString().padStart(2, '0')}s"
+    } else {
+        "${seconds}s"
+    }
+}
+
+/** Formats the reconnect grace countdown shown while the tunnel is reconnecting. */
+fun formatReconnectCountdown(remainingSeconds: Int): String {
+    val remaining = remainingSeconds.coerceAtLeast(0)
     val minutes = remaining / 60
     val seconds = remaining % 60
     return if (minutes > 0) {

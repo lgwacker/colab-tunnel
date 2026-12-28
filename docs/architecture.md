@@ -88,7 +88,7 @@ flowchart LR
 | `internal/colab` | [client.go](../core/internal/colab/client.go), [oauth.go](../core/internal/colab/oauth.go), [wsconn.go](../core/internal/colab/wsconn.go), [cleanup.go](../core/internal/colab/cleanup.go) | Fluxo OAuth remote copy-paste, `GET /tun/m/assignments?authuser=0`, validação CPU-only, WebSocket SSH `/colab/ssh` e limpeza de `sshd` órfão via kernel Jupyter. |
 | `internal/socks5` | [socks5.go](../core/internal/socks5/socks5.go) | Servidor SOCKS5 mínimo (NO AUTH, somente CONNECT) com blocklist de redes privadas/loopback/link-local/CGNAT/multicast/reservadas, usada pelo proxy reverso do telefone. |
 | `internal/sshclient` | [sshclient.go](../core/internal/sshclient/sshclient.go), [tofu.go](../core/internal/sshclient/tofu.go) | Handshake SSH sobre um `Transport` plugável, keepalive (`keepalive@openssh.com`), e pinagem TOFU de host key por sessão. |
-| `internal/tunnel` | `core/internal/tunnel/` | Orquestração do engine: máquina de estados, listeners locais com Socket Activation, idle sleep inteligente, forwards, listener reverso `-R 127.0.0.1:49379`, watcher de `sessions.json`/`control.json`/`lease.json`, backoff e política de reconexão. |
+| `internal/tunnel` | `core/internal/tunnel/` | Orquestração do engine: máquina de estados, listeners locais com Socket Activation, idle sleep inteligente, forwards, listener reverso `-R 127.0.0.1:49379`, watcher de `sessions.json`/`control.json`/`lease.json`, backoff e política de reconexão, túnel sustentado (`reconnect_grace_seconds`), fast-path resume (cache em RAM) com R2 paralelo e retenção de conexões locais. |
 | `mobile` | `core/mobile/` | Única fronteira exportada para o `gomobile` (`Mobile`, `Engine`, `StatusListener`). Não faz parte de `internal/`. |
 
 ### `bundle`: payload do `.ctbundle`
@@ -105,6 +105,7 @@ O envelope JSON (`version`, `kdf`, `iterations`, `cipher`, `aad`, `salt_b64`, `n
 | `forwards` | Regras `name`, `enabled`, `local_port`, `remote_host`, `remote_port` (ex.: `t3` `49378 → 127.0.0.1:3773`, `opencode` `49377 → 127.0.0.1:4096`). |
 | `reverse_socks_port` | Porta do listener reverso (`49379`; `0` desabilita). |
 | `idle_timeout_seconds` | Janela de ociosidade (padrão `300`; `0` nunca dorme). |
+| `reconnect_grace_seconds` | Janela de reconexão sustentada em segundos (opcional no `.ctbundle` v1; omitido = `120` s retrocompatível; `0` desativa). Ver “Túnel sustentado e retomada rápida”. |
 
 O `colabctl export-android-bundle` monta esse payload a partir do `config.json` + segredos do cofre (`rclone.conf`, chave SSH, token OAuth) e grava o envelope com permissão `0600`. O app importa o arquivo (máx. 8 MB), chama `Mobile.decryptBundle(bytes, passphrase)`, valida que o resultado é JSON e regrava no cofre StrongBox.
 
@@ -190,17 +191,25 @@ stateDiagram-v2
   CONNECTING --> CONNECTED: SSH + TOFU + forwards + SOCKS reverso prontos
   CONNECTING --> VM_STOPPED: control.json status=stopped
   CONNECTING --> VM_RECYCLING: lease ativo / VM em reciclagem
-  CONNECTING --> ERROR: falha de rede / OAuth / política CPU-only
+  CONNECTING --> ERROR: falha terminal / OAuth / política CPU-only
   CONNECTED --> STANDBY: Smart Idle Sleep / Sleep manual
   CONNECTED --> VM_STOPPED: VM parada
   CONNECTED --> VM_RECYCLING: VM reciclada
-  CONNECTED --> ERROR: queda de SSH / erro
+  CONNECTED --> RECONNECTING: quedas de SSH/rede (grace > 0)
+  CONNECTING --> RECONNECTING: quedas de SSH/rede (grace > 0)
+  RECONNECTING --> CONNECTED: retorno validado / fast-path resume
+  RECONNECTING --> STANDBY: janela expirada / Sleep manual
+  RECONNECTING --> VM_STOPPED: control.json status=stopped
+  RECONNECTING --> VM_RECYCLING: lease ativo / reciclagem
+  RECONNECTING --> ERROR: condição terminal (política CPU-only, host key/OAuth)
+  CONNECTED --> ERROR: erro terminal (grace = 0)
   VM_STOPPED --> STANDBY: Wake / nova conexão
   VM_RECYCLING --> STANDBY: Wake / nova conexão
   ERROR --> STANDBY: Wake / nova conexão
   STANDBY --> STOPPED: Stop
   CONNECTING --> STOPPED: Stop
   CONNECTED --> STOPPED: Stop
+  RECONNECTING --> STOPPED: Stop
   VM_STOPPED --> STOPPED: Stop
   VM_RECYCLING --> STOPPED: Stop
   ERROR --> STOPPED: Stop
@@ -211,14 +220,22 @@ stateDiagram-v2
 | `STOPPED` | — | fechados | não | serviço encerrado |
 | `STANDBY` | fechado | `127.0.0.1:49378` (+ `49377` se habilitado) ligados | não | "Em espera (toque ou abra o T3)" |
 | `CONNECTING` | discando | ligados (conexões aguardam) | sim | "Conectando à VM Colab..." |
+| `RECONNECTING` | rediscando | ligados (conexões aguardam até ~25 s ou o fim da janela) | sim | "Reconectando..." |
 | `CONNECTED` | ativo | ativos + `-R 127.0.0.1:49379` | sim | "Conectado · T3 :49378" |
 | `VM_RECYCLING` | — | ligados | não | "VM reciclando (GitHub Actions)" |
 | `VM_STOPPED` | — | ligados | não | "VM parada" |
 | `ERROR` | — | ligados | não | "Erro: <motivo>" |
 
 - **Socket Activation** — em `STANDBY` os listeners TCP de loopback permanecem abertos, mas não existe sessão SSH nem wake lock. Quando um cliente local conecta em `127.0.0.1:49378`/`49377` (ex.: navegador do PC via `adb forward`, ou WebView do T3), o engine transita para `CONNECTING`, estabelece SSH + forwards e só então conclui o relay da conexão aceita. O botão **Wake** e o início pelo dashboard disparam o mesmo caminho sem esperar conexão.
-- **Smart Idle Sleep** — em `CONNECTED`, o engine monitora `active_connections` (canais T3/OpenCode/SOCKS) e `last_activity_unix`; atividade/conexões renovam a janela de `idle_timeout_seconds` (padrão 300 s; `0` desativa). O estado de tela do Android (`ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF` → `engine.notifyScreenState` → `screen_on` no status) e mudanças de rede (`ConnectivityManager` com debounce de 750 ms → `engine.notifyNetworkChanged`) realimentam a decisão de ociosidade/reconexão. Ao expirar a janela (ou em **Sleep** manual), o engine fecha o SSH e volta a `STANDBY`, **mantendo a VM viva** e os listeners abertos para a próxima ativação; o contador restante aparece no dashboard (`idle_remaining_seconds`).
-- **Wake lock** — o `TunnelForegroundService` mantém `PARTIAL_WAKE_LOCK` apenas enquanto o estado é `CONNECTING` ou `CONNECTED` (`TunnelStatus.isActive`) e libera imediatamente nos demais estados e em `onDestroy`.
+- **Retenção de conexões locais (Local Connection Hold)** — conexões aceitas em `127.0.0.1:49378`/`49377` durante `CONNECTING` ou `RECONNECTING` aguardam o retorno do SSH (até ~25 s ou o término da janela de reconexão) antes de serem encaminhadas, reduzindo erros visíveis em trocas de rede.
+- **Smart Idle Sleep** — em `CONNECTED`, o engine monitora `active_connections` (canais T3/OpenCode/SOCKS) e `last_activity_unix`; atividade/conexões renovam a janela de `idle_timeout_seconds` (padrão 300 s; `0` desativa). O estado de tela do Android (`ACTION_SCREEN_ON`/`ACTION_SCREEN_OFF` → `engine.notifyScreenState` → `screen_on` no status) e mudanças de rede (`ConnectivityManager` com debounce de 750 ms → `engine.notifyNetworkChanged`) realimentam a decisão de ociosidade/reconexão. Ao expirar a janela (ou em **Sleep** manual), o engine fecha o SSH, limpa o cache de fast-path e volta a `STANDBY`, **mantendo a VM viva** e os listeners abertos para a próxima ativação; o contador restante aparece no dashboard (`idle_remaining_seconds`).
+- **Wake lock** — o `TunnelForegroundService` mantém `PARTIAL_WAKE_LOCK` enquanto o estado é `CONNECTING`, `RECONNECTING` ou `CONNECTED` (`TunnelStatus.isActive`), inclusive com a tela apagada (timeout máximo de 30 min), e libera imediatamente ao sair desses estados e em `onDestroy`.
+
+### Túnel sustentado e retomada rápida
+
+- **Túnel sustentado (`reconnect_grace_seconds`)** — ao perder a rede ou cair o SSH estando em `CONNECTED`/`CONNECTING`, o engine mantém a intenção ativa por até `reconnect_grace_seconds` (padrão `120` s; `0` desativa) no estado `RECONNECTING` ("Reconectando..."). O status JSON expõe `reconnect_grace_seconds` e `reconnect_remaining_seconds`. Enquanto offline, aguarda o retorno de rede validada (`NET_CAPABILITY_VALIDATED` via `ConnectivityManager.NetworkCallback` → `notifyNetworkChanged()` / `notifyNetworkLost()`) sem polling agressivo; com rede disponível, usa backoff curto (`1s → 2s → 4s → 8s → 15s`). Para imediatamente em condições terminais (`VM_STOPPED`, `VM_RECYCLING`, violação CPU-only `ErrKindPolicy`, `HostKeyMismatchError` sem reciclagem, falha OAuth permanente, `SleepNow`/`Stop`) e nunca é iniciado a partir de `STANDBY`/`STOPPED`/`VM_STOPPED`/`VM_RECYCLING`. Se a janela expirar sem recuperação, libera wake lock/recursos e volta a `STANDBY` ("Em espera (sem rede após 2 min)"), mantendo o Socket Activation pronto.
+- **Fast-path resume + R2 paralelo** — após `ValidateCPUOnly` e TOFU, o engine mantém em RAM o cache da última sessão verificada (`runtimeURL`, `proxyToken`, `kernelID`, `sessionFingerprint`, `verifiedAt`, TTL de 15 min). Numa reconexão dentro do TTL, disca direto para `wss://<runtime>/colab/ssh` com o TOFU existente, pulando R2, OAuth e `ListAssignments`; em falha não-429, invalida o cache e faz fallback transparente para o caminho frio na mesma tentativa. No caminho frio, `control.json`, `lease.json` e `sessions.json` são buscados em paralelo no R2. O cache é limpo em `SleepNow`, sono por ociosidade, `Stop`, `VM_STOPPED`, `VM_RECYCLING`, erros de autenticação OAuth e recarga de configuração.
+- **Recuperação 429** — a progressão padrão de backoff é `1s → 2s → 4s → 8s → 12s`, executando `CleanupStaleSSHD` nas tentativas 1 e 3.
 - **Ciclo de vida Android** — `TunnelForegroundService` roda em primeiro plano (`foregroundServiceType="specialUse"`, notificação silenciosa de baixa prioridade), executa todas as chamadas bloqueantes do `Engine` em um `ExecutorService` de thread única e delega ao `BootReceiver` o retorno a `STANDBY` após `BOOT_COMPLETED` quando há cofre importado.
 
 ## Fronteira `gomobile`
@@ -244,16 +261,17 @@ Isso gera a API Java/Kotlin em `dev.lgwacker.colabtunnel.mobile` consumida pelo 
 | `Mobile.newEngine(configJson, stateDir, statusListener): Engine` | Serviço: cria o engine com o JSON do cofre e um diretório de estado privado (`filesDir/engine-state`). |
 | `Engine.startStandby()`, `wakeNow()`, `sleepNow()`, `stop()` | Controle transacional do ciclo de vida/estado. |
 | `Engine.getStatusJSON()` | Snapshot síncrono do status (além do push via `StatusListener.onStatusChanged`). |
-| `Engine.notifyScreenState(on)`, `notifyNetworkChanged()` | Eventos do Android para a política de ociosidade e reconexão. |
+| `Engine.notifyScreenState(on)`, `notifyNetworkChanged()`, `notifyNetworkLost()` | Eventos do Android para a política de ociosidade e reconexão: tela, retorno de rede validada (`NET_CAPABILITY_VALIDATED` via `ConnectivityManager.NetworkCallback` → `notifyNetworkChanged()`) e perda de rede (`notifyNetworkLost()`). |
+| `Engine.updateReconnectGraceSeconds(seconds)` | Configurações: atualiza `reconnect_grace_seconds` em runtime (`0` desativa). |
 
-O JSON de status consumido por `TunnelModels.kt` contém: `state` (`STOPPED`, `STANDBY`, `CONNECTING`, `CONNECTED`, `VM_RECYCLING`, `VM_STOPPED`, `ERROR`), `detail`, `session_name`, `screen_on`, `idle_timeout_seconds`, `idle_remaining_seconds`, `active_connections`, `connected_since_unix`, `last_activity_unix`, `last_error` e `channels` (`t3`, `opencode`, `socks5` → `port`, `enabled`, `active`, `tx_bytes`, `rx_bytes`).
+O JSON de status consumido por `TunnelModels.kt` contém: `state` (`STOPPED`, `STANDBY`, `CONNECTING`, `RECONNECTING`, `CONNECTED`, `VM_RECYCLING`, `VM_STOPPED`, `ERROR`), `detail`, `session_name`, `screen_on`, `idle_timeout_seconds`, `idle_remaining_seconds`, `reconnect_grace_seconds`, `reconnect_remaining_seconds`, `active_connections`, `connected_since_unix`, `last_activity_unix`, `last_error` e `channels` (`t3`, `opencode`, `socks5` → `port`, `enabled`, `active`, `tx_bytes`, `rx_bytes`).
 
 ## Camada Android (Kotlin/Compose)
 
 - **`MainActivity`** — edge-to-edge, pede `POST_NOTIFICATIONS` no Android 13+, aplica `FLAG_SECURE` enquanto a tela de onboarding ou o diálogo de OAuth estão visíveis, e alterna entre `OnboardingScreen` e `DashboardScreen` conforme `Vault.hasConfig()`.
 - **`OnboardingScreen`** — seleciona `.ctbundle` via Storage Access Framework (`OpenDocument`), limita a 8 MB, chama `Mobile.decryptBundle` em `Dispatchers.IO`, valida JSON, grava no `Vault` e inicia o serviço (`startOrReload`).
 - **`DashboardScreen`** — cartão de status e ações (Wake/Sleep/Conectar/Parar), contadores por canal, contagem regressiva de ociosidade, reautenticação OAuth, cartão de bateria (checa `PowerManager.isIgnoringBatteryOptimizations` e abre os detalhes do app) e cartão ADB com os comandos copiáveis.
-- **`SettingsSheet`** — ajusta `idle_timeout_seconds` (60/300/600/900/0), habilita/desabilita o forward do OpenCode e o proxy reverso SOCKS5; regrava o JSON no `Vault` e recarrega o engine.
+- **`SettingsSheet`** — ajusta `idle_timeout_seconds` (60/300/600/900/0) e `reconnect_grace_seconds` (Desligado `0`, 2 min padrão, 5 min, 15 min), habilita/desabilita o forward do OpenCode e o proxy reverso SOCKS5; regrava o JSON no `Vault` e recarrega o engine.
 - **`Vault`** — `filesDir/vault.enc` (`12-byte IV || ciphertext + 16-byte GCM tag`), chave AES-256-GCM no AndroidKeyStore (alias `colab_tunnel_vault_aes256_gcm_v1`, StrongBox preferido, fallback TEE). Ver [security.md](security.md).
 - **`TunnelForegroundService` / `BootReceiver`** — hospedam o engine, notificação, wake lock, listeners de tela/rede e auto-start em standby no boot.
 

@@ -376,12 +376,24 @@ private fun ColabTunnelApp(
                 runCatching {
                     val parsed = JSONObject(config)
                     val timeout = parsed.optInt("idle_timeout_seconds", 300).coerceAtLeast(0)
+                    val reconnectGraceSeconds = if (
+                        parsed.has("reconnect_grace_seconds") &&
+                        !parsed.isNull("reconnect_grace_seconds")
+                    ) {
+                        parsed.optInt(
+                            "reconnect_grace_seconds",
+                            TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS,
+                        ).coerceAtLeast(0)
+                    } else {
+                        TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS
+                    }
                     serviceClient.setOfflineStatus(
                         TunnelStatus(
                             state = TunnelState.STOPPED,
                             sessionName = parsed.optString("session_name", "work"),
                             idleTimeoutSeconds = timeout,
                             idleRemainingSeconds = timeout,
+                            reconnectGraceSeconds = reconnectGraceSeconds,
                         )
                     )
                 }
