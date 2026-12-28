@@ -44,9 +44,11 @@ var (
 	_ func(*Engine) error                 = (*Engine).WakeNow
 	_ func(*Engine) error                 = (*Engine).SleepNow
 	_ func(*Engine)                       = (*Engine).NotifyNetworkChanged
+	_ func(*Engine)                       = (*Engine).NotifyNetworkLost
 	_ func(*Engine, bool)                 = (*Engine).NotifyScreenState
 	_ func(*Engine, bool)                 = (*Engine).SetUIObserverAttached
 	_ func(*Engine, int32)                = (*Engine).UpdateIdleTimeoutSeconds
+	_ func(*Engine, int32)                = (*Engine).UpdateReconnectGraceSeconds
 	_ func(*Engine) string                = (*Engine).GetStatusJSON
 	_ func(*Engine) string                = (*Engine).GetCachedQuotasJSON
 	_ func(*Engine) (string, error)       = (*Engine).FetchQuotasJSON
@@ -310,18 +312,20 @@ type wireChannel struct {
 }
 
 type wireStatus struct {
-	State                string                 `json:"state"`
-	Detail               string                 `json:"detail"`
-	SessionName          string                 `json:"session_name"`
-	ScreenOn             bool                   `json:"screen_on"`
-	DeviceControlArmed   bool                   `json:"device_control_armed"`
-	IdleTimeoutSeconds   int                    `json:"idle_timeout_seconds"`
-	IdleRemainingSeconds int                    `json:"idle_remaining_seconds"`
-	ActiveConnections    int                    `json:"active_connections"`
-	ConnectedSinceUnix   int64                  `json:"connected_since_unix"`
-	LastActivityUnix     int64                  `json:"last_activity_unix"`
-	Channels             map[string]wireChannel `json:"channels"`
-	LastError            string                 `json:"last_error"`
+	State                     string                 `json:"state"`
+	Detail                    string                 `json:"detail"`
+	SessionName               string                 `json:"session_name"`
+	ScreenOn                  bool                   `json:"screen_on"`
+	DeviceControlArmed        bool                   `json:"device_control_armed"`
+	IdleTimeoutSeconds        int                    `json:"idle_timeout_seconds"`
+	IdleRemainingSeconds      int                    `json:"idle_remaining_seconds"`
+	ReconnectGraceSeconds     int                    `json:"reconnect_grace_seconds"`
+	ReconnectRemainingSeconds int                    `json:"reconnect_remaining_seconds"`
+	ActiveConnections         int                    `json:"active_connections"`
+	ConnectedSinceUnix        int64                  `json:"connected_since_unix"`
+	LastActivityUnix          int64                  `json:"last_activity_unix"`
+	Channels                  map[string]wireChannel `json:"channels"`
+	LastError                 string                 `json:"last_error"`
 }
 
 func decodeWireStatus(t *testing.T, raw string) wireStatus {
@@ -387,6 +391,16 @@ func TestMobileEngineLifecycleAndStatusJSON(t *testing.T) {
 	}
 	if before.SessionName != "work" || !before.ScreenOn || before.IdleTimeoutSeconds != 300 {
 		t.Fatalf("initial status fields unexpected: %+v", before)
+	}
+	initialRaw := eng.GetStatusJSON()
+	if !strings.Contains(initialRaw, `"reconnect_grace_seconds":120`) {
+		t.Fatalf("initial status JSON missing reconnect_grace_seconds:120: %s", initialRaw)
+	}
+	if !strings.Contains(initialRaw, `"reconnect_remaining_seconds":0`) {
+		t.Fatalf("initial status JSON missing reconnect_remaining_seconds:0: %s", initialRaw)
+	}
+	if before.ReconnectGraceSeconds != 120 || before.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("initial reconnect status fields = grace:%d remaining:%d, want 120/0", before.ReconnectGraceSeconds, before.ReconnectRemainingSeconds)
 	}
 	for _, name := range []string{"t3", "opencode", "socks5"} {
 		if _, ok := before.Channels[name]; !ok {
@@ -484,6 +498,108 @@ func TestMobileEngineLifecycleAndStatusJSON(t *testing.T) {
 	}
 	if _, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", payload.Forwards[0].LocalPort), 300*time.Millisecond); err == nil {
 		t.Fatal("local listener still reachable after Stop")
+	}
+}
+
+func TestMobileReconnectGraceAndNetworkLost(t *testing.T) {
+	// Nil and zero-value receivers must be safe no-ops.
+	var nilEng *Engine
+	nilEng.NotifyNetworkLost()
+	nilEng.UpdateReconnectGraceSeconds(60)
+	nilRaw := nilEng.GetStatusJSON()
+	nilStatus := decodeWireStatus(t, nilRaw)
+	if nilStatus.State != "STOPPED" || nilStatus.ReconnectGraceSeconds != 120 || nilStatus.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("nil GetStatusJSON reconnect fields = %+v, want STOPPED 120/0", nilStatus)
+	}
+	if !strings.Contains(nilRaw, `"reconnect_grace_seconds":120`) {
+		t.Fatalf("nil GetStatusJSON = %q, want reconnect_grace_seconds:120", nilRaw)
+	}
+	zero := &Engine{}
+	zero.NotifyNetworkLost()
+	zero.UpdateReconnectGraceSeconds(60)
+	zeroRaw := zero.GetStatusJSON()
+	zeroStatus := decodeWireStatus(t, zeroRaw)
+	if zeroStatus.State != "STOPPED" || zeroStatus.ReconnectGraceSeconds != 120 || zeroStatus.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("zero Engine GetStatusJSON reconnect fields = %+v, want STOPPED 120/0", zeroStatus)
+	}
+
+	// Omitted reconnect_grace_seconds defaults to 120 in status JSON.
+	omittedPayload := fixturePayload()
+	if omittedPayload.ReconnectGraceSeconds != nil {
+		t.Fatalf("fixturePayload ReconnectGraceSeconds = %d, want nil", *omittedPayload.ReconnectGraceSeconds)
+	}
+	omittedPayload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	omittedPayload.ReverseSocksPort = 0
+	omittedPayload.R2Crypt.PasswordIsObscured = false
+	omittedConfig, err := json.Marshal(omittedPayload)
+	if err != nil {
+		t.Fatalf("marshal omitted config: %v", err)
+	}
+	if strings.Contains(string(omittedConfig), "reconnect_grace_seconds") {
+		t.Fatalf("omitted config JSON unexpectedly contains reconnect_grace_seconds: %s", omittedConfig)
+	}
+	eng, err := NewEngine(string(omittedConfig), t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine(omitted): %v", err)
+	}
+	defer eng.Stop()
+
+	omittedRaw := eng.GetStatusJSON()
+	omittedStatus := decodeWireStatus(t, omittedRaw)
+	if omittedStatus.ReconnectGraceSeconds != 120 || omittedStatus.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("omitted reconnect grace status = grace:%d remaining:%d, want 120/0", omittedStatus.ReconnectGraceSeconds, omittedStatus.ReconnectRemainingSeconds)
+	}
+	if !strings.Contains(omittedRaw, `"reconnect_grace_seconds":120`) {
+		t.Fatalf("status JSON missing reconnect_grace_seconds:120: %s", omittedRaw)
+	}
+
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+
+	// Runtime updates, including negative clamping to 0.
+	eng.UpdateReconnectGraceSeconds(300)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.ReconnectGraceSeconds != 300 {
+		t.Fatalf("reconnect_grace_seconds after UpdateReconnectGraceSeconds(300) = %d, want 300", got.ReconnectGraceSeconds)
+	}
+	eng.UpdateReconnectGraceSeconds(-5)
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.ReconnectGraceSeconds != 0 {
+		t.Fatalf("reconnect_grace_seconds after UpdateReconnectGraceSeconds(-5) = %d, want 0", got.ReconnectGraceSeconds)
+	}
+
+	// NotifyNetworkLost in STANDBY is a safe no-op.
+	eng.NotifyNetworkLost()
+	if got := decodeWireStatus(t, eng.GetStatusJSON()); got.State != "STANDBY" {
+		t.Fatalf("state after NotifyNetworkLost in STANDBY = %q, want STANDBY", got.State)
+	}
+
+	// Explicit "reconnect_grace_seconds": 0 in config is preserved.
+	zeroGrace := 0
+	explicitPayload := fixturePayload()
+	explicitPayload.ReconnectGraceSeconds = &zeroGrace
+	explicitPayload.R2Crypt.PasswordIsObscured = false
+	explicitConfig, err := json.Marshal(explicitPayload)
+	if err != nil {
+		t.Fatalf("marshal explicit zero config: %v", err)
+	}
+	if !strings.Contains(string(explicitConfig), `"reconnect_grace_seconds":0`) {
+		t.Fatalf("explicit config JSON missing reconnect_grace_seconds:0: %s", explicitConfig)
+	}
+	explicitEng, err := NewEngine(string(explicitConfig), t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("NewEngine(explicit zero): %v", err)
+	}
+	defer explicitEng.Stop()
+	explicitRaw := explicitEng.GetStatusJSON()
+	explicitStatus := decodeWireStatus(t, explicitRaw)
+	if explicitStatus.ReconnectGraceSeconds != 0 {
+		t.Fatalf("explicit zero reconnect_grace_seconds status = %d, want 0 (raw=%s)", explicitStatus.ReconnectGraceSeconds, explicitRaw)
+	}
+	if explicitStatus.ReconnectRemainingSeconds != 0 {
+		t.Fatalf("explicit zero reconnect_remaining_seconds status = %d, want 0", explicitStatus.ReconnectRemainingSeconds)
 	}
 }
 
@@ -1025,19 +1141,21 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 		}
 	}
 	expectedMethods := map[string]string{
-		"StartStandby":             "func(*mobile.Engine) error",
-		"Stop":                     "func(*mobile.Engine) error",
-		"WakeNow":                  "func(*mobile.Engine) error",
-		"SleepNow":                 "func(*mobile.Engine) error",
-		"NotifyNetworkChanged":     "func(*mobile.Engine)",
-		"NotifyScreenState":        "func(*mobile.Engine, bool)",
-		"SetUIObserverAttached":    "func(*mobile.Engine, bool)",
-		"SetDeviceControlHandler":  "func(*mobile.Engine, mobile.DeviceControlHandler)",
-		"SetDeviceControlArmed":    "func(*mobile.Engine, bool)",
-		"UpdateIdleTimeoutSeconds": "func(*mobile.Engine, int32)",
-		"GetStatusJSON":            "func(*mobile.Engine) string",
-		"GetCachedQuotasJSON":      "func(*mobile.Engine) string",
-		"FetchQuotasJSON":          "func(*mobile.Engine) (string, error)",
+		"StartStandby":                "func(*mobile.Engine) error",
+		"Stop":                        "func(*mobile.Engine) error",
+		"WakeNow":                     "func(*mobile.Engine) error",
+		"SleepNow":                    "func(*mobile.Engine) error",
+		"NotifyNetworkChanged":        "func(*mobile.Engine)",
+		"NotifyNetworkLost":           "func(*mobile.Engine)",
+		"NotifyScreenState":           "func(*mobile.Engine, bool)",
+		"SetUIObserverAttached":       "func(*mobile.Engine, bool)",
+		"SetDeviceControlHandler":     "func(*mobile.Engine, mobile.DeviceControlHandler)",
+		"SetDeviceControlArmed":       "func(*mobile.Engine, bool)",
+		"UpdateIdleTimeoutSeconds":    "func(*mobile.Engine, int32)",
+		"UpdateReconnectGraceSeconds": "func(*mobile.Engine, int32)",
+		"GetStatusJSON":               "func(*mobile.Engine) string",
+		"GetCachedQuotasJSON":         "func(*mobile.Engine) string",
+		"FetchQuotasJSON":             "func(*mobile.Engine) (string, error)",
 	}
 	enginePtrType := reflect.TypeOf((*Engine)(nil))
 	for name, want := range expectedMethods {

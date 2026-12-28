@@ -27,6 +27,9 @@ const (
 	// device control HTTP server when Payload.DeviceControlPort is 0 (the
 	// backward-compatible default for existing bundles).
 	DefaultDeviceControlPort = 49380
+	// DefaultReconnectGraceSeconds is the default active reconnect grace period
+	// when Payload.ReconnectGraceSeconds is omitted (nil) in legacy bundles.
+	DefaultReconnectGraceSeconds = 120
 
 	minIterations = 100000
 	saltSize      = 16
@@ -70,16 +73,30 @@ type R2CryptConfig struct {
 
 // Payload is the plaintext configuration carried inside a bundle.
 type Payload struct {
-	Version            int           `json:"version"`
-	SessionName        string        `json:"session_name"`
-	SSHPrivateKeyPEM   string        `json:"ssh_private_key_pem"`
-	SSHPublicKey       string        `json:"ssh_public_key"`
-	OAuth              OAuthConfig   `json:"oauth"`
-	R2Crypt            R2CryptConfig `json:"r2crypt"`
-	Forwards           []ForwardRule `json:"forwards"`
-	ReverseSocksPort   int           `json:"reverse_socks_port"`
-	DeviceControlPort  int           `json:"device_control_port,omitempty"`
-	IdleTimeoutSeconds int           `json:"idle_timeout_seconds"`
+	Version               int           `json:"version"`
+	SessionName           string        `json:"session_name"`
+	SSHPrivateKeyPEM      string        `json:"ssh_private_key_pem"`
+	SSHPublicKey          string        `json:"ssh_public_key"`
+	OAuth                 OAuthConfig   `json:"oauth"`
+	R2Crypt               R2CryptConfig `json:"r2crypt"`
+	Forwards              []ForwardRule `json:"forwards"`
+	ReverseSocksPort      int           `json:"reverse_socks_port"`
+	DeviceControlPort     int           `json:"device_control_port,omitempty"`
+	IdleTimeoutSeconds    int           `json:"idle_timeout_seconds"`
+	ReconnectGraceSeconds *int          `json:"reconnect_grace_seconds,omitempty"`
+}
+
+// EffectiveReconnectGraceSeconds returns the configured reconnect grace period
+// in seconds, defaulting to DefaultReconnectGraceSeconds (120) when omitted
+// (nil) in legacy bundles. An explicit 0 disables the reconnect grace period.
+func (p *Payload) EffectiveReconnectGraceSeconds() int {
+	if p == nil || p.ReconnectGraceSeconds == nil {
+		return DefaultReconnectGraceSeconds
+	}
+	if *p.ReconnectGraceSeconds < 0 {
+		return 0
+	}
+	return *p.ReconnectGraceSeconds
 }
 
 // Envelope is the JSON representation of an encrypted bundle.
@@ -165,6 +182,9 @@ func (p *Payload) Validate() error {
 	}
 	if p.IdleTimeoutSeconds < 0 {
 		return fmt.Errorf("bundle: idle_timeout_seconds must be >= 0, got %d", p.IdleTimeoutSeconds)
+	}
+	if p.ReconnectGraceSeconds != nil && *p.ReconnectGraceSeconds < 0 {
+		return fmt.Errorf("bundle: reconnect_grace_seconds must be >= 0, got %d", *p.ReconnectGraceSeconds)
 	}
 	return nil
 }

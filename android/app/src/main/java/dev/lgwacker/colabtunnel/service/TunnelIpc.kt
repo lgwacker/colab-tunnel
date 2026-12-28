@@ -3,6 +3,7 @@ package dev.lgwacker.colabtunnel.service
 import dev.lgwacker.colabtunnel.model.TunnelPorts
 import dev.lgwacker.colabtunnel.model.TunnelState
 import dev.lgwacker.colabtunnel.model.TunnelStatus
+import dev.lgwacker.colabtunnel.model.formatReconnectCountdown
 
 /**
  * Wire protocol shared between the UI process and `:tunnel` service process,
@@ -43,6 +44,14 @@ object TunnelIpc {
             TunnelState.STOPPED -> "Parado"
             TunnelState.STANDBY -> "Em espera (toque ou abra o T3)"
             TunnelState.CONNECTING -> status.detail.ifBlank { "Conectando à VM Colab..." }
+            TunnelState.RECONNECTING -> {
+                val baseDetail = status.detail.ifBlank { "Reconectando à VM Colab..." }
+                if (status.reconnectRemainingSeconds > 0) {
+                    "$baseDetail · ${formatReconnectCountdown(status.reconnectRemainingSeconds)}"
+                } else {
+                    baseDetail
+                }
+            }
             TunnelState.CONNECTED -> "Conectado · T3 :${TunnelPorts.T3}"
             TunnelState.VM_RECYCLING -> "VM reciclando (GitHub Actions)"
             TunnelState.VM_STOPPED -> "VM parada"
@@ -59,5 +68,6 @@ object TunnelIpc {
 
     fun shouldHoldWakeLock(status: TunnelStatus): Boolean =
         status.state == TunnelState.CONNECTING ||
+            status.state == TunnelState.RECONNECTING ||
             (status.state == TunnelState.CONNECTED && !status.screenOn)
 }

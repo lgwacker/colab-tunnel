@@ -315,6 +315,30 @@ class GhostModeTest {
     }
 
     @Test
+    fun `notification key changes when RECONNECTING detail or remaining countdown changes`() {
+        val base = TunnelStatus(
+            state = TunnelState.RECONNECTING,
+            detail = "Sinal perdido — aguardando Wi-Fi",
+            reconnectGraceSeconds = 120,
+            reconnectRemainingSeconds = 120,
+        )
+        val detailChanged = base.copy(detail = "Troca de rede em andamento")
+        val countdownChanged = base.copy(reconnectRemainingSeconds = 65)
+
+        val baseKey = TunnelIpc.computeNotificationKey(NOTIFICATION_TITLE, base)
+        assertNotEquals(
+            "Changing RECONNECTING detail must change the notification key",
+            baseKey,
+            TunnelIpc.computeNotificationKey(NOTIFICATION_TITLE, detailChanged),
+        )
+        assertNotEquals(
+            "Changing RECONNECTING remaining countdown must change the notification key",
+            baseKey,
+            TunnelIpc.computeNotificationKey(NOTIFICATION_TITLE, countdownChanged),
+        )
+    }
+
+    @Test
     fun `notification key changes when ERROR lastError changes`() {
         val base = TunnelStatus(
             state = TunnelState.ERROR,
@@ -404,6 +428,28 @@ class GhostModeTest {
         assertNotEquals(errorFirstText, errorSecondText)
     }
 
+    @Test
+    fun `notification text for RECONNECTING includes remaining countdown when positive`() {
+        val withCountdown = TunnelStatus(
+            state = TunnelState.RECONNECTING,
+            detail = "Sustentando túnel",
+            reconnectRemainingSeconds = 65,
+        )
+        val text = TunnelIpc.computeNotificationText(withCountdown)
+        assertTrue(text.contains("Sustentando túnel"))
+        assertTrue("Expected countdown in notification text: $text", text.contains("· 1m 05s"))
+
+        val withoutCountdown = withCountdown.copy(reconnectRemainingSeconds = 0)
+        assertEquals("Sustentando túnel", TunnelIpc.computeNotificationText(withoutCountdown))
+
+        val blankDetail = TunnelStatus(
+            state = TunnelState.RECONNECTING,
+            detail = "",
+            reconnectRemainingSeconds = 0,
+        )
+        assertEquals("Reconectando à VM Colab...", TunnelIpc.computeNotificationText(blankDetail))
+    }
+
     // --- Smart WakeLock policy ----------------------------------------------
 
     @Test
@@ -418,6 +464,22 @@ class GhostModeTest {
             "CONNECTING with screenOn=false must hold the wake lock",
             TunnelIpc.shouldHoldWakeLock(
                 TunnelStatus(state = TunnelState.CONNECTING, screenOn = false),
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldHoldWakeLock holds while RECONNECTING regardless of screen state`() {
+        assertTrue(
+            "RECONNECTING with screenOn=true must hold the wake lock",
+            TunnelIpc.shouldHoldWakeLock(
+                TunnelStatus(state = TunnelState.RECONNECTING, screenOn = true),
+            ),
+        )
+        assertTrue(
+            "RECONNECTING with screenOn=false must hold the wake lock",
+            TunnelIpc.shouldHoldWakeLock(
+                TunnelStatus(state = TunnelState.RECONNECTING, screenOn = false),
             ),
         )
     }

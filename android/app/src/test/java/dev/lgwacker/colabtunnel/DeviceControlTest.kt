@@ -1678,6 +1678,7 @@ class DeviceControlTest {
             TunnelState.STOPPED to "Parado",
             TunnelState.STANDBY to "Em espera (toque ou abra o T3)",
             TunnelState.CONNECTING to "Conectando à VM Colab...",
+            TunnelState.RECONNECTING to "Reconectando à VM Colab...",
             TunnelState.CONNECTED to "Conectado · T3 :49378",
             TunnelState.VM_RECYCLING to "VM reciclando (GitHub Actions)",
             TunnelState.VM_STOPPED to "VM parada",

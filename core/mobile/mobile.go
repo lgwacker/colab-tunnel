@@ -142,6 +142,16 @@ func (e *Engine) NotifyNetworkChanged() {
 	e.inner.NotifyNetworkChanged()
 }
 
+// NotifyNetworkLost reports that device network connectivity was lost so the
+// engine can pause reconnects and apply the configured reconnect grace period.
+// It is a safe no-op when the engine is not initialized.
+func (e *Engine) NotifyNetworkLost() {
+	if e == nil || e.inner == nil {
+		return
+	}
+	e.inner.NotifyNetworkLost()
+}
+
 // SetUIObserverAttached records whether a UI status observer is attached.
 func (e *Engine) SetUIObserverAttached(attached bool) {
 	if e == nil || e.inner == nil {
@@ -204,10 +214,23 @@ func (e *Engine) UpdateIdleTimeoutSeconds(seconds int32) {
 	e.inner.UpdateIdleTimeoutSeconds(s)
 }
 
+// UpdateReconnectGraceSeconds changes the active reconnect grace period at
+// runtime. Negative values are clamped to 0 (grace period disabled).
+func (e *Engine) UpdateReconnectGraceSeconds(seconds int32) {
+	if e == nil || e.inner == nil {
+		return
+	}
+	s := int(seconds)
+	if s < 0 {
+		s = 0
+	}
+	e.inner.UpdateReconnectGraceSeconds(s)
+}
+
 // GetStatusJSON returns the current status snapshot as JSON.
 func (e *Engine) GetStatusJSON() string {
 	if e == nil || e.inner == nil {
-		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"device_control_armed":false,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"last_sleep_unix":0,"channels":{},"last_error":""}`
+		return `{"state":"STOPPED","detail":"","session_name":"","screen_on":true,"device_control_armed":false,"idle_timeout_seconds":0,"idle_remaining_seconds":0,"reconnect_grace_seconds":120,"reconnect_remaining_seconds":0,"active_connections":0,"connected_since_unix":0,"last_activity_unix":0,"last_sleep_unix":0,"channels":{},"last_error":""}`
 	}
 	return e.inner.GetStatusJSON()
 }

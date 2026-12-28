@@ -67,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -117,6 +118,7 @@ import dev.lgwacker.colabtunnel.model.formatIdleCountdown
 import dev.lgwacker.colabtunnel.model.formatLocalTimeHHMM
 import dev.lgwacker.colabtunnel.model.formatQuotaNumber
 import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
+import dev.lgwacker.colabtunnel.model.formatReconnectCountdown
 import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
 import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
@@ -606,7 +608,9 @@ private fun StatusHeroCard(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val accent = tunnelStateColor(status.state)
-    val showingActiveState = status.state == TunnelState.CONNECTED || status.state == TunnelState.CONNECTING
+    val showingActiveState = status.state == TunnelState.CONNECTED ||
+        status.state == TunnelState.CONNECTING ||
+        status.state == TunnelState.RECONNECTING
     val runningOrActive = isServiceRunning || status.isRunning
 
     // Ticker leve apenas em primeiro plano: repeatOnLifecycle(STARTED) cancela o loop ao ir para
@@ -618,6 +622,23 @@ private fun StatusHeroCard(
             while (status.state == TunnelState.CONNECTED) {
                 delay(15_000L)
                 nowUnix = System.currentTimeMillis() / 1000L
+            }
+        }
+    }
+
+    // Contagem regressiva local da janela de reconexão: só roda em primeiro plano enquanto
+    // RECONNECTING está ativo e decrementa até zero, sem wakeups em segundo plano.
+    var reconnectRemaining by remember { mutableIntStateOf(0) }
+    LaunchedEffect(lifecycleOwner, status.state, status.reconnectRemainingSeconds) {
+        if (status.state != TunnelState.RECONNECTING) {
+            reconnectRemaining = 0
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            reconnectRemaining = status.reconnectRemainingSeconds.coerceAtLeast(0)
+            while (reconnectRemaining > 0) {
+                delay(1_000L)
+                reconnectRemaining -= 1
             }
         }
     }
@@ -682,13 +703,23 @@ private fun StatusHeroCard(
                         idlePolicy
                     }
                 }
+                TunnelState.RECONNECTING -> {
+                    subtitle = status.detail.ifBlank { status.state.shortDescription }
+                    secondaryLine = if (status.reconnectGraceSeconds > 0 && reconnectRemaining > 0) {
+                        "Tentando manter túnel · ${formatReconnectCountdown(reconnectRemaining)} restantes"
+                    } else if (status.reconnectGraceSeconds > 0) {
+                        "Janela de reconexão ativa"
+                    } else {
+                        null
+                    }
+                }
                 TunnelState.STANDBY -> {
                     subtitle = if (lastSleepHHMM.isNotEmpty()) {
                         "Dormiu às $lastSleepHHMM • acorda ao abrir o T3"
                     } else {
                         "Acorda automaticamente ao abrir o T3"
                     }
-                    secondaryLine = null
+                    secondaryLine = status.detail.takeIf { it.contains("sem rede", ignoreCase = true) }
                 }
                 else -> {
                     subtitle = status.detail.ifBlank { status.state.shortDescription }
@@ -758,7 +789,7 @@ private fun StatusHeroCard(
 
 @Composable
 private fun StatusDot(state: TunnelState, color: Color) {
-    val dotAlpha = if (state == TunnelState.CONNECTING) {
+    val dotAlpha = if (state == TunnelState.CONNECTING || state == TunnelState.RECONNECTING) {
         val transition = rememberInfiniteTransition(label = "statusDot")
         val animated by transition.animateFloat(
             initialValue = 1f,

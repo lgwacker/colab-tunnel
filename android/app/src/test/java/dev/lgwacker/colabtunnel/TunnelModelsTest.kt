@@ -17,6 +17,7 @@ import dev.lgwacker.colabtunnel.model.formatIdleCountdown
 import dev.lgwacker.colabtunnel.model.formatLocalTimeHHMM
 import dev.lgwacker.colabtunnel.model.formatQuotaNumber
 import dev.lgwacker.colabtunnel.model.formatQuotaProjectionLabel
+import dev.lgwacker.colabtunnel.model.formatReconnectCountdown
 import dev.lgwacker.colabtunnel.model.formatRelativeTimestamp
 import dev.lgwacker.colabtunnel.model.formatUploadCounter
 import dev.lgwacker.colabtunnel.model.shortDescription
@@ -49,14 +50,64 @@ class TunnelModelsTest {
     fun `state labels and descriptions are populated`() {
         assertEquals("Em espera", TunnelState.STANDBY.displayLabel)
         assertEquals("Conectando...", TunnelState.CONNECTING.displayLabel)
+        assertEquals("Reconectando...", TunnelState.RECONNECTING.displayLabel)
         assertEquals("Conectado", TunnelState.CONNECTED.displayLabel)
         assertEquals("VM reciclando", TunnelState.VM_RECYCLING.displayLabel)
         assertEquals("VM parada", TunnelState.VM_STOPPED.displayLabel)
         assertEquals("Erro", TunnelState.ERROR.displayLabel)
         assertEquals("Parado", TunnelState.STOPPED.displayLabel)
+        assertEquals(
+            "Sustentando túnel — reconectando automaticamente...",
+            TunnelState.RECONNECTING.shortDescription,
+        )
         for (state in TunnelState.entries) {
             assertTrue(state.shortDescription.isNotBlank())
         }
+    }
+
+    @Test
+    fun `reconnecting state parses wire value and is active and running`() {
+        assertEquals("RECONNECTING", TunnelState.RECONNECTING.wireValue)
+        assertEquals(TunnelState.RECONNECTING, TunnelState.fromWire("RECONNECTING"))
+        assertEquals(TunnelState.RECONNECTING, TunnelState.fromWire("  reconnecting "))
+
+        val status = TunnelStatus.fromJson("""{"state":"RECONNECTING"}""")
+        assertEquals(TunnelState.RECONNECTING, status.state)
+        assertTrue(status.isActive)
+        assertTrue(status.isRunning)
+    }
+
+    @Test
+    fun `reconnect grace seconds defaults to 120 and clamps negative values`() {
+        assertEquals(120, TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS)
+
+        val omitted = TunnelStatus.fromJson("""{"state":"STANDBY"}""")
+        assertEquals(120, omitted.reconnectGraceSeconds)
+
+        val disabled = TunnelStatus.fromJson("""{"state":"STANDBY","reconnect_grace_seconds":0}""")
+        assertEquals(0, disabled.reconnectGraceSeconds)
+
+        val fiveMinutes = TunnelStatus.fromJson("""{"state":"STANDBY","reconnect_grace_seconds":300}""")
+        assertEquals(300, fiveMinutes.reconnectGraceSeconds)
+
+        val negative = TunnelStatus.fromJson("""{"state":"STANDBY","reconnect_grace_seconds":-30}""")
+        assertEquals(0, negative.reconnectGraceSeconds)
+    }
+
+    @Test
+    fun `reconnect remaining seconds defaults to zero preserves positive and clamps negative`() {
+        val omitted = TunnelStatus.fromJson("""{"state":"RECONNECTING"}""")
+        assertEquals(0, omitted.reconnectRemainingSeconds)
+
+        val positive = TunnelStatus.fromJson(
+            """{"state":"RECONNECTING","reconnect_remaining_seconds":47}""",
+        )
+        assertEquals(47, positive.reconnectRemainingSeconds)
+
+        val negative = TunnelStatus.fromJson(
+            """{"state":"RECONNECTING","reconnect_remaining_seconds":-5}""",
+        )
+        assertEquals(0, negative.reconnectRemainingSeconds)
     }
 
     @Test
@@ -268,6 +319,15 @@ class TunnelModelsTest {
         assertEquals("9s", formatIdleCountdown(60, 9))
         assertEquals("0s", formatIdleCountdown(60, 0))
         assertEquals("0s", formatIdleCountdown(60, -5))
+    }
+
+    @Test
+    fun `format reconnect countdown handles zero seconds minutes and negative input`() {
+        assertEquals("0s", formatReconnectCountdown(0))
+        assertEquals("9s", formatReconnectCountdown(9))
+        assertEquals("1m 05s", formatReconnectCountdown(65))
+        assertEquals("2m 00s", formatReconnectCountdown(120))
+        assertEquals("0s", formatReconnectCountdown(-5))
     }
 
     @Test

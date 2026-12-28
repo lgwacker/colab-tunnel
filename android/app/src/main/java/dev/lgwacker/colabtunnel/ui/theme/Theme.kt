@@ -67,7 +67,7 @@ fun ColabTunnelTheme(content: @Composable () -> Unit) {
 fun tunnelStateColor(state: TunnelState): Color = when (state) {
     TunnelState.CONNECTED -> TunnelColors.LiveEmerald
     TunnelState.STANDBY, TunnelState.STOPPED -> TunnelColors.TextMuted
-    TunnelState.CONNECTING, TunnelState.VM_RECYCLING -> TunnelColors.StatusAmber
+    TunnelState.CONNECTING, TunnelState.RECONNECTING, TunnelState.VM_RECYCLING -> TunnelColors.StatusAmber
     TunnelState.ERROR, TunnelState.VM_STOPPED -> TunnelColors.StatusCoral
 }
 
