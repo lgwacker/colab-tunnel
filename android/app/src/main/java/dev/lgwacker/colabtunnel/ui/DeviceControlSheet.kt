@@ -1662,13 +1662,13 @@ private fun openAppDetailsSettings(context: Context) {
 }
 
 private fun openAccessibilitySettings(context: Context) {
-    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    launchSettingsIntent(
-        context,
-        intent,
-        "Não foi possível abrir as configurações de acessibilidade.",
-    )
+    if (!BiometricAuthHelper.openAccessibilitySettings(context)) {
+        Toast.makeText(
+            context,
+            "Não foi possível abrir as configurações de acessibilidade.",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
 }
 
 private fun launchSettingsIntent(context: Context, intent: Intent, errorMessage: String) {

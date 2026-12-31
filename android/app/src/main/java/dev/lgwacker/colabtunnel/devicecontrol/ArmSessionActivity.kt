@@ -1,11 +1,9 @@
 package dev.lgwacker.colabtunnel.devicecontrol
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
-import android.provider.Settings
 import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import dev.lgwacker.colabtunnel.security.AppPrefs
@@ -74,6 +72,7 @@ class ArmSessionActivity : FragmentActivity() {
         // O Android entrega onStart/onResume iniciais antes de onPause quando onCreate abre
         // as configurações de acessibilidade; só processa o retorno após um onPause real.
         if (!waitingForAccessibility || !hasPausedForSettings || biometricLaunched) return
+        runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
         waitingForAccessibility = false
         hasPausedForSettings = false
         val deadlineElapsedMs = waitingDeadlineElapsedMs
@@ -84,6 +83,13 @@ class ArmSessionActivity : FragmentActivity() {
             return
         }
         launchBiometricAuth(enabledDuringFlow = true)
+    }
+
+    override fun onDestroy() {
+        if (!isChangingConfigurations && (isFinishing || !waitingForAccessibility)) {
+            runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
+        }
+        super.onDestroy()
     }
 
     private fun startFlow() {
@@ -103,15 +109,16 @@ class ArmSessionActivity : FragmentActivity() {
         }
         waitingForAccessibility = true
         hasPausedForSettings = false
-        waitingDeadlineElapsedMs = elapsedRealtimeProvider() + PENDING_ARM_EXPIRY_MS
+        val deadline = elapsedRealtimeProvider() + PENDING_ARM_EXPIRY_MS
+        waitingDeadlineElapsedMs = deadline
+        runCatching {
+            AppPrefs(applicationContext).setPendingArmReturn(
+                AppPrefs.PENDING_ARM_TARGET_TILE,
+                deadline,
+            )
+        }
         Toast.makeText(applicationContext, ACCESSIBILITY_GUIDANCE_TOAST, Toast.LENGTH_LONG).show()
-        try {
-            // Sem FLAG_ACTIVITY_NEW_TASK: as configurações abrem sobre esta atividade na mesma
-            // task, então o botão Voltar retorna direto para onResume().
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        } catch (_: ActivityNotFoundException) {
-            handleAccessibilitySettingsLaunchFailure()
-        } catch (_: SecurityException) {
+        if (!BiometricAuthHelper.openAccessibilitySettings(this)) {
             handleAccessibilitySettingsLaunchFailure()
         }
     }
@@ -120,6 +127,7 @@ class ArmSessionActivity : FragmentActivity() {
         waitingForAccessibility = false
         hasPausedForSettings = false
         waitingDeadlineElapsedMs = 0L
+        runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
         Toast.makeText(
             applicationContext,
             "Não foi possível abrir as configurações de acessibilidade.",
@@ -154,7 +162,7 @@ class ArmSessionActivity : FragmentActivity() {
     }
 
     companion object {
-        const val PENDING_ARM_EXPIRY_MS: Long = 2 * 60 * 1000L
+        const val PENDING_ARM_EXPIRY_MS: Long = AppPrefs.PENDING_ARM_WINDOW_MS
         const val ACCESSIBILITY_GUIDANCE_TOAST = "Ative \"Controle Remoto Colab Tunnel\" e volte para armar."
 
         private const val KEY_WAITING_FOR_ACCESSIBILITY = "arm_waiting_for_accessibility"

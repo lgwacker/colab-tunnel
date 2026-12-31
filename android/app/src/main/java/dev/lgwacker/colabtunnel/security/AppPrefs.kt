@@ -1,6 +1,7 @@
 package dev.lgwacker.colabtunnel.security
 
 import android.content.Context
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -25,6 +26,8 @@ data class AppPrefsSnapshot(
     val deviceControlCustomBlockedPackages: List<String> = emptyList(),
     val deviceControlLaunchInPopup: Boolean = true,
     val autoDisableAccessibilityOnDisarm: Boolean = true,
+    val pendingArmReturnTarget: String = "",
+    val pendingArmReturnUntilElapsedMs: Long = 0L,
 )
 
 /**
@@ -115,6 +118,67 @@ class AppPrefs(private val dir: File) {
         update { it.copy(autoDisableAccessibilityOnDisarm = enabled) }
     }
 
+    fun setPendingArmReturn(target: String, untilElapsedMs: Long) {
+        val allowedTarget = target == PENDING_ARM_TARGET_DASHBOARD ||
+            target == PENDING_ARM_TARGET_TILE
+        val sanitizedTarget = if (allowedTarget && untilElapsedMs > 0L) target else ""
+        val sanitizedUntil = if (sanitizedTarget.isEmpty()) 0L else untilElapsedMs
+        update {
+            it.copy(
+                pendingArmReturnTarget = sanitizedTarget,
+                pendingArmReturnUntilElapsedMs = sanitizedUntil,
+            )
+        }
+    }
+
+    fun clearPendingArmReturn() {
+        withLock(createDir = false) {
+            val (current, valid) = readUnlockedWithValidity()
+            if (!valid) return@withLock
+            if (current.pendingArmReturnTarget.isEmpty() &&
+                current.pendingArmReturnUntilElapsedMs == 0L
+            ) {
+                return@withLock
+            }
+            val cleared = current.copy(
+                pendingArmReturnTarget = "",
+                pendingArmReturnUntilElapsedMs = 0L,
+            )
+            writeUnlocked(cleared)
+            refreshCacheAfterWrite(cleared)
+        }
+    }
+
+    fun consumePendingArmReturnIfValid(
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+    ): String? = withLock(createDir = false) {
+        val (current, valid) = readUnlockedWithValidity()
+        if (!valid) return@withLock null
+        if (current.pendingArmReturnTarget.isEmpty() &&
+            current.pendingArmReturnUntilElapsedMs == 0L
+        ) {
+            return@withLock null
+        }
+        val cleared = current.copy(
+            pendingArmReturnTarget = "",
+            pendingArmReturnUntilElapsedMs = 0L,
+        )
+        writeUnlocked(cleared)
+        refreshCacheAfterWrite(cleared)
+        val target = current.pendingArmReturnTarget
+        val until = current.pendingArmReturnUntilElapsedMs
+        val remainingMs = until - nowElapsedMs
+        if (target.isNotEmpty() &&
+            until > nowElapsedMs &&
+            remainingMs > 0L &&
+            remainingMs <= PENDING_ARM_MAX_CLOCK_SKEW_MS
+        ) {
+            target
+        } else {
+            null
+        }
+    }
+
     fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot =
         withLock(createDir = true) {
             val next = transform(readUnlockedWithValidity().first)
@@ -202,6 +266,11 @@ class AppPrefs(private val dir: File) {
                     KEY_AUTO_DISABLE_ACCESSIBILITY_ON_DISARM,
                     true,
                 ),
+                pendingArmReturnTarget = root.optString(KEY_PENDING_ARM_RETURN_TARGET, ""),
+                pendingArmReturnUntilElapsedMs = root.optLong(
+                    KEY_PENDING_ARM_RETURN_UNTIL_ELAPSED_MS,
+                    0L,
+                ),
             )
             snapshot to true
         } catch (_: Exception) {
@@ -243,6 +312,11 @@ class AppPrefs(private val dir: File) {
                     snapshot.deviceControlCustomBlockedPackages.forEach { put(it) }
                 },
             )
+            put(KEY_PENDING_ARM_RETURN_TARGET, snapshot.pendingArmReturnTarget)
+            put(
+                KEY_PENDING_ARM_RETURN_UNTIL_ELAPSED_MS,
+                snapshot.pendingArmReturnUntilElapsedMs,
+            )
         }.toString().toByteArray(Charsets.UTF_8)
         try {
             FileOutputStream(tmp).use { out ->
@@ -282,6 +356,14 @@ class AppPrefs(private val dir: File) {
         private const val KEY_DEVICE_CONTROL_LAUNCH_IN_POPUP = "device_control_launch_in_popup"
         private const val KEY_AUTO_DISABLE_ACCESSIBILITY_ON_DISARM =
             "auto_disable_accessibility_on_disarm"
+        private const val KEY_PENDING_ARM_RETURN_TARGET = "pending_arm_return_target"
+        private const val KEY_PENDING_ARM_RETURN_UNTIL_ELAPSED_MS =
+            "pending_arm_return_until_elapsed_ms"
+
+        const val PENDING_ARM_TARGET_DASHBOARD = "dashboard"
+        const val PENDING_ARM_TARGET_TILE = "tile"
+        const val PENDING_ARM_WINDOW_MS: Long = 2 * 60 * 1000L
+        const val PENDING_ARM_MAX_CLOCK_SKEW_MS: Long = 300_000L
 
         val ALLOWED_DEVICE_CONTROL_TTL_MINUTES: List<Int> = listOf(5, 15, 30)
         const val DEFAULT_DEVICE_CONTROL_TTL_MINUTES = 15

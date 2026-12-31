@@ -20,6 +20,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import dev.lgwacker.colabtunnel.MainActivity
+import dev.lgwacker.colabtunnel.security.AppPrefs
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.Locale
@@ -84,12 +86,59 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     private val imeSuppressed = AtomicBoolean(false)
     private val restoreImeRunnable = Runnable { restoreSoftKeyboard() }
     private val eventWaiters = CopyOnWriteArrayList<CountDownLatch>()
+    private var pendingReturnRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         clearNodeCache()
         DeviceControlBridge.accessibilityService = this
         DeviceControlBridge.onAccessibilityConnectionChanged?.invoke(true)
+        maybeReturnToAppForPendingArm()
+    }
+
+    /**
+     * Returns to the app after the user enables accessibility from a pending arm flow,
+     * consuming the short-lived return target persisted by [ArmSessionActivity] or the dashboard.
+     */
+    private fun maybeReturnToAppForPendingArm() {
+        val appCtx = applicationContext ?: this
+        val target = runCatching {
+            AppPrefs(appCtx).consumePendingArmReturnIfValid(elapsedRealtimeProviderForTest())
+        }.getOrNull() ?: return
+        val returnIntent = when (target) {
+            AppPrefs.PENDING_ARM_TARGET_DASHBOARD -> Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                )
+            }
+            AppPrefs.PENDING_ARM_TARGET_TILE -> Intent(this, ArmSessionActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                )
+            }
+            else -> return
+        }
+        val delayMs = returnToAppDelayMsForTest.coerceAtLeast(0L)
+        pendingReturnRunnable?.let { mainHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            pendingReturnRunnable = null
+            runCatching {
+                returnToAppLauncherForTest?.invoke(returnIntent) ?: startActivity(returnIntent)
+            }.onFailure { error ->
+                Log.w(TAG, "Falha ao retornar ao app após ativar acessibilidade", error)
+            }
+        }
+        pendingReturnRunnable = runnable
+        if (delayMs == 0L) {
+            mainHandler.post(runnable)
+        } else {
+            mainHandler.postDelayed(runnable, delayMs)
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -143,6 +192,8 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     }
 
     private fun unregisterFromBridge() {
+        pendingReturnRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReturnRunnable = null
         clearNodeCache()
         restoreSoftKeyboard()
         signalWaiters()
@@ -1873,6 +1924,23 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         internal var disableSelfForTest: ((DeviceControlAccessibilityService) -> Unit)? = null
+
+        internal const val RETURN_TO_APP_DELAY_MS: Long = 200L
+
+        @Volatile
+        internal var returnToAppDelayMsForTest: Long = RETURN_TO_APP_DELAY_MS
+
+        @Volatile
+        internal var returnToAppLauncherForTest: ((Intent) -> Unit)? = null
+
+        @Volatile
+        internal var elapsedRealtimeProviderForTest: () -> Long = { SystemClock.elapsedRealtime() }
+
+        internal fun resetReturnTestHooks() {
+            returnToAppDelayMsForTest = RETURN_TO_APP_DELAY_MS
+            returnToAppLauncherForTest = null
+            elapsedRealtimeProviderForTest = { SystemClock.elapsedRealtime() }
+        }
 
         private const val TAG = "DeviceControlA11y"
         private const val ROOT_NODE_KEY = "0"
