@@ -1,6 +1,5 @@
 package dev.lgwacker.colabtunnel.ui
 
-import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -211,28 +210,19 @@ fun DashboardScreen(
     }
 
     fun launchAccessibilityShortcutForArm() {
-        pendingArmUntilElapsedMs = SystemClock.elapsedRealtime() + ArmSessionActivity.PENDING_ARM_EXPIRY_MS
+        val deadline = SystemClock.elapsedRealtime() + AppPrefs.PENDING_ARM_WINDOW_MS
+        pendingArmUntilElapsedMs = deadline
+        runCatching {
+            appPrefs.setPendingArmReturn(AppPrefs.PENDING_ARM_TARGET_DASHBOARD, deadline)
+        }
         Toast.makeText(
             context,
             ArmSessionActivity.ACCESSIBILITY_GUIDANCE_TOAST,
             Toast.LENGTH_LONG,
         ).show()
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            if (context !is Activity) {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        }
-        try {
-            context.startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
+        if (!BiometricAuthHelper.openAccessibilitySettings(context)) {
             pendingArmUntilElapsedMs = 0L
-            Toast.makeText(
-                context,
-                "Não foi possível abrir as configurações de acessibilidade.",
-                Toast.LENGTH_SHORT,
-            ).show()
-        } catch (_: SecurityException) {
-            pendingArmUntilElapsedMs = 0L
+            runCatching { appPrefs.clearPendingArmReturn() }
             Toast.makeText(
                 context,
                 "Não foi possível abrir as configurações de acessibilidade.",
@@ -254,6 +244,9 @@ fun DashboardScreen(
                         autoDisableAccessibility = latestPrefs.autoDisableAccessibilityOnDisarm
                     }
                     val deadline = pendingArmUntilElapsedMs
+                    if (!latestA11y || deadline > 0L) {
+                        runCatching { appPrefs.clearPendingArmReturn() }
+                    }
                     if (deadline > 0L) {
                         pendingArmUntilElapsedMs = 0L
                         val now = SystemClock.elapsedRealtime()

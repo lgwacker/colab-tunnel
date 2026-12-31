@@ -1,14 +1,18 @@
 package dev.lgwacker.colabtunnel.security
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService
 
 /**
  * Autenticação local forte (biometria ou credencial do aparelho) e checagem do
@@ -17,6 +21,9 @@ import androidx.fragment.app.FragmentActivity
 object BiometricAuthHelper {
     private const val ACCESSIBILITY_SERVICE_CLASS =
         "dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService"
+
+    const val EXTRA_SETTINGS_FRAGMENT_ARG_KEY = ":settings:fragment_args_key"
+    const val EXTRA_SETTINGS_SHOW_FRAGMENT_ARGS = ":settings:show_fragment_args"
 
     /**
      * Abre o BiometricPrompt com biometria forte + PIN/padrão/senha.
@@ -121,6 +128,42 @@ object BiometricAuthHelper {
             if (component == expected) return true
         }
         return false
+    }
+
+    fun buildAccessibilitySettingsIntent(context: Context): Intent {
+        val appContext = context.applicationContext ?: context
+        val componentFlat = ComponentName(appContext, DeviceControlAccessibilityService::class.java)
+            .flattenToString()
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            putExtra(EXTRA_SETTINGS_FRAGMENT_ARG_KEY, componentFlat)
+            putExtra(
+                EXTRA_SETTINGS_SHOW_FRAGMENT_ARGS,
+                Bundle().apply { putString(EXTRA_SETTINGS_FRAGMENT_ARG_KEY, componentFlat) },
+            )
+        }
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return intent
+    }
+
+    fun openAccessibilitySettings(context: Context): Boolean {
+        return try {
+            context.startActivity(buildAccessibilitySettingsIntent(context))
+            true
+        } catch (_: Exception) {
+            val fallbackIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            try {
+                context.startActivity(fallbackIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     private fun describeUnavailable(status: Int): String = when (status) {
