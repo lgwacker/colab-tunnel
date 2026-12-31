@@ -22,6 +22,9 @@ object DeviceControlBridge {
     @Volatile
     var onAccessibilityConnectionChanged: ((Boolean) -> Unit)? = null
 
+    @Volatile
+    var onDisableAccessibilityOverride: (() -> Boolean)? = null
+
     /** One in-flight Tier 2 confirmation request waiting on the interactive notification. */
     class PendingApproval {
         val latch = CountDownLatch(1)
@@ -39,6 +42,13 @@ object DeviceControlBridge {
     private val pendingApprovals = ConcurrentHashMap<String, PendingApproval>()
 
     fun isArmed(): Boolean = gate.isArmed()
+
+    fun disableAccessibilityIfConnected(): Boolean {
+        onDisableAccessibilityOverride?.let { return it() }
+        val service = accessibilityService ?: return false
+        service.disableSelfSafely()
+        return true
+    }
 
     fun registerPendingApproval(requestId: String): PendingApproval {
         val pending = PendingApproval()

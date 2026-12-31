@@ -145,6 +145,9 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     @Volatile
     private var deviceControlPrefsCache: AppPrefsSnapshot = AppPrefsSnapshot()
 
+    @Volatile
+    private var sessionArmedInService: Boolean = false
+
     private val approvalNotificationIds = ConcurrentHashMap<String, Int>()
     private val nextApprovalNotificationId = AtomicInteger(APPROVAL_NOTIFICATION_ID_BASE)
 
@@ -202,6 +205,10 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                     handleApprovalAction(requestId, approved = false)
                 }
                 TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS -> handleSyncDeviceControlPrefs()
+                TunnelIpc.MSG_DISABLE_ACCESSIBILITY -> {
+                    DeviceControlBridge.disableAccessibilityIfConnected()
+                    pushDeviceControlStateToClients()
+                }
                 else -> super.handleMessage(msg)
             }
         }
@@ -335,6 +342,12 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             }
             ACTION_SYNC_DEVICE_CONTROL_PREFS -> {
                 handleSyncDeviceControlPrefs()
+                stopServiceIfFresh()
+                if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_DISABLE_ACCESSIBILITY -> {
+                DeviceControlBridge.disableAccessibilityIfConnected()
+                pushDeviceControlStateToClients()
                 stopServiceIfFresh()
                 if (engineRequested && !appPrefs.isExplicitlyStopped()) START_STICKY else START_NOT_STICKY
             }
@@ -791,6 +804,13 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private fun applyStatus(status: TunnelStatus, rawJson: String) {
         if (destroyed) return
         val bridgeArmed = DeviceControlBridge.isArmed()
+        if (sessionArmedInService && !bridgeArmed) {
+            runOnMain {
+                if (sessionArmedInService && !DeviceControlBridge.isArmed()) {
+                    disarmDeviceControlInternal("expired")
+                }
+            }
+        }
         val synced = if (status.deviceControlArmed == bridgeArmed) {
             status
         } else {
@@ -1482,6 +1502,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             requireConfirmTier2 = prefs.deviceControlRequireConfirmTier2,
             disarmOnLock = prefs.deviceControlDisarmOnLock,
         )
+        sessionArmedInService = true
         engineRequested = true
         writeRuntimeMarker(armed = true, expiresElapsedMs = snapshot.expiresElapsedMs)
         updateEngineDeviceControlArmed(true)
@@ -1547,8 +1568,10 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         writeMarker: Boolean = true,
         notifyTile: Boolean = true,
     ) {
-        val wasArmed = DeviceControlBridge.gate.snapshot().armed ||
+        val wasArmed = sessionArmedInService ||
+            DeviceControlBridge.gate.snapshot().armed ||
             statusFlow.value.deviceControlArmed
+        sessionArmedInService = false
         mainHandler.removeCallbacks(deviceControlExpiryRunnable)
         mainHandler.removeCallbacks(deviceControlTickRunnable)
         DeviceControlBridge.gate.disarm()
@@ -1556,6 +1579,18 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         DeviceControlBridge.accessibilityService?.clearNodeCache()
         DeviceControlBridge.accessibilityService?.restoreSoftKeyboard()
         DeviceControlBridge.accessibilityService?.signalWaiters()
+        if (wasArmed) {
+            val autoDisable = runCatching {
+                if (::appPrefs.isInitialized) {
+                    appPrefs.read().autoDisableAccessibilityOnDisarm
+                } else {
+                    deviceControlPrefsCache.autoDisableAccessibilityOnDisarm
+                }
+            }.getOrElse { deviceControlPrefsCache.autoDisableAccessibilityOnDisarm }
+            if (autoDisable) {
+                DeviceControlBridge.disableAccessibilityIfConnected()
+            }
+        }
         if (writeMarker) {
             writeRuntimeMarker(armed = false, expiresElapsedMs = 0L)
         }
@@ -1633,6 +1668,11 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         if (!DeviceControlBridge.isArmed()) return
         val delayMs = remainingSeconds.coerceAtLeast(0).toLong() * 1000L + EXPIRY_GRACE_MS
         mainHandler.postDelayed(deviceControlExpiryRunnable, delayMs)
+    }
+
+    internal fun armSessionForExpiryTest(remainingSeconds: Int) {
+        sessionArmedInService = true
+        scheduleDeviceControlExpiry(remainingSeconds)
     }
 
     private fun updateDeviceControlTick() {
@@ -1726,6 +1766,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         const val ACTION_DENY_TIER2 = "dev.lgwacker.colabtunnel.action.DENY_TIER2"
         const val ACTION_SYNC_DEVICE_CONTROL_PREFS =
             "dev.lgwacker.colabtunnel.action.SYNC_DEVICE_CONTROL_PREFS"
+        const val ACTION_DISABLE_ACCESSIBILITY =
+            "dev.lgwacker.colabtunnel.action.DISABLE_ACCESSIBILITY"
         const val EXTRA_APPROVAL_REQUEST_ID = "approval_request_id"
         const val EXTRA_APPROVAL_GRANT_SESSION = "approval_grant_session"
         const val EXTRA_ARM_TTL_MINUTES = "arm_ttl_minutes"
@@ -1820,6 +1862,10 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
 
         fun syncDeviceControlPrefs(context: Context) {
             sendAction(context.applicationContext ?: context, ACTION_SYNC_DEVICE_CONTROL_PREFS)
+        }
+
+        fun disableAccessibility(context: Context) {
+            sendAction(context.applicationContext ?: context, ACTION_DISABLE_ACCESSIBILITY)
         }
     }
 }

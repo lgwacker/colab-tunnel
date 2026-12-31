@@ -38,8 +38,7 @@ class DeviceControlTileService : TileService() {
         val intent = Intent(applicationContext, ArmSessionActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_NO_HISTORY,
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
             )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

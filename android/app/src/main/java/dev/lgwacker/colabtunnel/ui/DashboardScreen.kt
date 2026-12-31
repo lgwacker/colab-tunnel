@@ -1,10 +1,12 @@
 package dev.lgwacker.colabtunnel.ui
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import androidx.browser.customtabs.CustomTabsIntent
@@ -101,6 +103,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import dev.lgwacker.colabtunnel.devicecontrol.ArmSessionActivity
 import dev.lgwacker.colabtunnel.model.ChannelStatus
 import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.model.OAuthTokenResponse
@@ -181,14 +184,60 @@ fun DashboardScreen(
 
     var accessibilityEnabled by remember { mutableStateOf(false) }
     var deviceControlEnabled by remember { mutableStateOf(false) }
+    var autoDisableAccessibility by remember { mutableStateOf(true) }
+    var pendingArmUntilElapsedMs by rememberSaveable { mutableLongStateOf(0L) }
     var showDeviceControlSheet by rememberSaveable { mutableStateOf(false) }
+
+    val currentOnAuthenticate by rememberUpdatedState(onAuthenticate)
+    val currentDeviceControlArmed by rememberUpdatedState(deviceControlState.armed)
+    val currentAutoDisableAccessibility by rememberUpdatedState(autoDisableAccessibility)
+    val currentDeviceControlEnabled by rememberUpdatedState(deviceControlEnabled)
 
     LaunchedEffect(Unit) {
         accessibilityEnabled = withContext(Dispatchers.IO) {
             runCatching { BiometricAuthHelper.isAccessibilityServiceEnabled(context) }.getOrDefault(false)
         }
-        deviceControlEnabled = withContext(Dispatchers.IO) {
-            runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
+        val snapshot = withContext(Dispatchers.IO) {
+            runCatching { appPrefs.read() }.getOrNull()
+        }
+        deviceControlEnabled = snapshot?.deviceControlEnabled ?: false
+        autoDisableAccessibility = snapshot?.autoDisableAccessibilityOnDisarm ?: true
+    }
+
+    LaunchedEffect(deviceControlState.armed, deviceControlState.accessibilityConnected) {
+        accessibilityEnabled = withContext(Dispatchers.IO) {
+            runCatching { BiometricAuthHelper.isAccessibilityServiceEnabled(context) }.getOrDefault(false)
+        }
+    }
+
+    fun launchAccessibilityShortcutForArm() {
+        pendingArmUntilElapsedMs = SystemClock.elapsedRealtime() + ArmSessionActivity.PENDING_ARM_EXPIRY_MS
+        Toast.makeText(
+            context,
+            ArmSessionActivity.ACCESSIBILITY_GUIDANCE_TOAST,
+            Toast.LENGTH_LONG,
+        ).show()
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            if (context !is Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            pendingArmUntilElapsedMs = 0L
+            Toast.makeText(
+                context,
+                "Não foi possível abrir as configurações de acessibilidade.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } catch (_: SecurityException) {
+            pendingArmUntilElapsedMs = 0L
+            Toast.makeText(
+                context,
+                "Não foi possível abrir as configurações de acessibilidade.",
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
@@ -197,8 +246,42 @@ fun DashboardScreen(
             override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     currentOnRefreshUpdatePermission()
-                    accessibilityEnabled = BiometricAuthHelper.isAccessibilityServiceEnabled(context)
-                    deviceControlEnabled = runCatching { appPrefs.isDeviceControlEnabled() }.getOrDefault(false)
+                    val latestA11y = BiometricAuthHelper.isAccessibilityServiceEnabled(context)
+                    accessibilityEnabled = latestA11y
+                    val latestPrefs = runCatching { appPrefs.read() }.getOrNull()
+                    if (latestPrefs != null) {
+                        deviceControlEnabled = latestPrefs.deviceControlEnabled
+                        autoDisableAccessibility = latestPrefs.autoDisableAccessibilityOnDisarm
+                    }
+                    val deadline = pendingArmUntilElapsedMs
+                    if (deadline > 0L) {
+                        pendingArmUntilElapsedMs = 0L
+                        val now = SystemClock.elapsedRealtime()
+                        val latestControlEnabled =
+                            latestPrefs?.deviceControlEnabled ?: currentDeviceControlEnabled
+                        val latestAutoDisable =
+                            latestPrefs?.autoDisableAccessibilityOnDisarm
+                                ?: currentAutoDisableAccessibility
+                        if (
+                            now <= deadline &&
+                            latestA11y &&
+                            latestControlEnabled &&
+                            !currentDeviceControlArmed
+                        ) {
+                            currentOnAuthenticate(
+                                "Armar Controle IA",
+                                "Confirme para liberar o controle remoto pelo tempo configurado (TTL).",
+                                { serviceClient.armDeviceControl() },
+                                { message ->
+                                    if (latestAutoDisable) {
+                                        serviceClient.disableAccessibility()
+                                        accessibilityEnabled = false
+                                    }
+                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                },
+                            )
+                        }
+                    }
                     if (currentIsServiceRunning) {
                         // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
                         serviceClient.syncScreenState()
@@ -252,9 +335,10 @@ fun DashboardScreen(
                 DeviceControlCard(
                     state = deviceControlState,
                     accessibilityEnabled = accessibilityEnabled,
+                    autoDisableAccessibility = autoDisableAccessibility,
                     onArm = {
                         if (!accessibilityEnabled) {
-                            showDeviceControlSheet = true
+                            launchAccessibilityShortcutForArm()
                         } else {
                             onAuthenticate(
                                 "Armar Controle IA",
@@ -317,6 +401,16 @@ fun DashboardScreen(
             accessibilityEnabled = accessibilityEnabled,
             onAuthenticate = onAuthenticate,
             onDeviceControlEnabledChange = { enabled -> deviceControlEnabled = enabled },
+            onAutoDisableAccessibilityChange = { enabled -> autoDisableAccessibility = enabled },
+            onAccessibilityEnabledRefresh = {
+                accessibilityEnabled = runCatching {
+                    BiometricAuthHelper.isAccessibilityServiceEnabled(context)
+                }.getOrDefault(false)
+            },
+            onRequestDirectArmShortcut = {
+                showDeviceControlSheet = false
+                launchAccessibilityShortcutForArm()
+            },
             onDismiss = { showDeviceControlSheet = false },
         )
     }

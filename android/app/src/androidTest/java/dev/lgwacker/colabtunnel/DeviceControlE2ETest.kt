@@ -47,6 +47,7 @@ import dev.lgwacker.colabtunnel.mobile.StatusListener
 import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.BiometricAuthHelper
 import dev.lgwacker.colabtunnel.security.Vault
+import dev.lgwacker.colabtunnel.service.TunnelForegroundService
 import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.DashboardScreen
 import dev.lgwacker.colabtunnel.ui.theme.ColabTunnelTheme
@@ -653,6 +654,100 @@ class DeviceControlE2ETest {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // 4) On-demand accessibility: ACTION_DISABLE_ACCESSIBILITY -> disableSelf()
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun disableAccessibilityActionDisablesServiceOnRealAndroid() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        // Never call UiDevice.getInstance() here: it acquires UiAutomation with flags=0, which
+        // suppresses (unbinds) all normal AccessibilityServices in Android 14.
+        val uiAutomation = instrumentation.getUiAutomation(
+            UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES,
+        )
+        try {
+            ensureAccessibilityServiceEnabledAndBound(uiAutomation, context)
+            assertTrue(
+                "Precondition failed: DeviceControlAccessibilityService must be enabled before disableSelf()",
+                BiometricAuthHelper.isAccessibilityServiceEnabled(context),
+            )
+
+            TunnelForegroundService.disableAccessibility(context)
+
+            val deadline = SystemClock.elapsedRealtime() + 10_000L
+            while (BiometricAuthHelper.isAccessibilityServiceEnabled(context) &&
+                SystemClock.elapsedRealtime() < deadline
+            ) {
+                Thread.sleep(100L)
+            }
+            assertFalse(
+                "disableSelf() must disable DeviceControlAccessibilityService in Android secure settings",
+                BiometricAuthHelper.isAccessibilityServiceEnabled(context),
+            )
+        } finally {
+            // Restore Accessibility so subsequent E2E tests (including DeviceControlPerfBenchmarkTest)
+            // always find the service enabled and bindable.
+            executeShell(
+                uiAutomation,
+                "settings put secure enabled_accessibility_services $ACCESSIBILITY_SERVICE_COMPONENT_FLAT",
+            )
+            executeShell(uiAutomation, "settings put secure accessibility_enabled 1")
+        }
+    }
+
+    private fun ensureAccessibilityServiceEnabledAndBound(
+        uiAutomation: UiAutomation,
+        context: Context,
+    ) {
+        val serviceLabel = context.getString(R.string.accessibility_service_label)
+        var lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
+        if (!isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
+            // am instrument force-stops :tunnel, so a service bound before the run is marked
+            // as crashed by AccessibilityManagerService. Android 14 will not rebind it until
+            // enabled_accessibility_services is toggled off and back on.
+            executeShell(
+                uiAutomation,
+                "settings put secure enabled_accessibility_services \"\"",
+            )
+            Thread.sleep(300L)
+            executeShell(
+                uiAutomation,
+                "settings put secure enabled_accessibility_services " +
+                    ACCESSIBILITY_SERVICE_COMPONENT_FLAT,
+            )
+            executeShell(uiAutomation, "settings put secure accessibility_enabled 1")
+        }
+
+        val enableDeadline = SystemClock.elapsedRealtime() + 5_000L
+        while (!BiometricAuthHelper.isAccessibilityServiceEnabled(context) &&
+            SystemClock.elapsedRealtime() < enableDeadline
+        ) {
+            Thread.sleep(100L)
+        }
+        assertTrue(
+            "DeviceControlAccessibilityService must be enabled in Android secure settings",
+            BiometricAuthHelper.isAccessibilityServiceEnabled(context),
+        )
+
+        var bound = false
+        val bindDeadline = SystemClock.elapsedRealtime() + 15_000L
+        while (SystemClock.elapsedRealtime() < bindDeadline) {
+            lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
+            if (isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
+                bound = true
+                break
+            }
+            Thread.sleep(250L)
+        }
+        assertTrue(
+            "DeviceControlAccessibilityService was not observed as bound in dumpsys accessibility " +
+                "within 15s. Excerpt:\n${accessibilityDumpExcerpt(lastDumpsys)}",
+            bound,
+        )
     }
 
     private fun responseJson(response: DeviceControlResponse): JSONObject {

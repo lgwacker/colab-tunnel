@@ -51,6 +51,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -70,6 +71,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -85,9 +88,11 @@ import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlGate
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlTileService
 import dev.lgwacker.colabtunnel.model.DeviceControlUiState
 import dev.lgwacker.colabtunnel.security.AppPrefs
+import dev.lgwacker.colabtunnel.security.BiometricAuthHelper
 import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -117,6 +122,7 @@ internal fun formatDeviceControlRemaining(seconds: Int): String {
 fun DeviceControlCard(
     state: DeviceControlUiState,
     accessibilityEnabled: Boolean,
+    autoDisableAccessibility: Boolean = true,
     onArm: () -> Unit,
     onDisarm: () -> Unit,
     onOpenSheet: () -> Unit,
@@ -161,40 +167,51 @@ fun DeviceControlCard(
                                 .background(statusColor, CircleShape),
                         )
                         Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = if (armed) "Armado" else "Desarmado",
-                            fontSize = 12.sp,
-                            color = if (armed) TunnelColors.LiveEmerald else TunnelColors.TextMuted,
-                            maxLines = 1,
-                        )
-                        if (armed) {
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "· restam ${formatDeviceControlRemaining(state.remainingSeconds)}",
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = TunnelColors.TextSecondary,
-                                maxLines = 1,
-                            )
+                        when {
+                            armed -> {
+                                Text(
+                                    text = "Armado",
+                                    fontSize = 12.sp,
+                                    color = TunnelColors.LiveEmerald,
+                                    maxLines = 1,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "· restam ${formatDeviceControlRemaining(state.remainingSeconds)}",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = TunnelColors.TextSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                            !accessibilityEnabled && autoDisableAccessibility -> {
+                                Text(
+                                    text = "Desarmado · Sob demanda",
+                                    fontSize = 12.sp,
+                                    color = TunnelColors.TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = "Desarmado",
+                                    fontSize = 12.sp,
+                                    color = TunnelColors.TextMuted,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
                 ControlActionPill(
-                    label = when {
-                        armed -> "Parar"
-                        accessibilityEnabled -> "Armar"
-                        else -> "Ativar"
-                    },
+                    label = if (armed) "Parar" else "Armar",
                     primary = armed,
-                    onClick = when {
-                        armed -> onDisarm
-                        accessibilityEnabled -> onArm
-                        else -> onOpenSheet
-                    },
+                    onClick = if (armed) onDisarm else onArm,
                 )
             }
-            if (!accessibilityEnabled) {
+            if (!accessibilityEnabled && !autoDisableAccessibility) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -277,6 +294,9 @@ fun DeviceControlSheet(
     accessibilityEnabled: Boolean,
     onAuthenticate: DeviceControlAuthenticator,
     onDeviceControlEnabledChange: (Boolean) -> Unit,
+    onAutoDisableAccessibilityChange: (Boolean) -> Unit = {},
+    onAccessibilityEnabledRefresh: () -> Unit = {},
+    onRequestDirectArmShortcut: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -293,6 +313,7 @@ fun DeviceControlSheet(
     }
     var requireConfirmTier2 by remember { mutableStateOf(deviceControlState.tier2RequireConfirm) }
     var disarmOnLock by remember { mutableStateOf(deviceControlState.disarmOnLock) }
+    var autoDisableAccessibility by remember { mutableStateOf(true) }
     var launchInPopup by remember { mutableStateOf(true) }
     var customPackages by remember { mutableStateOf<List<String>>(emptyList()) }
     var packageInput by remember { mutableStateOf("") }
@@ -313,6 +334,7 @@ fun DeviceControlSheet(
                 .takeIf { it in AppPrefs.ALLOWED_DEVICE_CONTROL_TTL_MINUTES } ?: 15
             requireConfirmTier2 = snapshot.deviceControlRequireConfirmTier2
             disarmOnLock = snapshot.deviceControlDisarmOnLock
+            autoDisableAccessibility = snapshot.autoDisableAccessibilityOnDisarm
             launchInPopup = snapshot.deviceControlLaunchInPopup
             customPackages = snapshot.deviceControlCustomBlockedPackages
         }
@@ -472,6 +494,44 @@ fun DeviceControlSheet(
         )
     }
 
+    fun updateAutoDisableAccessibility(checked: Boolean) {
+        if (autoDisableAccessibility == checked) return
+        val previous = autoDisableAccessibility
+        autoDisableAccessibility = checked
+        onAutoDisableAccessibilityChange(checked)
+        launchPersist(
+            update = { it.setAutoDisableAccessibilityOnDisarm(checked) },
+            onSuccess = null,
+            onFailure = {
+                autoDisableAccessibility = previous
+                onAutoDisableAccessibilityChange(previous)
+            },
+        )
+    }
+
+    fun disableAccessibilityNow() {
+        serviceClient.disableAccessibility()
+        if (deviceControlState.accessibilityConnected) {
+            Toast.makeText(context, "Desativando acessibilidade…", Toast.LENGTH_SHORT).show()
+        }
+        scope.launch {
+            delay(400L)
+            val stillEnabled = withContext(Dispatchers.IO) {
+                runCatching { BiometricAuthHelper.isAccessibilityServiceEnabled(context) }
+                    .getOrDefault(false)
+            }
+            onAccessibilityEnabledRefresh()
+            if (stillEnabled) {
+                Toast.makeText(
+                    context,
+                    "Desative \"Controle Remoto Colab Tunnel\" nas configurações.",
+                    Toast.LENGTH_LONG,
+                ).show()
+                openAccessibilitySettings(context)
+            }
+        }
+    }
+
     fun requestArm() {
         if (!deviceControlEnabled) {
             Toast.makeText(
@@ -622,8 +682,15 @@ fun DeviceControlSheet(
                 accessibilityEnabled = accessibilityEnabled,
                 controlEnabled = deviceControlEnabled,
                 ttlMinutes = ttlMinutes,
-                onArm = { requestArm() },
+                onArm = {
+                    if (!accessibilityEnabled) {
+                        onRequestDirectArmShortcut?.invoke() ?: openAccessibilitySettings(context)
+                    } else {
+                        requestArm()
+                    }
+                },
                 onDisarm = { serviceClient.disarmDeviceControl() },
+                onDisableAccessibility = { disableAccessibilityNow() },
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -722,6 +789,13 @@ fun DeviceControlSheet(
                             checked = disarmOnLock,
                             enabled = true,
                             onCheckedChange = { updateDisarmOnLock(it) },
+                        )
+                        ControlToggleRow(
+                            title = "Desativar acessibilidade ao desarmar",
+                            subtitle = "Desliga o serviço ao desarmar para evitar alertas de apps de banco.",
+                            checked = autoDisableAccessibility,
+                            enabled = true,
+                            onCheckedChange = { updateAutoDisableAccessibility(it) },
                         )
                         ControlToggleRow(
                             title = "Abrir apps em Pop-up View",
@@ -887,6 +961,7 @@ private fun ControlStatusCard(
     ttlMinutes: Int,
     onArm: () -> Unit,
     onDisarm: () -> Unit,
+    onDisableAccessibility: () -> Unit = {},
 ) {
     val armed = state.armed
     val healthColor = when {
@@ -988,7 +1063,7 @@ private fun ControlStatusCard(
             } else {
                 Button(
                     onClick = onArm,
-                    enabled = controlEnabled && accessibilityEnabled,
+                    enabled = controlEnabled,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(42.dp),
@@ -1003,12 +1078,31 @@ private fun ControlStatusCard(
                     Text(
                         text = when {
                             !controlEnabled -> "Controle desativado"
-                            !accessibilityEnabled -> "Ative a acessibilidade para armar"
+                            !accessibilityEnabled -> "Ativar acessibilidade e armar"
                             else -> "Armar com biometria/PIN"
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
+                }
+                if (accessibilityEnabled) {
+                    OutlinedButton(
+                        onClick = onDisableAccessibility,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp),
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = TunnelColors.TextPrimary,
+                        ),
+                        border = BorderStroke(1.dp, TunnelColors.BorderControl),
+                    ) {
+                        Text(
+                            text = "Desligar acessibilidade agora",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }
@@ -1271,6 +1365,7 @@ private fun ControlToggleRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
             enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = title },
             colors = SwitchDefaults.colors(
                 checkedThumbColor = TunnelColors.Background,
                 checkedTrackColor = TunnelColors.TextPrimary,

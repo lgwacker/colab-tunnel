@@ -1452,6 +1452,7 @@ class DeviceControlTest {
                 deviceControlDisarmOnLock = true,
                 deviceControlCustomBlockedPackages = emptyList(),
                 deviceControlLaunchInPopup = true,
+                autoDisableAccessibilityOnDisarm = true,
             ),
             snapshot,
         )
@@ -1462,6 +1463,8 @@ class DeviceControlTest {
         assertTrue(snapshot.deviceControlCustomBlockedPackages.isEmpty())
         assertTrue(snapshot.deviceControlLaunchInPopup)
         assertTrue(prefs.isDeviceControlLaunchInPopup())
+        assertTrue(snapshot.autoDisableAccessibilityOnDisarm)
+        assertTrue(prefs.isAutoDisableAccessibilityOnDisarm())
     }
 
     @Test
@@ -1546,6 +1549,52 @@ class DeviceControlTest {
     }
 
     @Test
+    fun `AppPrefs autoDisableAccessibilityOnDisarm defaults true and persists across instances and stat cache`() {
+        val prefs = AppPrefs(tempFolder.root)
+        assertTrue(prefs.isAutoDisableAccessibilityOnDisarm())
+        assertTrue(prefs.read().autoDisableAccessibilityOnDisarm)
+
+        prefs.setDeviceControlEnabled(true)
+        prefs.setDeviceControlTtlMinutes(30)
+        prefs.setAutoStartOnBoot(false)
+
+        prefs.setAutoDisableAccessibilityOnDisarm(false)
+        val freshAfterFalse = AppPrefs(tempFolder.root)
+        assertFalse(freshAfterFalse.isAutoDisableAccessibilityOnDisarm())
+        assertFalse(freshAfterFalse.read().autoDisableAccessibilityOnDisarm)
+        var json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
+        assertTrue(json.has("auto_disable_accessibility_on_disarm"))
+        assertFalse(json.getBoolean("auto_disable_accessibility_on_disarm"))
+
+        // Toggling auto-disable must not clobber the other persisted fields.
+        assertTrue(freshAfterFalse.read().deviceControlEnabled)
+        assertEquals(30, freshAfterFalse.read().deviceControlTtlMinutes)
+        assertFalse(freshAfterFalse.read().autoStartOnBoot)
+
+        freshAfterFalse.setAutoDisableAccessibilityOnDisarm(true)
+        val freshAfterTrue = AppPrefs(tempFolder.root)
+        assertTrue(freshAfterTrue.isAutoDisableAccessibilityOnDisarm())
+        assertTrue(freshAfterTrue.read().autoDisableAccessibilityOnDisarm)
+        json = JSONObject(File(tempFolder.root, "app_prefs.json").readText(Charsets.UTF_8))
+        assertTrue(json.has("auto_disable_accessibility_on_disarm"))
+        assertTrue(json.getBoolean("auto_disable_accessibility_on_disarm"))
+        assertTrue(freshAfterTrue.read().deviceControlEnabled)
+        assertEquals(30, freshAfterTrue.read().deviceControlTtlMinutes)
+        assertFalse(freshAfterTrue.read().autoStartOnBoot)
+
+        // A read-cached instance must observe writes made by another instance via stat refresh.
+        val cachedReader = AppPrefs(tempFolder.root)
+        assertTrue(cachedReader.read().autoDisableAccessibilityOnDisarm)
+        val writer = AppPrefs(tempFolder.root)
+        writer.setAutoDisableAccessibilityOnDisarm(false)
+        assertFalse(cachedReader.read().autoDisableAccessibilityOnDisarm)
+        assertFalse(cachedReader.isAutoDisableAccessibilityOnDisarm())
+        writer.setAutoDisableAccessibilityOnDisarm(true)
+        assertTrue(cachedReader.read().autoDisableAccessibilityOnDisarm)
+        assertTrue(cachedReader.isAutoDisableAccessibilityOnDisarm())
+    }
+
+    @Test
     fun `AppPrefs sanitizes device control ttl to allowed values`() {
         assertEquals(listOf(5, 15, 30), AppPrefs.ALLOWED_DEVICE_CONTROL_TTL_MINUTES)
         assertEquals(15, AppPrefs.DEFAULT_DEVICE_CONTROL_TTL_MINUTES)
@@ -1587,12 +1636,13 @@ class DeviceControlTest {
             "MSG_APPROVE_TIER2" to TunnelIpc.MSG_APPROVE_TIER2,
             "MSG_DENY_TIER2" to TunnelIpc.MSG_DENY_TIER2,
             "MSG_SYNC_DEVICE_CONTROL_PREFS" to TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS,
+            "MSG_DISABLE_ACCESSIBILITY" to TunnelIpc.MSG_DISABLE_ACCESSIBILITY,
             "MSG_STATUS_UPDATE" to TunnelIpc.MSG_STATUS_UPDATE,
             "MSG_QUOTAS_UPDATE" to TunnelIpc.MSG_QUOTAS_UPDATE,
             "MSG_RUNNING_UPDATE" to TunnelIpc.MSG_RUNNING_UPDATE,
             "MSG_DEVICE_CONTROL_UPDATE" to TunnelIpc.MSG_DEVICE_CONTROL_UPDATE,
         )
-        assertEquals(14, codes.size)
+        assertEquals(15, codes.size)
         for ((name, code) in codes) {
             assertTrue("$name must be non-zero", code != 0)
         }
@@ -1614,6 +1664,7 @@ class DeviceControlTest {
         assertEquals(8, TunnelIpc.MSG_APPROVE_TIER2)
         assertEquals(9, TunnelIpc.MSG_DENY_TIER2)
         assertEquals(10, TunnelIpc.MSG_SYNC_DEVICE_CONTROL_PREFS)
+        assertEquals(11, TunnelIpc.MSG_DISABLE_ACCESSIBILITY)
         assertEquals(104, TunnelIpc.MSG_DEVICE_CONTROL_UPDATE)
 
         assertEquals("device_control_json", TunnelIpc.KEY_DEVICE_CONTROL_JSON)

@@ -298,6 +298,7 @@ jobs:
               "06-device-control-onboarding.png",
               "07-device-control-security-audit.png",
               "08-device-control-security-controls.png",
+              "09-dashboard-device-control-disarmed-on-demand.png",
           ]
 
 

@@ -610,6 +610,86 @@ class UiVisualVerificationTest {
     }
 
     @Test
+    fun dashboardScreen_deviceControlDisarmedOnDemand_rendersCalmCardWithoutAmberBanner() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vault = Vault(application)
+        val appPrefs = AppPrefs(application)
+        val serviceClient = TunnelServiceClient(application)
+        val status = connectedStatus()
+        val quotasState = quotasUiState()
+        val disarmedOnDemandState = DeviceControlUiState(
+            armed = false,
+            remainingSeconds = 0,
+            accessibilityConnected = false,
+            tier2RequireConfirm = true,
+            disarmOnLock = true,
+            ttlMinutes = 15,
+        )
+
+        appPrefs.setDeviceControlEnabled(true)
+        appPrefs.setAutoDisableAccessibilityOnDisarm(true)
+        Settings.Secure.putInt(
+            application.contentResolver,
+            Settings.Secure.ACCESSIBILITY_ENABLED,
+            0,
+        )
+        Settings.Secure.putString(
+            application.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            "",
+        )
+
+        composeTestRule.setContent {
+            ColabTunnelTheme {
+                DashboardScreen(
+                    vault = vault,
+                    appPrefs = appPrefs,
+                    serviceClient = serviceClient,
+                    status = status,
+                    isServiceRunning = true,
+                    quotasState = quotasState,
+                    deviceControlState = disarmedOnDemandState,
+                    onAuthenticate = { _, _, onSuccess, _ -> onSuccess() },
+                    onRefreshQuotas = {},
+                    showOAuthDialog = false,
+                    onShowOAuthDialogChange = {},
+                    showSettings = false,
+                    onShowSettingsChange = {},
+                    onReimportBundle = {},
+                    onVaultWiped = {},
+                    updateState = UpdateUiState.Idle,
+                    onCheckUpdates = {},
+                    onStartUpdate = {},
+                    onInstallReadyApk = { _, _ -> },
+                    onRefreshUpdatePermission = {},
+                )
+            }
+        }
+
+        waitForUiCondition("device control disarmed on-demand calm card") {
+            composeTestRule.onAllNodesWithText("Controle Remoto (IA)")
+                .fetchSemanticsNodes()
+                .isNotEmpty() &&
+                composeTestRule.onAllNodesWithText("Desarmado · Sob demanda")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() &&
+                composeTestRule.onAllNodesWithText("Armar")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithText("Controle Remoto (IA)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Desarmado · Sob demanda").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Armar").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Acessibilidade inativa", substring = true).assertDoesNotExist()
+
+        val calmCardBitmap = withRobolectricFrameCommit {
+            composeTestRule.onRoot().captureToImage().asAndroidBitmap()
+        }
+        savePng(calmCardBitmap, "09-dashboard-device-control-disarmed-on-demand.png")
+    }
+
+    @Test
     fun deviceControlSheet_guidedOnboarding_rendersStepsAndActions() {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val appPrefs = AppPrefs(application)
@@ -774,6 +854,9 @@ class UiVisualVerificationTest {
             .performScrollTo()
             .assertIsDisplayed()
         composeTestRule.onNodeWithText("Desarmar ao bloquear tela")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Desativar acessibilidade ao desarmar")
             .performScrollTo()
             .assertIsDisplayed()
         composeTestRule.onNodeWithText("Abrir apps em Pop-up View")
