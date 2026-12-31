@@ -107,6 +107,31 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         restoreSoftKeyboard()
     }
 
+    /**
+     * Disables this accessibility service safely on the main looper.
+     *
+     * Runs cleanup (node cache, soft keyboard, waiters) before calling [disableSelf].
+     * Never called automatically from [onServiceConnected] so the system cannot enter
+     * a disable/rebind loop while device control is unarmed.
+     */
+    fun disableSelfSafely() {
+        val run = Runnable {
+            clearNodeCache()
+            restoreSoftKeyboard()
+            signalWaiters()
+            try {
+                disableSelfForTest?.invoke(this) ?: disableSelf()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Falha ao desativar o serviço de acessibilidade", t)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            run.run()
+        } else {
+            mainHandler.post(run)
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!DeviceControlBridge.isArmed()) return
         if (eventWaiters.isEmpty()) return
@@ -1846,6 +1871,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile
+        internal var disableSelfForTest: ((DeviceControlAccessibilityService) -> Unit)? = null
+
         private const val TAG = "DeviceControlA11y"
         private const val ROOT_NODE_KEY = "0"
         private const val MAX_RAW_NODES = 1500

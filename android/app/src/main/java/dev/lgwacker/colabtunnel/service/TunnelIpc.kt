@@ -23,6 +23,7 @@ object TunnelIpc {
     const val MSG_APPROVE_TIER2 = 8
     const val MSG_DENY_TIER2 = 9
     const val MSG_SYNC_DEVICE_CONTROL_PREFS = 10
+    const val MSG_DISABLE_ACCESSIBILITY = 11
 
     // Service -> client
     const val MSG_STATUS_UPDATE = 101

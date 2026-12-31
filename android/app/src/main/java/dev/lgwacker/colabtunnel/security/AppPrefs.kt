@@ -24,6 +24,7 @@ data class AppPrefsSnapshot(
     val deviceControlDisarmOnLock: Boolean = true,
     val deviceControlCustomBlockedPackages: List<String> = emptyList(),
     val deviceControlLaunchInPopup: Boolean = true,
+    val autoDisableAccessibilityOnDisarm: Boolean = true,
 )
 
 /**
@@ -106,6 +107,12 @@ class AppPrefs(private val dir: File) {
 
     fun setDeviceControlLaunchInPopup(enabled: Boolean) {
         update { it.copy(deviceControlLaunchInPopup = enabled) }
+    }
+
+    fun isAutoDisableAccessibilityOnDisarm(): Boolean = read().autoDisableAccessibilityOnDisarm
+
+    fun setAutoDisableAccessibilityOnDisarm(enabled: Boolean) {
+        update { it.copy(autoDisableAccessibilityOnDisarm = enabled) }
     }
 
     fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot =
@@ -191,6 +198,10 @@ class AppPrefs(private val dir: File) {
                     KEY_DEVICE_CONTROL_LAUNCH_IN_POPUP,
                     true,
                 ),
+                autoDisableAccessibilityOnDisarm = root.optBoolean(
+                    KEY_AUTO_DISABLE_ACCESSIBILITY_ON_DISARM,
+                    true,
+                ),
             )
             snapshot to true
         } catch (_: Exception) {
@@ -222,6 +233,10 @@ class AppPrefs(private val dir: File) {
             put(KEY_DEVICE_CONTROL_REQUIRE_CONFIRM_TIER2, snapshot.deviceControlRequireConfirmTier2)
             put(KEY_DEVICE_CONTROL_DISARM_ON_LOCK, snapshot.deviceControlDisarmOnLock)
             put(KEY_DEVICE_CONTROL_LAUNCH_IN_POPUP, snapshot.deviceControlLaunchInPopup)
+            put(
+                KEY_AUTO_DISABLE_ACCESSIBILITY_ON_DISARM,
+                snapshot.autoDisableAccessibilityOnDisarm,
+            )
             put(
                 KEY_DEVICE_CONTROL_CUSTOM_BLOCKED_PACKAGES,
                 JSONArray().apply {
@@ -265,6 +280,8 @@ class AppPrefs(private val dir: File) {
         private const val KEY_DEVICE_CONTROL_CUSTOM_BLOCKED_PACKAGES =
             "device_control_custom_blocked_packages"
         private const val KEY_DEVICE_CONTROL_LAUNCH_IN_POPUP = "device_control_launch_in_popup"
+        private const val KEY_AUTO_DISABLE_ACCESSIBILITY_ON_DISARM =
+            "auto_disable_accessibility_on_disarm"
 
         val ALLOWED_DEVICE_CONTROL_TTL_MINUTES: List<Int> = listOf(5, 15, 30)
         const val DEFAULT_DEVICE_CONTROL_TTL_MINUTES = 15

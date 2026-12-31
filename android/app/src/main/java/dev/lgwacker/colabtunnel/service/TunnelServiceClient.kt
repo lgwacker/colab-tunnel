@@ -286,6 +286,26 @@ class TunnelServiceClient(context: Context) {
         }
     }
 
+    fun disableAccessibility() {
+        val wasRunning = _isRunningFlow.value
+        val messenger = serviceMessenger
+        val sentViaIpc = if (messenger != null && wasRunning) {
+            try {
+                messenger.send(Message.obtain(null, TunnelIpc.MSG_DISABLE_ACCESSIBILITY))
+                true
+            } catch (_: RemoteException) {
+                serviceMessenger = null
+                _isRunningFlow.value = false
+                false
+            }
+        } else {
+            false
+        }
+        if (!sentViaIpc) {
+            TunnelForegroundService.disableAccessibility(appContext)
+        }
+    }
+
     fun syncDeviceControlPrefs() {
         val wasRunning = _isRunningFlow.value
         val messenger = serviceMessenger
