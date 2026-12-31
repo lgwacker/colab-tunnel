@@ -264,51 +264,7 @@ class DeviceControlE2ETest {
         val gate = DeviceControlBridge.gate
 
         try {
-            val serviceLabel = context.getString(R.string.accessibility_service_label)
-            var lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
-            if (!isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
-                // am instrument force-stops :tunnel, so a service bound before the run is marked
-                // as crashed by AccessibilityManagerService. Android 14 will not rebind it until
-                // enabled_accessibility_services is toggled off and back on.
-                executeShell(
-                    uiAutomation,
-                    "settings put secure enabled_accessibility_services \"\"",
-                )
-                Thread.sleep(300L)
-                executeShell(
-                    uiAutomation,
-                    "settings put secure enabled_accessibility_services " +
-                        ACCESSIBILITY_SERVICE_COMPONENT_FLAT,
-                )
-                executeShell(uiAutomation, "settings put secure accessibility_enabled 1")
-            }
-
-            val enableDeadline = SystemClock.elapsedRealtime() + 5_000L
-            while (!BiometricAuthHelper.isAccessibilityServiceEnabled(context) &&
-                SystemClock.elapsedRealtime() < enableDeadline
-            ) {
-                Thread.sleep(100L)
-            }
-            assertTrue(
-                "DeviceControlAccessibilityService must be enabled in Android secure settings",
-                BiometricAuthHelper.isAccessibilityServiceEnabled(context),
-            )
-
-            var bound = false
-            val bindDeadline = SystemClock.elapsedRealtime() + 15_000L
-            while (SystemClock.elapsedRealtime() < bindDeadline) {
-                lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
-                if (isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
-                    bound = true
-                    break
-                }
-                Thread.sleep(250L)
-            }
-            assertTrue(
-                "DeviceControlAccessibilityService was not observed as bound in dumpsys accessibility " +
-                    "within 15s. Excerpt:\n${accessibilityDumpExcerpt(lastDumpsys)}",
-                bound,
-            )
+            ensureAccessibilityServiceEnabledAndBound(uiAutomation, context)
 
             val tileInfo = context.packageManager.getServiceInfo(
                 ComponentName(context, DeviceControlTileService::class.java),
@@ -705,21 +661,38 @@ class DeviceControlE2ETest {
     ) {
         val serviceLabel = context.getString(R.string.accessibility_service_label)
         var lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
-        if (!isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
+
+        fun toggleOffAndReenable() {
             // am instrument force-stops :tunnel, so a service bound before the run is marked
-            // as crashed by AccessibilityManagerService. Android 14 will not rebind it until
-            // enabled_accessibility_services is toggled off and back on.
+            // as crashed by AccessibilityManagerService. Android 14+/17 will not rebind it until
+            // enabled_accessibility_services is toggled off, AMS clears Crashed services, and
+            // then it is toggled back on.
             executeShell(
                 uiAutomation,
                 "settings put secure enabled_accessibility_services \"\"",
             )
-            Thread.sleep(300L)
+            val clearDeadline = SystemClock.elapsedRealtime() + 3_000L
+            while (SystemClock.elapsedRealtime() < clearDeadline) {
+                val dump = executeShell(uiAutomation, "dumpsys accessibility")
+                val stillCrashed = dump.lines().any { line ->
+                    line.contains("Crashed services:", ignoreCase = true) &&
+                        line.contains(ACCESSIBILITY_SERVICE_CLASS_SUFFIX)
+                }
+                if (!BiometricAuthHelper.isAccessibilityServiceEnabled(context) && !stillCrashed) {
+                    break
+                }
+                Thread.sleep(150L)
+            }
             executeShell(
                 uiAutomation,
                 "settings put secure enabled_accessibility_services " +
                     ACCESSIBILITY_SERVICE_COMPONENT_FLAT,
             )
             executeShell(uiAutomation, "settings put secure accessibility_enabled 1")
+        }
+
+        if (!isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
+            toggleOffAndReenable()
         }
 
         val enableDeadline = SystemClock.elapsedRealtime() + 5_000L
@@ -734,12 +707,22 @@ class DeviceControlE2ETest {
         )
 
         var bound = false
-        val bindDeadline = SystemClock.elapsedRealtime() + 15_000L
+        var retriedCrashClear = false
+        val bindStart = SystemClock.elapsedRealtime()
+        val bindDeadline = bindStart + 15_000L
         while (SystemClock.elapsedRealtime() < bindDeadline) {
             lastDumpsys = executeShell(uiAutomation, "dumpsys accessibility")
             if (isDeviceControlServiceBound(lastDumpsys, serviceLabel)) {
                 bound = true
                 break
+            }
+            val stillCrashed = lastDumpsys.lines().any { line ->
+                line.contains("Crashed services:", ignoreCase = true) &&
+                    line.contains(ACCESSIBILITY_SERVICE_CLASS_SUFFIX)
+            }
+            if (stillCrashed && !retriedCrashClear && SystemClock.elapsedRealtime() - bindStart > 2_000L) {
+                retriedCrashClear = true
+                toggleOffAndReenable()
             }
             Thread.sleep(250L)
         }
