@@ -133,10 +133,7 @@ class DeviceControlAutoDisableServiceTest {
         // AccessibilityService.onServiceConnected is protected; invoke the override reflectively.
         val onServiceConnected = DeviceControlAccessibilityService::class.java
             .getDeclaredMethod("onServiceConnected")
-        assertTrue(
-            "Could not access DeviceControlAccessibilityService.onServiceConnected",
-            onServiceConnected.trySetAccessible(),
-        )
+        onServiceConnected.isAccessible = true
         onServiceConnected.invoke(service)
 
         assertSame(
