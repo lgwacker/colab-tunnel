@@ -74,6 +74,10 @@ import java.time.ZonedDateTime
 @Config(
     sdk = [37],
     qualifiers = "w360dp-h780dp-480dpi",
+    // Isolate into a dedicated Robolectric Sandbox so static framework Handler instances
+    // created by other API 37 tests (without CaptureHandlerShadow) never leak NO_SHADOW
+    // (java.lang.Object) into CaptureHandlerShadow dispatch.
+    instrumentedPackages = ["dev.lgwacker.colabtunnel.visual_sandbox"],
     shadows = [CaptureHandlerShadow::class, CaptureViewTreeObserverShadow::class],
 )
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
