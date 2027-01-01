@@ -1271,8 +1271,20 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 			}
 			return fmt.Errorf("listar assignments: %w", err)
 		}
+		if len(assignments) == 0 {
+			e.clearWarmCache()
+			return &vmBlockedError{state: StateVMStopped, detail: "Nenhuma VM Colab ativa no momento"}
+		}
 		chosen, findErr := colab.FindCPUAssignment(assignments, preferredEndpoint)
 		if findErr != nil {
+			var ce *colab.ColabError
+			if errors.As(findErr, &ce) && ce.Kind == colab.ErrKindNotFound {
+				e.clearWarmCache()
+				return &vmBlockedError{
+					state:  StateVMStopped,
+					detail: fmt.Sprintf("Sessão %s não encontrada no Colab (VM parada)", session),
+				}
+			}
 			return findErr
 		}
 		if chosen == nil {

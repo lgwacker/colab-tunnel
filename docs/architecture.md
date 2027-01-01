@@ -197,7 +197,7 @@ stateDiagram-v2
   STOPPED --> STANDBY: Conectar / boot com cofre
   STANDBY --> CONNECTING: conexão local 49378/49377 ou Wake
   CONNECTING --> CONNECTED: SSH + TOFU + forwards + SOCKS reverso prontos
-  CONNECTING --> VM_STOPPED: control.json status=stopped
+  CONNECTING --> VM_STOPPED: control.json status=stopped / assignment ausente ou vazio no Colab
   CONNECTING --> VM_RECYCLING: lease ativo / VM em reciclagem
   CONNECTING --> ERROR: falha terminal / OAuth / política CPU-only
   CONNECTED --> STANDBY: Smart Idle Sleep / Sleep manual
@@ -207,7 +207,7 @@ stateDiagram-v2
   CONNECTING --> RECONNECTING: quedas de SSH/rede (grace > 0)
   RECONNECTING --> CONNECTED: retorno validado / fast-path resume
   RECONNECTING --> STANDBY: janela expirada / Sleep manual
-  RECONNECTING --> VM_STOPPED: control.json status=stopped
+  RECONNECTING --> VM_STOPPED: control.json status=stopped / assignment ausente ou vazio no Colab
   RECONNECTING --> VM_RECYCLING: lease ativo / reciclagem
   RECONNECTING --> ERROR: condição terminal (política CPU-only, host key/OAuth)
   CONNECTED --> ERROR: erro terminal (grace = 0)
@@ -289,4 +289,4 @@ O JSON de status consumido por `TunnelModels.kt` contém: `state` (`STOPPED`, `S
 1. O `colabctl` provisiona a VM CPU-only, mantém o `sshd` e publica `sessions.json`/`control.json`/`lease.json` no R2 via rclone/r2crypt (contrato compartilhado com o app; nomes de arquivo e campos idênticos aos definidos em `r2crypt.go`/`tofu.go`).
 2. `colabctl export-android-bundle` gera o `.ctbundle` a partir do `config.json` e dos segredos do cofre; o app só precisa desse arquivo + senha para operar.
 3. Em runtime o app fala diretamente com Google OAuth, API de assignments do Colab (somente leitura) e o WebSocket SSH do runtime; não há daemon `colabctl` no caminho.
-4. O app nunca cria, para ou recicla a VM: quando o `colabctl` está reciclando (`lease.json` ativo / `VM_RECYCLING`) ou a VM está parada (`control.json` `status: "stopped"` → `VM_STOPPED`), o app apenas informa o estado e tenta de novo no próximo Wake/conexão.
+4. O app nunca cria, para ou recicla a VM: quando o `colabctl` está reciclando (`lease.json` ativo / `VM_RECYCLING`) ou a VM está parada — `control.json` `status: "stopped"`, lista de assignments vazia em `GET /tun/m/assignments` (`Nenhuma VM Colab ativa no momento`) ou sessão ausente nessa lista (`Sessão <session> não encontrada no Colab (VM parada)`) — o app apenas informa `VM_STOPPED` e tenta de novo no próximo Wake/conexão. Vindo de `CONNECTING` ou `RECONNECTING`, essas condições de assignment levam a `VM_STOPPED` na hora, e em `RECONNECTING` também limpam o cache de fast-path sem esperar o grace expirar; assignments somente GPU/TPU (`ErrKindPolicy`) continuam falhando fechado como `ERROR`.
