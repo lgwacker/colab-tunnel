@@ -162,6 +162,11 @@ type Options struct {
 	LocalHoldTimeout           time.Duration
 	Now                        func() time.Time
 	OnStatus                   func(Status)
+	// MaxConcurrentBulkAssets caps concurrent GET /api/assets/* downloads over
+	// the t3 forward to prevent Head-of-Line blocking on the single Colab SSH
+	// WebSocket. Zero selects the default (1); a negative value disables bulk
+	// asset pacing (raw TCP passthrough).
+	MaxConcurrentBulkAssets int
 }
 
 // warmSession is the last verified CPU-only session target kept in RAM for
@@ -235,6 +240,8 @@ type Engine struct {
 	ssh                   *sshclient.Client
 	connGen               uint64
 	connCancel            context.CancelFunc
+	connCtx               context.Context
+	bulkGate              *bulkAssetGate
 	socksLn               net.Listener
 	deviceControlLn       net.Listener
 	deviceControlServer   *http.Server
@@ -322,6 +329,13 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	e.opts.HTTPClient = httpClient
 	e.opts.WSDialer = wsDialer
 	e.opts.ColabDomain = colabDomain
+	bulkLimit := opts.MaxConcurrentBulkAssets
+	if bulkLimit == 0 {
+		bulkLimit = defaultMaxConcurrentBulkAssets
+	}
+	if bulkLimit > 0 {
+		e.bulkGate = newBulkAssetGate(bulkLimit)
+	}
 	if opts.ListenAddr == "" {
 		e.opts.ListenAddr = defaultListenAddr
 	}
@@ -697,9 +711,31 @@ func (e *Engine) handleLocalConn(fr *forwardRuntime, conn net.Conn) {
 	if !e.awaitConnectedForLocalConn(true) {
 		return
 	}
+	if e.bulkGate != nil && isT3HTTPForward(fr.rule) {
+		e.handleT3Conn(fr, conn)
+		return
+	}
+	e.relayRawForward(fr, conn, nil)
+}
+
+// currentSSHContext returns the context scoped to the active SSH connection, or
+// the engine base context when no connection is active.
+func (e *Engine) currentSSHContext() context.Context {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.connCtx != nil {
+		return e.connCtx
+	}
+	return e.baseCtx
+}
+
+// dialForwardRemote opens the remote TCP channel for fr through the active SSH
+// client, invalidating stale SSH connections and retrying once via socket
+// activation when the connection dropped right after connect.
+func (e *Engine) dialForwardRemote(fr *forwardRuntime) (net.Conn, bool) {
 	client, gen := e.currentSSH()
 	if client == nil {
-		return
+		return nil, false
 	}
 	remoteAddr := net.JoinHostPort(fr.rule.RemoteHost, strconv.Itoa(fr.rule.RemotePort))
 	remote, err := client.Dial("tcp", remoteAddr)
@@ -712,22 +748,38 @@ func (e *Engine) handleLocalConn(fr *forwardRuntime, conn net.Conn) {
 		allowRetryTrigger := e.reconnectGraceSeconds == 0
 		e.mu.Unlock()
 		if !e.awaitConnectedForLocalConn(allowRetryTrigger) {
-			return
+			return nil, false
 		}
 		client, gen = e.currentSSH()
 		if client == nil {
-			return
+			return nil, false
 		}
 		remote, err = client.Dial("tcp", remoteAddr)
 		if err != nil {
-			return
+			return nil, false
 		}
+	}
+	return remote, true
+}
+
+// relayRawForward relays a local client connection verbatim to the remote
+// forward target, optionally writing prefix bytes first.
+func (e *Engine) relayRawForward(fr *forwardRuntime, client net.Conn, prefix []byte) {
+	remote, ok := e.dialForwardRemote(fr)
+	if !ok {
+		return
 	}
 	defer remote.Close()
 
 	e.channelActive(fr.rule.Name, 1)
 	defer e.channelActive(fr.rule.Name, -1)
-	e.relayStream(fr.rule.Name, conn, remote)
+	if len(prefix) > 0 {
+		w := &countingWriter{w: remote, onBytes: func(n int64) { e.addBytes(fr.rule.Name, n, 0) }}
+		if _, err := io.Copy(w, bytes.NewReader(prefix)); err != nil {
+			return
+		}
+	}
+	e.relayStream(fr.rule.Name, client, remote)
 }
 
 // awaitConnectedForLocalConn waits for an in-flight connect or reconnect loop
@@ -1375,6 +1427,7 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 	e.connGen++
 	cgen := e.connGen
 	connCtx, connCancel := context.WithCancel(e.baseCtx)
+	e.connCtx = connCtx
 	e.connCancel = connCancel
 	e.state = StateConnected
 	e.detail = "Conectado"
@@ -2307,6 +2360,7 @@ func (e *Engine) detachActiveLocked() activeResources {
 	e.deviceControlServer = nil
 	e.deviceControlDone = nil
 	e.connCancel = nil
+	e.connCtx = nil
 	e.connGen++
 	e.connectedSince = time.Time{}
 	return res
