@@ -1485,6 +1485,153 @@ func TestControlPlaneVMStoppedAndRecycling(t *testing.T) {
 			t.Fatalf("dial calls = %d, want 1", dial)
 		}
 	})
+
+	t.Run("empty_assignments_control_running_vm_stopped_socket_and_rewake", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{}
+		}, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with empty assignments and running control.json")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped {
+			t.Fatalf("state = %q, want %q", st.State, StateVMStopped)
+		}
+		if st.Detail != "Nenhuma VM Colab ativa no momento" {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		if st.LastError != "" {
+			t.Fatalf("last_error = %q, want empty", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on empty assignments")
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1", dial, refresh, list)
+		}
+
+		// Socket activation from VM_STOPPED must not dial SSH: the local
+		// connection closes and the engine stays in VM_STOPPED.
+		t3Port := st.Channels["t3"].Port
+		conn, err := net.DialTimeout("tcp", localAddr(t3Port), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial local listener: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 1)
+		if _, err := conn.Read(buf); err == nil {
+			t.Fatal("expected local connection closed while VM_STOPPED")
+		}
+		_ = conn.Close()
+		if dial, _, _, _ := env.counts(); dial != 0 {
+			t.Fatalf("VM_STOPPED socket activation dialed SSH: %d", dial)
+		}
+		waitForState(t, env.engine, StateVMStopped, time.Second)
+		if st := env.engine.GetStatus(); st.Detail != "Nenhuma VM Colab ativa no momento" || st.LastError != "" {
+			t.Fatalf("status after socket activation = %+v", st)
+		}
+
+		// Once a CPU assignment appears, the next explicit wake connects.
+		env.setAssignments([]colab.Assignment{{
+			Endpoint:    "cpu-endpoint-1",
+			Accelerator: "NONE",
+			Variant:     0,
+		}}, nil)
+		if err := env.engine.WakeNow(); err != nil {
+			t.Fatalf("WakeNow after CPU assignment appeared: %v", err)
+		}
+		waitForState(t, env.engine, StateConnected, 2*time.Second)
+		if dial, _, _, _ := env.counts(); dial != 1 {
+			t.Fatalf("dial calls = %d, want 1", dial)
+		}
+		if env.engine.loadWarmCache() == nil {
+			t.Fatal("warm cache not populated after successful cold connect")
+		}
+	})
+
+	t.Run("empty_assignments_with_prepopulated_stale_warm_cache_clears_cache", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{}
+		}, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		env.engine.mu.Lock()
+		env.engine.warmCache = &warmSession{
+			runtimeURL:         "http://127.0.0.1:9",
+			proxyToken:         "session-token",
+			kernelID:           "kernel-1",
+			endpoint:           "cpu-endpoint-1",
+			sessionFingerprint: "fp-1",
+			verifiedAt:         clk.Now(),
+		}
+		env.engine.mu.Unlock()
+		if env.engine.loadWarmCache() == nil {
+			t.Fatal("failed to pre-populate warm cache")
+		}
+		clk.Advance(16 * time.Minute)
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded with empty assignments and expired warm cache")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped {
+			t.Fatalf("state = %q, want %q", st.State, StateVMStopped)
+		}
+		if st.Detail != "Nenhuma VM Colab ativa no momento" {
+			t.Fatalf("detail = %q", st.Detail)
+		}
+		if st.LastError != "" {
+			t.Fatalf("last_error = %q, want empty", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("pre-populated warm cache not cleared on empty assignments")
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1", dial, refresh, list)
+		}
+	})
+
+	t.Run("preferred_endpoint_missing_with_other_cpu_vm_stopped", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.assignments = []colab.Assignment{{
+				Endpoint:    "cpu-endpoint-other",
+				Accelerator: "NONE",
+				Variant:     0,
+			}}
+		}, clk)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		if err := env.engine.StartStandby(); err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+		if err := env.engine.WakeNow(); err == nil {
+			t.Fatal("WakeNow succeeded for missing preferred endpoint with another CPU assignment")
+		}
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped {
+			t.Fatalf("state = %q, want %q", st.State, StateVMStopped)
+		}
+		wantDetail := fmt.Sprintf("Sessão %s não encontrada no Colab (VM parada)", env.cfg.SessionName)
+		if st.Detail != wantDetail {
+			t.Fatalf("detail = %q, want %q", st.Detail, wantDetail)
+		}
+		if st.LastError != "" {
+			t.Fatalf("last_error = %q, want empty", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on missing preferred endpoint")
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1 (no fallback to other CPU assignment)", dial, refresh, list)
+		}
+	})
 }
 
 func TestAssignmentsEnforceCPUOnly(t *testing.T) {
@@ -1512,23 +1659,37 @@ func TestAssignmentsEnforceCPUOnly(t *testing.T) {
 		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
 			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1", dial, refresh, list)
 		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on CPU policy error")
+		}
 	})
 
 	t.Run("no_assignments_fails_closed", func(t *testing.T) {
 		env := newTestEnv(t, func(env *testEnv) {
 			env.assignments = []colab.Assignment{}
 		})
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: 1700000000})
 		if err := env.engine.StartStandby(); err != nil {
 			t.Fatalf("StartStandby: %v", err)
 		}
 		if err := env.engine.WakeNow(); err == nil {
 			t.Fatal("WakeNow succeeded with no CPU assignment")
 		}
-		if st := env.engine.GetStatus(); st.State != StateError {
-			t.Fatalf("state = %q, want ERROR", st.State)
+		st := env.engine.GetStatus()
+		if st.State != StateVMStopped {
+			t.Fatalf("state = %q, want %q", st.State, StateVMStopped)
 		}
-		if dial, _, _, _ := env.counts(); dial != 0 {
-			t.Fatalf("dial calls = %d, want 0", dial)
+		if st.Detail != "Nenhuma VM Colab ativa no momento" {
+			t.Fatalf("detail = %q, want %q", st.Detail, "Nenhuma VM Colab ativa no momento")
+		}
+		if st.LastError != "" {
+			t.Fatalf("last_error = %q, want empty", st.LastError)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on empty assignments")
+		}
+		if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+			t.Fatalf("dial/refresh/list = %d/%d/%d, want 0/1/1", dial, refresh, list)
 		}
 	})
 
@@ -1545,11 +1706,58 @@ func TestAssignmentsEnforceCPUOnly(t *testing.T) {
 		if err := env.engine.WakeNow(); err == nil {
 			t.Fatal("WakeNow succeeded for GPU preferred endpoint")
 		}
-		if st := env.engine.GetStatus(); st.State != StateError {
-			t.Fatalf("state = %q, want ERROR", st.State)
+		st := env.engine.GetStatus()
+		if st.State != StateError {
+			t.Fatalf("state = %q, want ERROR (never VM_STOPPED for GPU preferred endpoint)", st.State)
+		}
+		if !strings.Contains(strings.ToLower(st.LastError), "cpu-only") {
+			t.Fatalf("last_error = %q, want CPU-only policy error", st.LastError)
 		}
 		if dial, _, _, _ := env.counts(); dial != 0 {
 			t.Fatalf("dial calls = %d, want 0", dial)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on GPU preferred endpoint policy error")
+		}
+	})
+
+	t.Run("gpu_and_tpu_only_without_sessions_json_fails_closed", func(t *testing.T) {
+		cases := []colab.Assignment{
+			{Endpoint: "gpu-endpoint-1", Accelerator: "T4", Variant: 1},
+			{Endpoint: "tpu-endpoint-1", Accelerator: "TPU_V2", Variant: 1},
+			{Endpoint: "tpu-endpoint-2", Accelerator: "NONE", Variant: 1},
+		}
+		for _, assignment := range cases {
+			assignment := assignment
+			env := newTestEnv(t, func(env *testEnv) {
+				env.assignments = []colab.Assignment{assignment}
+				// sessions.json absent -> preferredEndpoint stays empty and the
+				// engine must scan all assignments only to reject them as non-CPU.
+				env.cp.setSession(nil, nil)
+			})
+			env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: 1700000000})
+			if err := env.engine.StartStandby(); err != nil {
+				t.Fatalf("StartStandby: %v", err)
+			}
+			if err := env.engine.WakeNow(); err == nil {
+				t.Fatalf("WakeNow succeeded for GPU/TPU-only assignment %+v", assignment)
+			}
+			st := env.engine.GetStatus()
+			if st.State != StateError {
+				t.Fatalf("assignment %+v: state = %q, want ERROR (never VM_STOPPED)", assignment, st.State)
+			}
+			if st.State == StateVMStopped {
+				t.Fatalf("assignment %+v: policy violation mapped to VM_STOPPED", assignment)
+			}
+			if !strings.Contains(strings.ToLower(st.LastError), "cpu-only") {
+				t.Fatalf("assignment %+v: last_error = %q, want CPU-only policy error", assignment, st.LastError)
+			}
+			if env.engine.loadWarmCache() != nil {
+				t.Fatalf("assignment %+v: warm cache not cleared on policy error", assignment)
+			}
+			if dial, refresh, list, _ := env.counts(); dial != 0 || refresh != 1 || list != 1 {
+				t.Fatalf("assignment %+v: dial/refresh/list = %d/%d/%d, want 0/1/1", assignment, dial, refresh, list)
+			}
 		}
 	})
 }
@@ -5642,6 +5850,103 @@ func TestReconnectTerminalConditions(t *testing.T) {
 		}
 		if cur := env.engine.GetStatus(); cur.State != StateVMStopped {
 			t.Fatalf("state drifted after VM_STOPPED: %+v", cur)
+		}
+	})
+
+	t.Run("vm_stopped_assignments_empty", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		env.setAssignments([]colab.Assignment{}, nil)
+		env.setDialFail(func(attempt int) error {
+			if attempt >= 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		entries := len(env.statusSnapshot())
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateVMStopped, 2*time.Second)
+		if st.Detail != "Nenhuma VM Colab ativa no momento" || st.LastError != "" {
+			t.Fatalf("VM_STOPPED status = %+v", st)
+		}
+		if st.ConnectedSinceUnix != 0 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("VM_STOPPED stale fields: %+v", st)
+		}
+		statuses := env.statusSnapshot()[entries:]
+		if !statusSnapshotContains(statuses, func(s Status) bool {
+			return s.State == StateReconnecting
+		}) {
+			t.Fatalf("missing RECONNECTING status before VM_STOPPED: %+v", statuses)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on VM_STOPPED (empty assignments)")
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2 (initial + failed fast-path attempt)", dial)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("VM_STOPPED retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateVMStopped || cur.Detail != st.Detail || cur.LastError != "" {
+			t.Fatalf("state drifted after VM_STOPPED (empty assignments): %+v", cur)
+		}
+	})
+
+	t.Run("vm_stopped_preferred_endpoint_missing", func(t *testing.T) {
+		clk := newFakeClock()
+		env := newTestEnv(t, func(env *testEnv) {
+			env.opts.ReconnectBackoff = []time.Duration{5 * time.Millisecond}
+		}, clk)
+		startConnected(t, env)
+		env.cp.setControl(&r2crypt.ControlState{Status: "running", TS: clk.Now().Unix()})
+		env.setAssignments([]colab.Assignment{{
+			Endpoint:    "cpu-endpoint-other",
+			Accelerator: "NONE",
+			Variant:     0,
+		}}, nil)
+		// Fail only the warm-path reconnect dial: if the engine wrongly fell
+		// back to the other CPU assignment, the next dial would succeed.
+		env.setDialFail(func(attempt int) error {
+			if attempt == 2 {
+				return errors.New("warm path dial failure")
+			}
+			return nil
+		})
+		entries := len(env.statusSnapshot())
+		env.sshSrv.DropConnections()
+		st := waitForState(t, env.engine, StateVMStopped, 2*time.Second)
+		wantDetail := fmt.Sprintf("Sessão %s não encontrada no Colab (VM parada)", env.cfg.SessionName)
+		if st.Detail != wantDetail || st.LastError != "" {
+			t.Fatalf("VM_STOPPED status = %+v, want detail %q and empty last_error", st, wantDetail)
+		}
+		if st.ConnectedSinceUnix != 0 || st.ReconnectRemainingSeconds != 0 {
+			t.Fatalf("VM_STOPPED stale fields: %+v", st)
+		}
+		statuses := env.statusSnapshot()[entries:]
+		if !statusSnapshotContains(statuses, func(s Status) bool {
+			return s.State == StateReconnecting
+		}) {
+			t.Fatalf("missing RECONNECTING status before VM_STOPPED: %+v", statuses)
+		}
+		if env.engine.loadWarmCache() != nil {
+			t.Fatal("warm cache not cleared on VM_STOPPED (missing preferred endpoint)")
+		}
+		dial, _, _, _ := env.counts()
+		if dial != 2 {
+			t.Fatalf("dial calls = %d, want 2 (initial + failed fast-path attempt; no fallback to other CPU)", dial)
+		}
+		time.Sleep(80 * time.Millisecond)
+		if dial2, _, _, _ := env.counts(); dial2 != dial {
+			t.Fatalf("VM_STOPPED retried dial: %d -> %d", dial, dial2)
+		}
+		if cur := env.engine.GetStatus(); cur.State != StateVMStopped || cur.Detail != wantDetail || cur.LastError != "" {
+			t.Fatalf("state drifted after VM_STOPPED (missing preferred endpoint): %+v", cur)
 		}
 	})
 
