@@ -90,11 +90,12 @@ android {
             isReturnDefaultValues = true
             all {
                 it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
-                it.systemProperty(
-                    "visualSnapshotDir",
-                    System.getProperty("visualSnapshotDir")
-                        ?: layout.buildDirectory.dir("outputs/visual-snapshots").get().asFile.absolutePath,
-                )
+                val snapshotDir = System.getProperty("visualSnapshotDir")
+                    ?: layout.buildDirectory.dir("outputs/visual-snapshots").get().asFile.absolutePath
+                it.systemProperty("visualSnapshotDir", snapshotDir)
+                if (it.name == "testDebugUnitTest") {
+                    it.outputs.dir(snapshotDir).withPropertyName("visualSnapshotDir")
+                }
             }
         }
     }
