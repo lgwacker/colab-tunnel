@@ -88,7 +88,7 @@ flowchart LR
 | `internal/colab` | [client.go](../core/internal/colab/client.go), [oauth.go](../core/internal/colab/oauth.go), [wsconn.go](../core/internal/colab/wsconn.go), [cleanup.go](../core/internal/colab/cleanup.go) | Fluxo OAuth remote copy-paste, `GET /tun/m/assignments?authuser=0`, validação CPU-only, WebSocket SSH `/colab/ssh` e limpeza de `sshd` órfão via kernel Jupyter. |
 | `internal/socks5` | [socks5.go](../core/internal/socks5/socks5.go) | Servidor SOCKS5 mínimo (NO AUTH, somente CONNECT) com blocklist de redes privadas/loopback/link-local/CGNAT/multicast/reservadas, usada pelo proxy reverso do telefone. |
 | `internal/sshclient` | [sshclient.go](../core/internal/sshclient/sshclient.go), [tofu.go](../core/internal/sshclient/tofu.go) | Handshake SSH sobre um `Transport` plugável, keepalive (`keepalive@openssh.com`), e pinagem TOFU de host key por sessão. |
-| `internal/tunnel` | `core/internal/tunnel/` | Orquestração do engine: máquina de estados, listeners locais com Socket Activation, idle sleep inteligente, forwards, listener reverso `-R 127.0.0.1:49379`, watcher de `sessions.json`/`control.json`/`lease.json`, backoff e política de reconexão, túnel sustentado (`reconnect_grace_seconds`), fast-path resume (cache em RAM) com R2 paralelo e retenção de conexões locais. |
+| `internal/tunnel` | `core/internal/tunnel/` | Orquestração do engine: máquina de estados, listeners locais com Socket Activation, idle sleep inteligente, forwards, listener reverso `-R 127.0.0.1:49379`, watcher de `sessions.json`/`control.json`/`lease.json`, backoff e política de reconexão, túnel sustentado (`reconnect_grace_seconds`), fast-path resume (cache em RAM) com R2 paralelo, retenção de conexões locais e pacing anti-HoL de assets no forward T3 (`t3_http.go`). |
 | `mobile` | `core/mobile/` | Única fronteira exportada para o `gomobile` (`Mobile`, `Engine`, `StatusListener`). Não faz parte de `internal/`. |
 
 ### `bundle`: payload do `.ctbundle`
@@ -178,6 +178,14 @@ Regras do servidor ([socks5.go](../core/internal/socks5/socks5.go)):
 | `127.0.0.1:49379` no telefone (SOCKS5) | Egress via rede do celular | O listener reverso equivalente fica em `127.0.0.1:49379` **na VM**; `reverse_socks_port=0` desativa ambos. |
 
 Os listeners locais são exclusivamente `127.0.0.1`; não há bind em `0.0.0.0` nem exposição na LAN.
+
+### Proteção contra Head-of-Line (HoL) blocking no forward T3
+
+O Colab impõe um único WebSocket `/colab/ssh` por VM e o `golang.org/x/crypto/ssh` abre cada canal `direct-tcpip` com janela de 2 MiB; downloads paralelos de `GET /api/assets/*` (ex.: várias imagens de uma thread ao mesmo tempo) saturam o pipe SSH/WebSocket único e atrasam probes de `/ws` e RPCs interativos em links móveis lentos. No forward `t3` (`127.0.0.1:49378`), [t3_http.go](../core/internal/tunnel/t3_http.go) + [engine.go](../core/internal/tunnel/engine.go) inspecionam requisições HTTP/1.1 e enfileiram apenas os downloads de bulk `GET /api/assets/*` em um gate FIFO cancel-aware (`MaxConcurrentBulkAssets`, padrão `1`, configurável em `tunnel.Options`; negativo desativa).
+
+- **Bypass interativo imediato** — upgrades WebSocket (`Upgrade: websocket`, `/ws`), `/.well-known/*`, `/api/auth/*`, `POST`/`PUT`/`DELETE` (incluindo `/api/attachments/upload/*`), `HEAD`, SSE (`text/event-stream` / streaming chunked com repasse de chunks sem buffer), fallback TCP não-HTTP/binário e forwards não-`t3` (`opencode`) não passam pelo gate.
+- **Keep-alive por requisição** — o slot de bulk é liberado assim que cada resposta de asset termina (nunca atravessa o keep-alive ocioso); sockets keep-alive reutilizados são reclassificados a cada requisição, e clientes que abortam enquanto aguardam na fila são removidos antes de discar o SSH.
+- **Transparência e custo zero** — `Range`/`206 Partial Content`, `304 Not Modified`, `ETag` e `Content-Encoding` passam intactos; nenhuma goroutine em segundo plano nem custo de bateria em `STANDBY` ou `CONNECTED` ocioso; sem quebra de API `gomobile` ou do esquema `.ctbundle` v1.
 
 ## Estado, Socket Activation e Smart Idle Sleep
 
