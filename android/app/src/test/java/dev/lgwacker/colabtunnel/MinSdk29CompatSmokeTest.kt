@@ -38,6 +38,11 @@ class MinSdk29CompatSmokeTest {
     @Before
     fun setUp() {
         application = ApplicationProvider.getApplicationContext()
+        // On API 26-32, ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED) checks the
+        // signature permission merged from androidx.core; Robolectric does not auto-grant it.
+        Shadows.shadowOf(application).grantPermissions(
+            "${application.packageName}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        )
         DeviceControlBridge.gate.disarm()
         DeviceControlBridge.accessibilityService = null
         DeviceControlBridge.onDisableAccessibilityOverride = null
