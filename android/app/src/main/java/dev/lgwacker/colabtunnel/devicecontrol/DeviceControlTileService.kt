@@ -1,5 +1,6 @@
 package dev.lgwacker.colabtunnel.devicecontrol
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
@@ -26,7 +27,6 @@ class DeviceControlTileService : TileService() {
         applyArmedState(isCurrentlyArmed())
     }
 
-    @Suppress("DEPRECATION")
     override fun onClick() {
         super.onClick()
         if (isCurrentlyArmed()) {
@@ -50,8 +50,14 @@ class DeviceControlTileService : TileService() {
             )
             startActivityAndCollapse(pendingIntent)
         } else {
-            startActivityAndCollapse(intent)
+            launchActivityAndCollapseLegacy(intent)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun launchActivityAndCollapseLegacy(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 
     private fun isCurrentlyArmed(): Boolean = DeviceControlRuntimeMarker(applicationContext)
