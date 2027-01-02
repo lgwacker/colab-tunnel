@@ -63,6 +63,7 @@ EXPECTED_SNAPSHOTS=(
   "06-device-control-onboarding.png"
   "07-device-control-security-audit.png"
   "08-device-control-security-controls.png"
+  "09-dashboard-device-control-disarmed-on-demand.png"
 )
 
 UNIT_EXIT=0
@@ -226,6 +227,7 @@ EXPECTED_SNAPSHOTS = [
     "06-device-control-onboarding.png",
     "07-device-control-security-audit.png",
     "08-device-control-security-controls.png",
+    "09-dashboard-device-control-disarmed-on-demand.png",
 ]
 
 
@@ -850,8 +852,9 @@ run_parallel_emulator_e2e() {
   fi
   export ANDROID_HOME="$android_sdk"
   export ANDROID_SDK_ROOT="$android_sdk"
-  export ANDROID_NDK_HOME="${android_sdk}/ndk/27.2.12479018"
-  export ANDROID_NDK_ROOT="${android_sdk}/ndk/27.2.12479018"
+  local ndk_version="${ANDROID_NDK_VERSION:-28.2.13676358}"
+  export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${android_sdk}/ndk/${ndk_version}}"
+  export ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME}}"
   export PATH="${android_sdk}/platform-tools:${android_sdk}/emulator:${android_sdk}/cmdline-tools/latest/bin:${PATH}"
 
   local emulator_bin="${android_sdk}/emulator/emulator"
