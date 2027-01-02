@@ -1,5 +1,6 @@
 package dev.lgwacker.colabtunnel.model
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
@@ -68,6 +69,7 @@ object TunnelPorts {
 }
 
 /** Per-channel counters reported by the Go engine. */
+@Immutable
 data class ChannelStatus(
     val port: Int,
     val enabled: Boolean,
@@ -107,6 +109,7 @@ data class ChannelStatus(
 }
 
 /** Immutable snapshot of the JSON status payload emitted by the Go engine. */
+@Immutable
 data class TunnelStatus(
     val state: TunnelState = TunnelState.STOPPED,
     val detail: String = "",
@@ -203,6 +206,7 @@ data class TunnelStatus(
 }
 
 /** UI snapshot of the device-control runtime state carried over IPC. */
+@Immutable
 data class DeviceControlUiState(
     val armed: Boolean = false,
     val remainingSeconds: Int = 0,
@@ -210,6 +214,7 @@ data class DeviceControlUiState(
     val tier2RequireConfirm: Boolean = true,
     val disarmOnLock: Boolean = true,
     val ttlMinutes: Int = 15,
+    val expiresElapsedMs: Long = 0L,
 ) {
     fun toJson(): String = JSONObject().apply {
         put("armed", armed)
@@ -218,6 +223,7 @@ data class DeviceControlUiState(
         put("tier2_require_confirm", tier2RequireConfirm)
         put("disarm_on_lock", disarmOnLock)
         put("ttl_minutes", ttlMinutes)
+        put("expires_elapsed_ms", expiresElapsedMs.coerceAtLeast(0L))
     }.toString()
 
     companion object {
@@ -232,6 +238,7 @@ data class DeviceControlUiState(
                     tier2RequireConfirm = obj.optBoolean("tier2_require_confirm", true),
                     disarmOnLock = obj.optBoolean("disarm_on_lock", true),
                     ttlMinutes = obj.optInt("ttl_minutes", 15).coerceAtLeast(1),
+                    expiresElapsedMs = obj.optLong("expires_elapsed_ms", 0L).coerceAtLeast(0L),
                 )
             } catch (_: Exception) {
                 DeviceControlUiState()
@@ -241,6 +248,7 @@ data class DeviceControlUiState(
 }
 
 /** Parsed response of [dev.lgwacker.colabtunnel.mobile.Mobile.exchangeOAuthCode]. */
+@Immutable
 data class OAuthTokenResponse(
     val accessToken: String,
     val refreshToken: String,
@@ -340,6 +348,7 @@ enum class QuotaStatus(val wireValue: String) {
 }
 
 /** Single quota entry reported for a metered service. */
+@Immutable
 data class ServiceQuota(
     val key: String,
     val label: String,
@@ -354,6 +363,7 @@ data class ServiceQuota(
 )
 
 /** Parsed `quotas.json` v1 snapshot emitted by the Go engine. */
+@Immutable
 data class QuotasSnapshot(
     val version: Int = 1,
     val updatedAt: String = "",
@@ -429,6 +439,7 @@ data class QuotasSnapshot(
 }
 
 /** UI state for the quota panel; [snapshot] stays null until the first valid payload arrives. */
+@Immutable
 data class QuotasUiState(
     val snapshot: QuotasSnapshot? = null,
     val isLoading: Boolean = false,

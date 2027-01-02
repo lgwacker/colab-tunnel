@@ -189,6 +189,37 @@ class DeviceControlGate(
         headerViewIds: Collection<String>? = null,
     ): BlockCheckResult {
         val normalizedPackage = packageName?.trim()?.lowercase(Locale.US).orEmpty()
+        if (isPermissionControllerPackage(normalizedPackage)) {
+            // Permission controller dialogs render grant text/buttons in the window body and
+            // view ids rather than a Settings Toolbar, so always inspect the entire window even
+            // when header metadata is supplied.
+            val permissionTexts = ArrayList<String>(
+                nodeTexts.size + viewIds.size +
+                    (headerTexts?.size ?: 0) + (headerViewIds?.size ?: 0),
+            )
+            permissionTexts.addAll(nodeTexts)
+            permissionTexts.addAll(viewIds)
+            if (headerTexts != null) permissionTexts.addAll(headerTexts)
+            if (headerViewIds != null) permissionTexts.addAll(headerViewIds)
+            val permissionCombined = combineWindowText(windowTitle, permissionTexts, emptyList())
+            if (isColabTunnelAppInfo(permissionCombined)) {
+                return BlockCheckResult(
+                    true,
+                    CODE_BLOCKED_SENSITIVE_APP,
+                    "Tela de informações do ColabTunnel bloqueada em $normalizedPackage",
+                )
+            }
+            if (containsSensitiveSettingsKeyword(permissionCombined) ||
+                containsPermissionControllerSensitiveKeyword(permissionCombined)
+            ) {
+                return BlockCheckResult(
+                    true,
+                    CODE_BLOCKED_SENSITIVE_APP,
+                    "Tela sensível do controlador de permissões bloqueada em $normalizedPackage",
+                )
+            }
+            return BlockCheckResult(false)
+        }
         if (normalizedPackage != SETTINGS_PACKAGE) return BlockCheckResult(false)
 
         // App info for ColabTunnel is always blocked, even when structured header metadata is used.
@@ -364,6 +395,10 @@ class DeviceControlGate(
         const val SELF_PACKAGE = "dev.lgwacker.colabtunnel"
         const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         const val SETTINGS_PACKAGE = "com.android.settings"
+        const val GOOGLE_PERMISSION_CONTROLLER_PACKAGE =
+            "com.google.android.permissioncontroller"
+        const val AOSP_PERMISSION_CONTROLLER_PACKAGE =
+            "com.android.permissioncontroller"
         const val HEADER_REGION_MAX_RATIO = 0.24f
 
         const val CODE_DISARMED = "DISARMED"
@@ -479,6 +514,35 @@ class DeviceControlGate(
             "otp",
         )
 
+        private val PERMISSION_CONTROLLER_SENSITIVE_KEYWORDS: List<String> = listOf(
+            "permission",
+            "permissions",
+            "permissao",
+            "permissoes",
+            "allow",
+            "permitir",
+            "while using the app",
+            "durante o uso do app",
+            "only this time",
+            "apenas desta vez",
+            "dont allow",
+            "nao permitir",
+            "grant",
+            "grant_dialog",
+            "permission_allow",
+            "permission_deny",
+            "permission_message",
+            "permission_grant",
+            "special access",
+            "acesso especial",
+            "privacy dashboard",
+            "painel de privacidade",
+            "default apps",
+            "apps padrao",
+            "safety center",
+            "central de seguranca",
+        )
+
         private val COLAB_TUNNEL_BRAND_KEYWORDS: List<String> = listOf(
             "colab tunnel",
             "colabtunnel",
@@ -575,6 +639,9 @@ class DeviceControlGate(
         private val SENSITIVE_SETTINGS_MATCHERS: List<KeywordMatcher> =
             buildKeywordMatchers(SENSITIVE_SETTINGS_KEYWORDS)
 
+        private val PERMISSION_CONTROLLER_SENSITIVE_MATCHERS: List<KeywordMatcher> =
+            buildKeywordMatchers(PERMISSION_CONTROLLER_SENSITIVE_KEYWORDS)
+
         private val COLAB_TUNNEL_BRAND_NORMALIZED: List<String> =
             COLAB_TUNNEL_BRAND_KEYWORDS
                 .map { normalizeMatchText(it) }
@@ -591,11 +658,17 @@ class DeviceControlGate(
 
         fun requiresContentInspection(packageName: String?): Boolean {
             val normalized = packageName?.trim()?.lowercase(Locale.US).orEmpty()
-            return normalized == SETTINGS_PACKAGE || normalized == SYSTEM_UI_PACKAGE
+            return normalized == SETTINGS_PACKAGE ||
+                normalized == SYSTEM_UI_PACKAGE ||
+                isPermissionControllerPackage(normalized)
         }
 
         fun requiresHeaderInspection(packageName: String?): Boolean =
             packageName?.trim()?.lowercase(Locale.US).orEmpty() == SETTINGS_PACKAGE
+
+        private fun isPermissionControllerPackage(normalizedPackage: String): Boolean =
+            normalizedPackage == GOOGLE_PERMISSION_CONTROLLER_PACKAGE ||
+                normalizedPackage == AOSP_PERMISSION_CONTROLLER_PACKAGE
 
         fun isHeaderContainerClass(className: String?): Boolean =
             containsAnyToken(className, HEADER_CONTAINER_CLASS_TOKENS)
@@ -620,6 +693,13 @@ class DeviceControlGate(
             val normalized = normalizeMatchText(raw)
             if (normalized.isEmpty()) return false
             return SENSITIVE_SETTINGS_MATCHERS.any { it.matches(normalized) }
+        }
+
+        private fun containsPermissionControllerSensitiveKeyword(raw: String): Boolean {
+            if (raw.isBlank()) return false
+            val normalized = normalizeMatchText(raw)
+            if (normalized.isEmpty()) return false
+            return PERMISSION_CONTROLLER_SENSITIVE_MATCHERS.any { it.matches(normalized) }
         }
 
         private fun isColabTunnelAppInfo(raw: String): Boolean {

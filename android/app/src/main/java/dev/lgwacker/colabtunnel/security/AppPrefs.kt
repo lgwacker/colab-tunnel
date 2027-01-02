@@ -14,6 +14,13 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.time.Instant
+import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
 /** App-level preferences persisted outside SharedPreferences so they can be shared across processes. */
 data class AppPrefsSnapshot(
@@ -33,41 +40,32 @@ data class AppPrefsSnapshot(
 /**
  * Cross-process preferences backed by `filesDir/app_prefs.json`.
  *
- * Writes are atomic (`.tmp` + `fd.sync()` + rename) and read-modify-write cycles are
- * serialized across threads (in-process monitor) and processes (advisory file lock).
- * The [AppPrefs] constructor taking a [File] is pure JVM so unit tests never touch
- * Android framework APIs.
+ * Writes are atomic (`.tmp` + `fd.sync()` + rename), serialized across threads (in-process
+ * monitor) and cooperative processes (advisory file lock on write paths). Reads are
+ * lock-free with respect to the lock file and rely on stat-based caching plus atomic rename.
+ * Async mutations are queued per canonical directory and overlaid in memory immediately so
+ * readers observe FIFO-ordered pending transforms before the single I/O thread persists them.
+ * The [AppPrefs] constructor taking a [File] is pure JVM so unit tests never touch Android
+ * framework APIs.
  */
-class AppPrefs(private val dir: File) {
+class AppPrefs(dir: File) {
     constructor(context: Context) : this((context.applicationContext ?: context).filesDir)
 
-    @Volatile
-    private var cachedSnapshot: CachedSnapshot? = null
+    private val state: PendingDirState = pendingDirStateFor(dir)
 
     fun read(): AppPrefsSnapshot {
-        val target = prefsFile()
-        val stat = readFileStat(target)
-        if (stat == null) {
-            invalidateCache()
-            return AppPrefsSnapshot()
+        val targetState = state
+        return synchronized(targetState.stateLock) {
+            val base = readBaseSnapshotLocked(targetState)
+            applyPendingLocked(targetState, base)
         }
-        val cached = cachedSnapshot
-        if (cached != null && cached.stat == stat) {
-            return cached.snapshot
-        }
-        val (snapshot, valid) = withLock(createDir = false) {
-            readUnlockedWithValidity()
-        }
-        if (valid) {
-            cachedSnapshot = CachedSnapshot(stat, snapshot)
-        } else {
-            cachedSnapshot = null
-        }
-        return snapshot
     }
 
     fun invalidateCache() {
-        cachedSnapshot = null
+        val targetState = state
+        synchronized(targetState.stateLock) {
+            targetState.cachedSnapshot = null
+        }
     }
 
     fun isAutoStartOnBoot(): Boolean = read().autoStartOnBoot
@@ -80,6 +78,10 @@ class AppPrefs(private val dir: File) {
 
     fun setExplicitlyStopped(stopped: Boolean) {
         update { it.copy(explicitlyStopped = stopped) }
+    }
+
+    fun setExplicitlyStoppedAsync(stopped: Boolean) {
+        enqueueTransform { it.copy(explicitlyStopped = stopped) }
     }
 
     fun isDeviceControlEnabled(): Boolean = read().deviceControlEnabled
@@ -119,10 +121,7 @@ class AppPrefs(private val dir: File) {
     }
 
     fun setPendingArmReturn(target: String, untilElapsedMs: Long) {
-        val allowedTarget = target == PENDING_ARM_TARGET_DASHBOARD ||
-            target == PENDING_ARM_TARGET_TILE
-        val sanitizedTarget = if (allowedTarget && untilElapsedMs > 0L) target else ""
-        val sanitizedUntil = if (sanitizedTarget.isEmpty()) 0L else untilElapsedMs
+        val (sanitizedTarget, sanitizedUntil) = sanitizePendingArmReturn(target, untilElapsedMs)
         update {
             it.copy(
                 pendingArmReturnTarget = sanitizedTarget,
@@ -131,85 +130,329 @@ class AppPrefs(private val dir: File) {
         }
     }
 
+    fun setPendingArmReturnAsync(target: String, untilElapsedMs: Long) {
+        val (sanitizedTarget, sanitizedUntil) = sanitizePendingArmReturn(target, untilElapsedMs)
+        enqueueTransform {
+            it.copy(
+                pendingArmReturnTarget = sanitizedTarget,
+                pendingArmReturnUntilElapsedMs = sanitizedUntil,
+            )
+        }
+    }
+
     fun clearPendingArmReturn() {
-        withLock(createDir = false) {
-            val (current, valid) = readUnlockedWithValidity()
-            if (!valid) return@withLock
-            if (current.pendingArmReturnTarget.isEmpty() &&
-                current.pendingArmReturnUntilElapsedMs == 0L
+        val targetState = state
+        withWriteIo(targetState, createDir = false) {
+            val (current, valid) = readUnlockedWithValidity(targetState)
+            val batch = snapshotPending(targetState)
+            if (!valid && batch.isEmpty()) return@withWriteIo
+            val working = applyTransforms(current, batch)
+            if (working.pendingArmReturnTarget.isEmpty() &&
+                working.pendingArmReturnUntilElapsedMs == 0L
             ) {
-                return@withLock
+                if (batch.isNotEmpty()) {
+                    writeUnlocked(working, targetState, pendingToRemove = batch.size)
+                }
+                return@withWriteIo
             }
-            val cleared = current.copy(
+            val cleared = working.copy(
                 pendingArmReturnTarget = "",
                 pendingArmReturnUntilElapsedMs = 0L,
             )
-            writeUnlocked(cleared)
-            refreshCacheAfterWrite(cleared)
+            writeUnlocked(cleared, targetState, pendingToRemove = batch.size)
+        }
+    }
+
+    fun clearPendingArmReturnAsync() {
+        enqueueTransform { current ->
+            if (current.pendingArmReturnTarget.isEmpty() &&
+                current.pendingArmReturnUntilElapsedMs == 0L
+            ) {
+                current
+            } else {
+                current.copy(
+                    pendingArmReturnTarget = "",
+                    pendingArmReturnUntilElapsedMs = 0L,
+                )
+            }
         }
     }
 
     fun consumePendingArmReturnIfValid(
         nowElapsedMs: Long = SystemClock.elapsedRealtime(),
-    ): String? = withLock(createDir = false) {
-        val (current, valid) = readUnlockedWithValidity()
-        if (!valid) return@withLock null
-        if (current.pendingArmReturnTarget.isEmpty() &&
-            current.pendingArmReturnUntilElapsedMs == 0L
-        ) {
-            return@withLock null
-        }
-        val cleared = current.copy(
-            pendingArmReturnTarget = "",
-            pendingArmReturnUntilElapsedMs = 0L,
-        )
-        writeUnlocked(cleared)
-        refreshCacheAfterWrite(cleared)
-        val target = current.pendingArmReturnTarget
-        val until = current.pendingArmReturnUntilElapsedMs
-        val remainingMs = until - nowElapsedMs
-        if (target.isNotEmpty() &&
-            until > nowElapsedMs &&
-            remainingMs > 0L &&
-            remainingMs <= PENDING_ARM_MAX_CLOCK_SKEW_MS
-        ) {
-            target
-        } else {
-            null
+    ): String? {
+        val targetState = state
+        return withWriteIo(targetState, createDir = false) {
+            val (current, valid) = readUnlockedWithValidity(targetState)
+            val batch = snapshotPending(targetState)
+            if (!valid && batch.isEmpty()) return@withWriteIo null
+            val working = applyTransforms(current, batch)
+            if (working.pendingArmReturnTarget.isEmpty() &&
+                working.pendingArmReturnUntilElapsedMs == 0L
+            ) {
+                if (batch.isNotEmpty()) {
+                    writeUnlocked(working, targetState, pendingToRemove = batch.size)
+                }
+                return@withWriteIo null
+            }
+            val cleared = working.copy(
+                pendingArmReturnTarget = "",
+                pendingArmReturnUntilElapsedMs = 0L,
+            )
+            writeUnlocked(cleared, targetState, pendingToRemove = batch.size)
+            val target = working.pendingArmReturnTarget
+            val until = working.pendingArmReturnUntilElapsedMs
+            val remainingMs = until - nowElapsedMs
+            if (target.isNotEmpty() &&
+                until > nowElapsedMs &&
+                remainingMs > 0L &&
+                remainingMs <= PENDING_ARM_MAX_CLOCK_SKEW_MS
+            ) {
+                target
+            } else {
+                null
+            }
         }
     }
 
-    fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot =
-        withLock(createDir = true) {
-            val next = transform(readUnlockedWithValidity().first)
-            writeUnlocked(next)
-            refreshCacheAfterWrite(next)
+    fun update(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot): AppPrefsSnapshot {
+        val targetState = state
+        return withWriteIo(targetState, createDir = true) {
+            val (current, _) = readUnlockedWithValidity(targetState)
+            val batch = snapshotPending(targetState)
+            val drained = applyTransforms(current, batch)
+            val next = transform(drained)
+            writeUnlocked(next, targetState, pendingToRemove = batch.size)
             next
         }
+    }
 
-    private fun <T> withLock(createDir: Boolean, block: () -> T): T = synchronized(PROCESS_LOCK) {
-        if (createDir) {
-            ensureDirectory()
+    fun updateAsync(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot) {
+        enqueueTransform(transform)
+    }
+
+    fun flush(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS): Boolean {
+        val targetState = state
+        val timeout = timeoutMs.coerceAtLeast(0L)
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout)
+        while (true) {
+            val hasPending = synchronized(targetState.stateLock) {
+                targetState.pending.isNotEmpty()
+            }
+            if (!hasPending) return true
+            if (!acquireIoMutex(targetState, deadlineNanos)) return false
+            try {
+                val batch = snapshotPending(targetState)
+                if (batch.isNotEmpty()) {
+                    val persisted = try {
+                        persistPendingBatch(targetState, batch)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!persisted) return false
+                }
+            } finally {
+                targetState.ioMutex.unlock()
+            }
+            val stillPending = synchronized(targetState.stateLock) {
+                targetState.pending.isNotEmpty()
+            }
+            if (!stillPending) return true
+            if (deadlineNanos - System.nanoTime() <= 0L) return false
         }
-        if (!dir.isDirectory) {
+    }
+
+    private fun enqueueTransform(transform: (AppPrefsSnapshot) -> AppPrefsSnapshot) {
+        val targetState = state
+        var shouldSchedule = false
+        synchronized(targetState.stateLock) {
+            targetState.pending.addLast(transform)
+            if (!targetState.scheduled) {
+                targetState.scheduled = true
+                shouldSchedule = true
+            }
+        }
+        if (shouldSchedule) {
+            try {
+                IO_EXECUTOR.execute { runScheduledFlush(targetState) }
+            } catch (_: RejectedExecutionException) {
+                synchronized(targetState.stateLock) {
+                    targetState.scheduled = false
+                }
+            }
+        }
+    }
+
+    private fun runScheduledFlush(targetState: PendingDirState) {
+        while (true) {
+            val hasPending = synchronized(targetState.stateLock) {
+                if (targetState.pending.isEmpty()) {
+                    targetState.scheduled = false
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!hasPending) return
+            targetState.ioMutex.lock()
+            try {
+                val batch = snapshotPending(targetState)
+                if (batch.isNotEmpty()) {
+                    val persisted = try {
+                        persistPendingBatch(targetState, batch)
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!persisted) {
+                        synchronized(targetState.stateLock) {
+                            targetState.scheduled = false
+                        }
+                        return
+                    }
+                }
+            } finally {
+                targetState.ioMutex.unlock()
+            }
+        }
+    }
+
+    private fun persistPendingBatch(
+        targetState: PendingDirState,
+        batch: List<(AppPrefsSnapshot) -> AppPrefsSnapshot>,
+    ) {
+        withLock(targetState, createDir = true) {
+            val (current, _) = readUnlockedWithValidity(targetState)
+            val next = applyTransforms(current, batch)
+            writeUnlocked(next, targetState, pendingToRemove = batch.size)
+        }
+    }
+
+    private fun acquireIoMutex(targetState: PendingDirState, deadlineNanos: Long): Boolean {
+        val remainingNanos = deadlineNanos - System.nanoTime()
+        return try {
+            if (remainingNanos <= 0L) {
+                targetState.ioMutex.tryLock()
+            } else {
+                targetState.ioMutex.tryLock(remainingNanos, TimeUnit.NANOSECONDS)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun <T> withWriteIo(
+        targetState: PendingDirState,
+        createDir: Boolean,
+        block: () -> T,
+    ): T {
+        targetState.ioMutex.lock()
+        try {
+            return withLock(targetState, createDir, block)
+        } finally {
+            targetState.ioMutex.unlock()
+        }
+    }
+
+    private fun <T> withLock(
+        targetState: PendingDirState,
+        createDir: Boolean,
+        block: () -> T,
+    ): T = synchronized(PROCESS_LOCK) {
+        if (createDir) {
+            ensureDirectory(targetState)
+        }
+        if (!targetState.rootDir.isDirectory) {
             // Nothing was ever persisted here; read() safely falls back to defaults.
             return@synchronized block()
         }
-        val lockFile = File(dir, LOCK_FILE_NAME)
-        RandomAccessFile(lockFile, "rw").use { raf ->
+        RandomAccessFile(targetState.lockFile, "rw").use { raf ->
             raf.channel.lock().use {
                 block()
             }
         }
     }
 
-    private fun ensureDirectory() {
-        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+    private fun ensureDirectory(targetState: PendingDirState) {
+        val rootDir = targetState.rootDir
+        if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
             throw IOException("Não foi possível criar o diretório de preferências")
         }
     }
 
-    private fun prefsFile(): File = File(dir, PREFS_FILE_NAME)
+    private fun readBaseSnapshotLocked(targetState: PendingDirState): AppPrefsSnapshot {
+        val target = targetState.prefsFile
+        var stat = readFileStat(target)
+        if (stat == null) {
+            targetState.cachedSnapshot = null
+            return AppPrefsSnapshot()
+        }
+        val cached = targetState.cachedSnapshot
+        if (cached != null && cached.stat == stat) {
+            return cached.snapshot
+        }
+        var attempts = 0
+        while (true) {
+            val (snapshot, valid) = readUnlockedWithValidity(targetState)
+            val afterStat = readFileStat(target)
+            if (!valid) {
+                // Corrupt or vanished payloads fail closed and are never cached.
+                targetState.cachedSnapshot = null
+                return snapshot
+            }
+            if (afterStat == null) {
+                targetState.cachedSnapshot = null
+                return AppPrefsSnapshot()
+            }
+            if (afterStat == stat) {
+                targetState.cachedSnapshot = CachedSnapshot(afterStat, snapshot)
+                return snapshot
+            }
+            targetState.cachedSnapshot = null
+            attempts++
+            if (attempts >= READ_STAT_RETRY_LIMIT) {
+                return snapshot
+            }
+            stat = afterStat
+        }
+    }
+
+    private fun applyPendingLocked(
+        targetState: PendingDirState,
+        base: AppPrefsSnapshot,
+    ): AppPrefsSnapshot {
+        if (targetState.pending.isEmpty()) return base
+        var current = base
+        val iterator = targetState.pending.iterator()
+        while (iterator.hasNext()) {
+            current = iterator.next().invoke(current)
+        }
+        return current
+    }
+
+    private fun snapshotPending(
+        targetState: PendingDirState,
+    ): List<(AppPrefsSnapshot) -> AppPrefsSnapshot> =
+        synchronized(targetState.stateLock) {
+            if (targetState.pending.isEmpty()) {
+                emptyList()
+            } else {
+                ArrayList(targetState.pending)
+            }
+        }
+
+    private fun applyTransforms(
+        base: AppPrefsSnapshot,
+        transforms: List<(AppPrefsSnapshot) -> AppPrefsSnapshot>,
+    ): AppPrefsSnapshot {
+        var current = base
+        for (transform in transforms) {
+            current = transform(current)
+        }
+        return current
+    }
 
     private fun readFileStat(target: File): FileStat? {
         if (!target.isFile) return null
@@ -229,13 +472,15 @@ class AppPrefs(private val dir: File) {
         }
     }
 
-    private fun refreshCacheAfterWrite(snapshot: AppPrefsSnapshot) {
-        val stat = readFileStat(prefsFile())
-        cachedSnapshot = if (stat != null) CachedSnapshot(stat, snapshot) else null
+    private fun refreshCacheAfterWrite(targetState: PendingDirState, snapshot: AppPrefsSnapshot) {
+        val stat = readFileStat(targetState.prefsFile)
+        targetState.cachedSnapshot = if (stat != null) CachedSnapshot(stat, snapshot) else null
     }
 
-    private fun readUnlockedWithValidity(): Pair<AppPrefsSnapshot, Boolean> {
-        val file = prefsFile()
+    private fun readUnlockedWithValidity(
+        targetState: PendingDirState,
+    ): Pair<AppPrefsSnapshot, Boolean> {
+        val file = targetState.prefsFile
         if (!file.isFile) return AppPrefsSnapshot() to false
         val raw = try {
             file.readText(Charsets.UTF_8)
@@ -290,11 +535,8 @@ class AppPrefs(private val dir: File) {
         return normalizePackages(packages)
     }
 
-    private fun writeUnlocked(snapshot: AppPrefsSnapshot) {
-        ensureDirectory()
-        val target = File(dir, PREFS_FILE_NAME)
-        val tmp = File(dir, TMP_PREFS_FILE_NAME)
-        val payload = JSONObject().apply {
+    private fun serializeSnapshot(snapshot: AppPrefsSnapshot): ByteArray =
+        JSONObject().apply {
             put(KEY_AUTO_START_ON_BOOT, snapshot.autoStartOnBoot)
             put(KEY_EXPLICITLY_STOPPED, snapshot.explicitlyStopped)
             put(KEY_DEVICE_CONTROL_ENABLED, snapshot.deviceControlEnabled)
@@ -318,21 +560,38 @@ class AppPrefs(private val dir: File) {
                 snapshot.pendingArmReturnUntilElapsedMs,
             )
         }.toString().toByteArray(Charsets.UTF_8)
+
+    private fun writeUnlocked(
+        snapshot: AppPrefsSnapshot,
+        targetState: PendingDirState,
+        pendingToRemove: Int = 0,
+    ) {
+        ensureDirectory(targetState)
+        val target = targetState.prefsFile
+        val tmp = targetState.tmpPrefsFile
+        val payload = serializeSnapshot(snapshot)
         try {
             FileOutputStream(tmp).use { out ->
                 out.write(payload)
                 out.flush()
                 out.fd.sync()
             }
-            try {
-                Files.move(
-                    tmp.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            synchronized(targetState.stateLock) {
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                val removeCount = minOf(pendingToRemove, targetState.pending.size)
+                repeat(removeCount) {
+                    targetState.pending.removeFirst()
+                }
+                refreshCacheAfterWrite(targetState, snapshot)
             }
         } finally {
             if (tmp.exists()) {
@@ -341,7 +600,17 @@ class AppPrefs(private val dir: File) {
         }
     }
 
+    private fun sanitizePendingArmReturn(target: String, untilElapsedMs: Long): Pair<String, Long> {
+        val allowedTarget = target == PENDING_ARM_TARGET_DASHBOARD ||
+            target == PENDING_ARM_TARGET_TILE
+        val sanitizedTarget = if (allowedTarget && untilElapsedMs > 0L) target else ""
+        val sanitizedUntil = if (sanitizedTarget.isEmpty()) 0L else untilElapsedMs
+        return sanitizedTarget to sanitizedUntil
+    }
+
     companion object {
+        const val DEFAULT_FLUSH_TIMEOUT_MS: Long = 5_000L
+
         private const val PREFS_FILE_NAME = "app_prefs.json"
         private const val TMP_PREFS_FILE_NAME = "app_prefs.json.tmp"
         private const val LOCK_FILE_NAME = "app_prefs.lock"
@@ -367,6 +636,7 @@ class AppPrefs(private val dir: File) {
 
         val ALLOWED_DEVICE_CONTROL_TTL_MINUTES: List<Int> = listOf(5, 15, 30)
         const val DEFAULT_DEVICE_CONTROL_TTL_MINUTES = 15
+        private const val READ_STAT_RETRY_LIMIT = 4
 
         fun sanitizeDeviceControlTtlMinutes(minutes: Int): Int =
             if (minutes in ALLOWED_DEVICE_CONTROL_TTL_MINUTES) {
@@ -389,7 +659,44 @@ class AppPrefs(private val dir: File) {
             val snapshot: AppPrefsSnapshot,
         )
 
+        private class PendingDirState(val rootDir: File) {
+            val stateLock = Any()
+            val pending = ArrayDeque<(AppPrefsSnapshot) -> AppPrefsSnapshot>()
+            var scheduled = false
+            var cachedSnapshot: CachedSnapshot? = null
+            val ioMutex = ReentrantLock()
+            val prefsFile = File(rootDir, PREFS_FILE_NAME)
+            val tmpPrefsFile = File(rootDir, TMP_PREFS_FILE_NAME)
+            val lockFile = File(rootDir, LOCK_FILE_NAME)
+        }
+
         /** Serializes read-modify-write across threads within the process. */
         private val PROCESS_LOCK = Any()
+
+        /** Shared per-directory pending transforms and cache for every AppPrefs instance in-process. */
+        private val PENDING_STATES = ConcurrentHashMap<String, PendingDirState>()
+
+        /** Single daemon I/O thread for async preference persistence. */
+        private val IO_EXECUTOR: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "AppPrefs-io").apply { isDaemon = true }
+        }
+
+        init {
+            // Warm the daemon thread so the first async update never pays thread creation cost.
+            IO_EXECUTOR.execute {}
+        }
+
+        private fun pendingDirStateFor(dir: File): PendingDirState {
+            val key = try {
+                dir.canonicalPath
+            } catch (_: IOException) {
+                dir.absolutePath
+            } catch (_: SecurityException) {
+                dir.absolutePath
+            }
+            return PENDING_STATES.computeIfAbsent(key) { canonical ->
+                PendingDirState(File(canonical))
+            }
+        }
     }
 }

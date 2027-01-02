@@ -18,7 +18,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lgwacker.colabtunnel.model.QuotasSnapshot
 import dev.lgwacker.colabtunnel.model.QuotasUiState
 import dev.lgwacker.colabtunnel.model.TunnelState
@@ -52,11 +52,19 @@ import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateCheckResult
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+
+/**
+ * Escopo durável fora do ciclo de vida da Activity e das sheets: girar a tela ou fechar uma sheet
+ * no meio de um salvamento nunca cancela a persistência em disco nem a sincronização IPC.
+ */
+private val DurablePersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 class MainActivity : FragmentActivity() {
 
@@ -140,10 +148,10 @@ private fun ColabTunnelApp(
     onAuthenticate: DeviceControlAuthenticator,
     onSecureFlagChange: (Boolean) -> Unit,
 ) {
-    val status by serviceClient.statusFlow.collectAsState()
-    val isServiceRunning by serviceClient.isRunningFlow.collectAsState()
-    val quotasState by serviceClient.quotasFlow.collectAsState()
-    val deviceControlState by serviceClient.deviceControlFlow.collectAsState()
+    val status by serviceClient.statusFlow.collectAsStateWithLifecycle()
+    val isServiceRunning by serviceClient.isRunningFlow.collectAsStateWithLifecycle()
+    val quotasState by serviceClient.quotasFlow.collectAsStateWithLifecycle()
+    val deviceControlState by serviceClient.deviceControlFlow.collectAsStateWithLifecycle()
 
     var destination by remember { mutableStateOf(AppDestination.LOADING) }
     var onboardingError by remember { mutableStateOf<String?>(null) }
@@ -458,6 +466,7 @@ private fun ColabTunnelApp(
             onStartUpdate = { release -> startDownloadAndInstall(release) },
             onInstallReadyApk = { release, apkFile -> launchInstall(release, apkFile) },
             onRefreshUpdatePermission = { refreshInstallPermissionIfNeeded() },
+            persistenceScope = DurablePersistenceScope,
         )
     }
 }

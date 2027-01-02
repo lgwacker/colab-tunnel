@@ -1,6 +1,7 @@
 package dev.lgwacker.colabtunnel.devicecontrol
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -37,6 +38,7 @@ enum class AuditOutcome(val wireValue: String) {
 }
 
 /** Single append-only audit log record. */
+@Immutable
 data class AuditEntry(
     val timestampUnix: Long,
     val method: String,
@@ -52,9 +54,9 @@ data class AuditEntry(
  * `append` is non-blocking: entries are queued in memory and coalesced onto a single
  * shared daemon writer thread. Each flush drains the queue, then writes atomically
  * (`.tmp` + `fd.sync()` + rename) serialized across threads (in-process monitor) and
- * processes (advisory file lock on `<file>.lock`). [readAll] and [flush] synchronously
- * drain pending entries before reading; [flush] bounds waiting on an in-flight write.
- * No delete/clear/edit API is exposed by design.
+ * processes (advisory file lock on `<file>.lock`). [readAll] drains pending entries
+ * before reading lock-free from the atomically replaced file; [flush] bounds waiting on
+ * an in-flight write. No delete/clear/edit API is exposed by design.
  */
 class AuditLogStore(
     private val file: File,
@@ -114,12 +116,18 @@ class AuditLogStore(
         }
     }
 
+    fun flushAsync(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS) {
+        try {
+            WRITER_EXECUTOR.execute { flush(timeoutMs) }
+        } catch (_: RejectedExecutionException) {
+            // Executor is process-lifetime; rejection can only mean shutdown during teardown.
+        }
+    }
+
     fun readAll(): List<AuditEntry> {
         flushIfPending()
-        return withFileLock(file, createDir = false) {
-            val entries = readAllUnlocked(file)
-            if (entries.size > capacity) entries.takeLast(capacity) else entries
-        }
+        val entries = readAllUnlocked(file)
+        return if (entries.size > capacity) entries.takeLast(capacity) else entries
     }
 
     fun readRecent(limit: Int = capacity): List<AuditEntry> {
@@ -353,6 +361,7 @@ class AuditLogStore(
 }
 
 /** Cross-process runtime marker describing whether device control is currently armed. */
+@Immutable
 data class RuntimeArmedMarker(
     val armed: Boolean = false,
     val expiresElapsedMs: Long = 0L,
@@ -381,9 +390,7 @@ class DeviceControlRuntimeMarker(private val dir: File) {
         }
     }
 
-    fun read(): RuntimeArmedMarker = withLock(createDir = false) {
-        readUnlocked()
-    }
+    fun read(): RuntimeArmedMarker = readUnlocked()
 
     fun isCurrentlyArmed(nowElapsedMs: Long, currentBootCount: Int): Boolean {
         val marker = read()

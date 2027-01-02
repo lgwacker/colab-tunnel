@@ -3,6 +3,8 @@ package dev.lgwacker.colabtunnel
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ApplicationProvider
 import dev.lgwacker.colabtunnel.devicecontrol.ActiveWindowSnapshot
 import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
@@ -45,13 +47,17 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.Collections
+import java.util.concurrent.Callable
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class DeviceControlTest {
 
@@ -1824,6 +1830,132 @@ class DeviceControlTest {
         assertEquals(15, partial.ttlMinutes)
     }
 
+    @Test
+    fun `DeviceControlUiState roundtrips expiresElapsedMs`() {
+        val defaults = DeviceControlUiState()
+        assertEquals(0L, defaults.expiresElapsedMs)
+
+        val withExpiry = DeviceControlUiState(
+            armed = true,
+            remainingSeconds = 42,
+            accessibilityConnected = true,
+            tier2RequireConfirm = false,
+            disarmOnLock = false,
+            ttlMinutes = 30,
+            expiresElapsedMs = 123_456_789L,
+        )
+        val json = JSONObject(withExpiry.toJson())
+        assertEquals(123_456_789L, json.getLong("expires_elapsed_ms"))
+        assertEquals(withExpiry, DeviceControlUiState.fromJson(withExpiry.toJson()))
+
+        val legacy = DeviceControlUiState.fromJson("""{"armed":true,"remaining_seconds":5}""")
+        assertTrue(legacy.armed)
+        assertEquals(0L, legacy.expiresElapsedMs)
+
+        val negative = DeviceControlUiState.fromJson("""{"armed":true,"expires_elapsed_ms":-10}""")
+        assertEquals(0L, negative.expiresElapsedMs)
+    }
+
+    @Test
+    fun `permission controller sensitive grant and security screens are blocked for google and aosp packages`() {
+        val gate = DeviceControlGate { 0L }
+        assertEquals(
+            "com.google.android.permissioncontroller",
+            DeviceControlGate.GOOGLE_PERMISSION_CONTROLLER_PACKAGE,
+        )
+        assertEquals(
+            "com.android.permissioncontroller",
+            DeviceControlGate.AOSP_PERMISSION_CONTROLLER_PACKAGE,
+        )
+        val packages = listOf(
+            DeviceControlGate.GOOGLE_PERMISSION_CONTROLLER_PACKAGE,
+            DeviceControlGate.AOSP_PERMISSION_CONTROLLER_PACKAGE,
+            "COM.GOOGLE.ANDROID.PERMISSIONCONTROLLER",
+            " com.android.permissioncontroller ",
+        )
+        val cases = listOf(
+            Triple(
+                "Allow ColabTunnel to access location?",
+                listOf("While using the app", "Only this time", "Don't allow"),
+                listOf("com.android.permissioncontroller:id/permission_allow_foreground_only_button"),
+            ),
+            Triple(
+                "Permissão de segurança: permitir acesso?",
+                listOf("Permitir", "Negar", "Somente desta vez"),
+                listOf("com.google.android.permissioncontroller:id/permission_allow_button"),
+            ),
+            Triple(
+                "Install unknown apps",
+                listOf("Allow from this source"),
+                listOf("com.android.permissioncontroller:id/allow_button"),
+            ),
+            Triple(
+                "Security and privacy",
+                listOf("Camera access", "Microphone access", "Accessibility"),
+                emptyList(),
+            ),
+        )
+        for (packageName in packages) {
+            for ((title, texts, viewIds) in cases) {
+                val direct = gate.checkSensitiveSettingsScreen(
+                    packageName = packageName,
+                    windowTitle = title,
+                    nodeTexts = texts,
+                    viewIds = viewIds,
+                )
+                assertTrue(
+                    "Expected permission controller screen blocked: package=$packageName title=$title",
+                    direct.blocked,
+                )
+                assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, direct.code)
+                assertTrue(direct.reason.isNotBlank())
+
+                val evaluatedRead = gate.evaluateWindowAccess(
+                    packageName = packageName,
+                    windowTitle = title,
+                    nodeTexts = texts,
+                    viewIds = viewIds,
+                    customBlocked = emptyList(),
+                    hasPendingApproval = false,
+                    isAction = false,
+                )
+                assertTrue(
+                    "Expected permission controller read blocked: package=$packageName title=$title",
+                    evaluatedRead.blocked,
+                )
+                assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, evaluatedRead.code)
+
+                val evaluatedAction = gate.evaluateWindowAccess(
+                    packageName = packageName,
+                    windowTitle = title,
+                    nodeTexts = texts,
+                    viewIds = viewIds,
+                    customBlocked = emptyList(),
+                    hasPendingApproval = false,
+                    isAction = true,
+                )
+                assertTrue(
+                    "Expected permission controller action blocked: package=$packageName title=$title",
+                    evaluatedAction.blocked,
+                )
+                assertEquals(DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP, evaluatedAction.code)
+            }
+        }
+        for (packageName in listOf(
+            DeviceControlGate.GOOGLE_PERMISSION_CONTROLLER_PACKAGE,
+            DeviceControlGate.AOSP_PERMISSION_CONTROLLER_PACKAGE,
+            "COM.GOOGLE.ANDROID.PERMISSIONCONTROLLER",
+            "  com.android.permissioncontroller  ",
+        )) {
+            assertTrue(
+                "requiresContentInspection($packageName) must be true",
+                DeviceControlGate.requiresContentInspection(packageName),
+            )
+        }
+        assertFalse(DeviceControlGate.requiresContentInspection("com.whatsapp"))
+        assertFalse(DeviceControlGate.requiresContentInspection(null))
+    }
+
     private fun entry(index: Int): AuditEntry = AuditEntry(
         timestampUnix = index.toLong(),
         method = "GET",
@@ -1980,5 +2112,463 @@ class DeviceControlRouterClipboardTest {
         assertTrue("200 clipboard response must have ok=true: $json", json.optBoolean("ok", false))
         assertEquals("clipboard_read", json.optString("action"))
         assertEquals("copiado", json.optString("text"))
+    }
+}
+
+/**
+ * Robolectric coverage for device-control concurrency safety and Tier 2 target
+ * revalidation across interactive approval windows.
+ */
+@Suppress("DEPRECATION")
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class DeviceControlConcurrencyAndStaleTargetTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var context: Context
+    private lateinit var service: DeviceControlAccessibilityService
+    private lateinit var prefs: AppPrefs
+    private lateinit var auditLog: AuditLogStore
+    private lateinit var approvalHost: DeviceControlApprovalHost
+    private var approvalBehavior: (String) -> Unit = {}
+    private val promptCount = AtomicInteger(0)
+    private val promptRequestIds = CopyOnWriteArrayList<String>()
+    private val feedbackMessages = CopyOnWriteArrayList<String>()
+    private val typeActionCount = AtomicInteger(0)
+    private val clickActionCount = AtomicInteger(0)
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        DeviceControlBridge.cancelAllPendingApprovals()
+        DeviceControlBridge.gate.disarm()
+        service = Robolectric.setupService(DeviceControlAccessibilityService::class.java)
+        DeviceControlBridge.accessibilityService = service
+        val prefsDir = File(tempFolder.root, "prefs").apply {
+            assertTrue(mkdirs() || isDirectory)
+        }
+        prefs = AppPrefs(prefsDir)
+        auditLog = AuditLogStore(File(tempFolder.root, AuditLogStore.AUDIT_FILE_NAME))
+        promptCount.set(0)
+        promptRequestIds.clear()
+        feedbackMessages.clear()
+        typeActionCount.set(0)
+        clickActionCount.set(0)
+        approvalBehavior = { requestId ->
+            DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+        }
+        approvalHost = object : DeviceControlApprovalHost {
+            override fun showTier2Approval(requestId: String, summary: String) {
+                promptCount.incrementAndGet()
+                promptRequestIds.add(requestId)
+                approvalBehavior.invoke(requestId)
+            }
+
+            override fun cancelTier2Approval(requestId: String) = Unit
+
+            override fun showFeedbackNotification(
+                title: String,
+                message: String,
+                returnToPackage: String,
+                notificationId: Int,
+            ) {
+                feedbackMessages.add("$title|$message|$returnToPackage|$notificationId")
+            }
+        }
+        DeviceControlBridge.gate.arm(
+            ttlSeconds = 300,
+            requireConfirmTier2 = true,
+            disarmOnLock = true,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        try {
+            if (::auditLog.isInitialized) {
+                runCatching { auditLog.flush(5_000L) }
+            }
+        } finally {
+            if (::service.isInitialized) {
+                runCatching { service.clearNodeCache() }
+            }
+            DeviceControlBridge.gate.disarm()
+            DeviceControlBridge.cancelAllPendingApprovals()
+            DeviceControlBridge.accessibilityService = null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildRoot(
+        packageName: String,
+        includeTarget: Boolean = true,
+        includeButton: Boolean = true,
+        targetViewId: String = "$packageName:id/message",
+        targetBounds: Rect = Rect(10, 200, 300, 260),
+    ): AccessibilityNodeInfo {
+        val root = AccessibilityNodeInfo.obtain()
+        root.packageName = packageName
+        root.className = "android.widget.FrameLayout"
+        root.setBoundsInScreen(Rect(0, 0, 320, 470))
+        root.isVisibleToUser = true
+        root.isEnabled = true
+        val rootShadow = Shadows.shadowOf(root)
+        if (includeTarget) {
+            val edit = AccessibilityNodeInfo.obtain()
+            edit.packageName = packageName
+            edit.className = "android.widget.EditText"
+            edit.viewIdResourceName = targetViewId
+            edit.text = "Campo"
+            edit.isEditable = true
+            edit.isClickable = true
+            edit.isEnabled = true
+            edit.isVisibleToUser = true
+            edit.addAction(AccessibilityNodeInfo.ACTION_SET_TEXT)
+            edit.addAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            edit.setBoundsInScreen(Rect(targetBounds))
+            Shadows.shadowOf(edit).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_SET_TEXT) {
+                    typeActionCount.incrementAndGet()
+                    true
+                } else {
+                    action == AccessibilityNodeInfo.ACTION_FOCUS
+                }
+            }
+            rootShadow.addChild(edit)
+        }
+        if (includeButton) {
+            val button = AccessibilityNodeInfo.obtain()
+            button.packageName = packageName
+            button.className = "android.widget.Button"
+            button.viewIdResourceName = "$packageName:id/send"
+            button.text = "Enviar"
+            button.isClickable = true
+            button.isEnabled = true
+            button.isVisibleToUser = true
+            button.addAction(AccessibilityNodeInfo.ACTION_CLICK)
+            button.setBoundsInScreen(Rect(10, 100, 300, 160))
+            Shadows.shadowOf(button).setOnPerformActionListener { action, _ ->
+                if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                    clickActionCount.incrementAndGet()
+                    true
+                } else {
+                    false
+                }
+            }
+            rootShadow.addChild(button)
+        }
+        return root
+    }
+
+    private fun installRoot(root: AccessibilityNodeInfo) {
+        Shadows.shadowOf(service).setRootInActiveWindow(root)
+    }
+
+    private fun buildRouter(): DeviceControlRouter = DeviceControlRouter(
+        context = context,
+        approvalHost = approvalHost,
+        appPrefs = prefs,
+        auditLog = auditLog,
+    )
+
+    private fun responseJson(response: RouterHttpResponse): JSONObject {
+        assertNotNull("RouterHttpResponse body must not be null", response.body)
+        return JSONObject(String(response.body, Charsets.UTF_8))
+    }
+
+    @Test
+    fun `concurrent ui-tree click and type requests do not corrupt or race on nodeCache`() {
+        val packageName = "com.example.chat"
+        DeviceControlBridge.gate.arm(
+            ttlSeconds = 300,
+            requireConfirmTier2 = false,
+            disarmOnLock = true,
+        )
+        installRoot(buildRoot(packageName))
+        val router = buildRouter()
+        val threadCount = 6
+        val iterations = 6
+        val startGate = CountDownLatch(1)
+        val failures = CopyOnWriteArrayList<Throwable>()
+        val unexpectedResponses = CopyOnWriteArrayList<String>()
+        val pool = Executors.newFixedThreadPool(threadCount)
+        try {
+            val futures = (0 until threadCount).map { threadIndex ->
+                pool.submit(
+                    Runnable {
+                        try {
+                            startGate.await(10, TimeUnit.SECONDS)
+                            repeat(iterations) { iteration ->
+                                val requestKind = (threadIndex + iteration) % 4
+                                val response = when (requestKind) {
+                                    0, 3 -> router.handleRequest("GET", "/v1/ui-tree", null)
+                                    1 -> router.handleRequest(
+                                        "POST",
+                                        "/v1/click",
+                                        """{"view_id":":id/send"}""".toByteArray(Charsets.UTF_8),
+                                    )
+                                    else -> router.handleRequest(
+                                        "POST",
+                                        "/v1/type",
+                                        """{"text":"ola $threadIndex-$iteration","view_id":":id/message"}"""
+                                            .toByteArray(Charsets.UTF_8),
+                                    )
+                                }
+                                if (response.statusCode != 200) {
+                                    unexpectedResponses.add(
+                                        "thread=$threadIndex iter=$iteration kind=$requestKind " +
+                                            "status=${response.statusCode} " +
+                                            "body=${String(response.body, Charsets.UTF_8)}",
+                                    )
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            failures.add(t)
+                        }
+                    },
+                )
+            }
+            startGate.countDown()
+            futures.forEach { it.get(60, TimeUnit.SECONDS) }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertTrue("Concurrent requests threw: $failures", failures.isEmpty())
+        assertTrue(
+            "Concurrent requests returned non-200: $unexpectedResponses",
+            unexpectedResponses.isEmpty(),
+        )
+        assertEquals("No Tier 2 prompt should fire when confirmation is off", 0, promptCount.get())
+        assertTrue("Concurrent workload must execute click actions", clickActionCount.get() > 0)
+        assertTrue("Concurrent workload must execute type actions", typeActionCount.get() > 0)
+
+        val treeResponse = router.handleRequest("GET", "/v1/ui-tree", null)
+        assertEquals(200, treeResponse.statusCode)
+        val treeJson = responseJson(treeResponse)
+        val nodes = treeJson.getJSONArray("nodes")
+        assertTrue("Expected at least two pruned nodes, got $nodes", nodes.length() >= 2)
+        val generation = service.currentTreeGeneration()
+        assertTrue("Tree generation must advance after captures", generation > 0L)
+        for (index in 0 until nodes.length()) {
+            val nodeId = nodes.getJSONObject(index).getString("id")
+            val identity = service.cachedNodeIdentity(nodeId)
+            assertNotNull("Node $nodeId must be cached after capture", identity)
+            assertEquals(packageName, identity!!.packageName)
+            assertEquals(generation, identity.treeGeneration)
+            assertEquals(packageName, service.cachedNodePackage(nodeId))
+            assertNotNull(service.cachedNodeBounds(nodeId))
+        }
+    }
+
+    @Test
+    fun `tier2 semantic type fails closed when target disappears during approval in same package`() {
+        val packageName = "com.example.chat"
+        installRoot(buildRoot(packageName, includeTarget = true, includeButton = false))
+        val router = buildRouter()
+        approvalBehavior = { requestId ->
+            // Same package, but the authorized edit target disappeared during approval.
+            installRoot(buildRoot(packageName, includeTarget = false, includeButton = true))
+            DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+        }
+
+        val response = router.handleRequest(
+            "POST",
+            "/v1/type",
+            """{"text":"segredo","view_id":":id/message"}""".toByteArray(Charsets.UTF_8),
+        )
+
+        assertEquals(409, response.statusCode)
+        val json = responseJson(response)
+        assertFalse("Stale target must return ok=false: $json", json.optBoolean("ok", true))
+        assertEquals(DeviceControlRouter.CODE_STALE_TARGET, json.optString("code"))
+        assertEquals(
+            "O alvo mudou durante a aprovação; capture a tela novamente",
+            json.optString("error"),
+        )
+        assertEquals(1, promptCount.get())
+        assertEquals(1, promptRequestIds.size)
+        assertEquals("Stale target must never deliver ACTION_SET_TEXT", 0, typeActionCount.get())
+        assertNull("Stale target must clear node cache", service.cachedNodePackage("#1"))
+        assertTrue("Stale target must not emit done feedback", feedbackMessages.isEmpty())
+        val audit = auditLog.readRecent(5).firstOrNull {
+            it.method == "POST" && it.path == "/v1/type"
+        }
+        assertNotNull("Stale target must be audited", audit)
+        assertEquals(AuditOutcome.ERROR, audit!!.outcome)
+        assertEquals(packageName, audit.targetPackage)
+    }
+
+    @Test
+    fun `tier2 semantic type fails closed when target view id and bounds change during approval in same package`() {
+        val packageName = "com.example.chat"
+        installRoot(buildRoot(packageName, includeTarget = true, includeButton = false))
+        val router = buildRouter()
+        approvalBehavior = { requestId ->
+            // Same package and still matches the ":id/message" selector suffix, but its
+            // identity (view id + bounds) changed during the approval window.
+            installRoot(
+                buildRoot(
+                    packageName = packageName,
+                    includeTarget = true,
+                    includeButton = false,
+                    targetViewId = "com.other.pkg:id/message",
+                    targetBounds = Rect(20, 240, 280, 300),
+                ),
+            )
+            DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+        }
+
+        val response = router.handleRequest(
+            "POST",
+            "/v1/type",
+            """{"text":"segredo","view_id":":id/message"}""".toByteArray(Charsets.UTF_8),
+        )
+
+        assertEquals(409, response.statusCode)
+        val json = responseJson(response)
+        assertFalse("Changed target must return ok=false: $json", json.optBoolean("ok", true))
+        assertEquals(DeviceControlRouter.CODE_STALE_TARGET, json.optString("code"))
+        assertEquals(
+            "O alvo mudou durante a aprovação; capture a tela novamente",
+            json.optString("error"),
+        )
+        assertEquals(1, promptCount.get())
+        assertEquals("Changed target must never deliver ACTION_SET_TEXT", 0, typeActionCount.get())
+        assertNull("Stale target must clear node cache", service.cachedNodePackage("#1"))
+        val audit = auditLog.readRecent(5).firstOrNull {
+            it.method == "POST" && it.path == "/v1/type"
+        }
+        assertNotNull("Stale target must be audited", audit)
+        assertEquals(AuditOutcome.ERROR, audit!!.outcome)
+        assertEquals(packageName, audit.targetPackage)
+    }
+
+    @Test
+    fun `tier2 semantic type succeeds when target stays identical during approval`() {
+        val packageName = "com.example.chat"
+        installRoot(buildRoot(packageName, includeTarget = true, includeButton = false))
+        val router = buildRouter()
+        approvalBehavior = { requestId ->
+            // Screen stays untouched during approval; the same target must be re-verified.
+            DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+        }
+
+        val response = router.handleRequest(
+            "POST",
+            "/v1/type",
+            """{"text":"ola","view_id":":id/message"}""".toByteArray(Charsets.UTF_8),
+        )
+
+        assertEquals(200, response.statusCode)
+        val json = responseJson(response)
+        assertTrue("Identical target must succeed: $json", json.optBoolean("ok", false))
+        assertEquals("type", json.optString("action"))
+        assertEquals(3, json.optInt("typed_chars"))
+        val typedNodeId = json.optString("node_id")
+        assertTrue("Response must include typed node id: $json", typedNodeId.isNotBlank())
+        assertNotNull("Typed node must remain cached", service.cachedNodeIdentity(typedNodeId))
+        assertEquals(1, promptCount.get())
+        assertEquals("Identical target must deliver ACTION_SET_TEXT once", 1, typeActionCount.get())
+        val audit = auditLog.readRecent(5).firstOrNull {
+            it.method == "POST" && it.path == "/v1/type"
+        }
+        assertNotNull("Successful type must be audited", audit)
+        assertEquals(AuditOutcome.OK, audit!!.outcome)
+        assertEquals(packageName, audit.targetPackage)
+    }
+
+    @Test
+    fun `tier2 explicit node id type fails closed when target identity changes during approval`() {
+        val packageName = "com.example.chat"
+        installRoot(buildRoot(packageName, includeTarget = true, includeButton = false))
+        val router = buildRouter()
+
+        val treeResponse = router.handleRequest("GET", "/v1/ui-tree", null)
+        assertEquals(200, treeResponse.statusCode)
+        val nodeId = responseJson(treeResponse)
+            .getJSONArray("nodes")
+            .getJSONObject(0)
+            .getString("id")
+        assertNotNull(service.cachedNodeIdentity(nodeId))
+
+        approvalBehavior = { requestId ->
+            installRoot(
+                buildRoot(
+                    packageName = packageName,
+                    includeTarget = true,
+                    includeButton = false,
+                    targetViewId = "com.example.chat:id/renamed",
+                    targetBounds = Rect(30, 260, 270, 320),
+                ),
+            )
+            DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+        }
+
+        val response = router.handleRequest(
+            "POST",
+            "/v1/type",
+            """{"node_id":"$nodeId","text":"ola"}""".toByteArray(Charsets.UTF_8),
+        )
+
+        assertEquals(409, response.statusCode)
+        val json = responseJson(response)
+        assertFalse("Changed explicit target must fail closed: $json", json.optBoolean("ok", true))
+        assertEquals(DeviceControlRouter.CODE_STALE_TARGET, json.optString("code"))
+        assertEquals(
+            "O alvo mudou durante a aprovação; capture a tela novamente",
+            json.optString("error"),
+        )
+        assertEquals(1, promptCount.get())
+        assertEquals("Changed explicit target must never deliver ACTION_SET_TEXT", 0, typeActionCount.get())
+        assertNull("Stale target must clear node cache", service.cachedNodePackage(nodeId))
+    }
+
+    @Test
+    fun `status request does not deadlock while tier2 type awaits user approval`() {
+        val packageName = "com.example.chat"
+        installRoot(buildRoot(packageName, includeTarget = true, includeButton = false))
+        val router = buildRouter()
+        val promptShown = CountDownLatch(1)
+        val releaseApproval = CountDownLatch(1)
+        approvalBehavior = { requestId ->
+            promptShown.countDown()
+            Executors.newSingleThreadExecutor().apply {
+                execute {
+                    try {
+                        releaseApproval.await(10, TimeUnit.SECONDS)
+                        DeviceControlBridge.resolveApproval(requestId, approved = true, grantSession = false)
+                    } finally {
+                        shutdown()
+                    }
+                }
+            }
+        }
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val typeFuture = pool.submit(
+                Callable {
+                    router.handleRequest(
+                        "POST",
+                        "/v1/type",
+                        """{"text":"ola","view_id":":id/message"}""".toByteArray(Charsets.UTF_8),
+                    )
+                },
+            )
+            assertTrue("Tier 2 approval prompt must appear", promptShown.await(10, TimeUnit.SECONDS))
+            val statusResponse = router.handleRequest("GET", "/v1/status", null)
+            assertEquals(200, statusResponse.statusCode)
+            assertTrue(responseJson(statusResponse).optBoolean("pending_approval", false))
+
+            releaseApproval.countDown()
+            val typeResponse = typeFuture.get(10, TimeUnit.SECONDS)
+            assertEquals(200, typeResponse.statusCode)
+            assertEquals(1, typeActionCount.get())
+        } finally {
+            releaseApproval.countDown()
+            pool.shutdownNow()
+        }
     }
 }

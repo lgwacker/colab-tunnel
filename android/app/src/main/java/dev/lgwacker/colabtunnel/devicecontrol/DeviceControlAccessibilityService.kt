@@ -25,13 +25,14 @@ import dev.lgwacker.colabtunnel.security.AppPrefs
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.roundToInt
 
 /** Snapshot of the active window used by the gate to classify sensitive screens. */
@@ -59,6 +60,26 @@ data class CachedNodeRef(
     val longClickable: Boolean,
     val editable: Boolean,
     val capturedAtElapsedMs: Long,
+    val treeGeneration: Long = 0L,
+    val className: String = "",
+    val viewId: String = "",
+    val text: String = "",
+    val contentDesc: String = "",
+)
+
+/**
+ * Immutable copy of a cached node's identity captured in a specific UI-tree
+ * generation. Used to revalidate Tier 2 targets after interactive approval.
+ */
+data class CachedNodeIdentity(
+    val treeGeneration: Long,
+    val nodeId: String,
+    val packageName: String,
+    val className: String,
+    val viewId: String,
+    val bounds: Rect,
+    val text: String,
+    val contentDesc: String,
 )
 
 /** Single-pass active window + visible window summaries used by `GET /v1/status`. */
@@ -82,7 +103,10 @@ data class WindowInspectionSnapshot(
  */
 class DeviceControlAccessibilityService : AccessibilityService() {
 
-    private val nodeCache = ConcurrentHashMap<String, CachedNodeRef>()
+    private val nodeCacheLock = ReentrantReadWriteLock()
+    private var nodeCache: Map<String, CachedNodeRef> = HashMap()
+    private val treeGeneration = AtomicLong(0L)
+    private val captureLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val screenshotExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "dc-screenshot").apply { isDaemon = true }
@@ -314,18 +338,69 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Monotonic generation of the current `#N` node cache; bumped on swap or clear. */
+    fun currentTreeGeneration(): Long = treeGeneration.get()
+
     /** Drops every `#N` node reference; called on disarm, new snapshot and disconnect. */
     fun clearNodeCache() {
-        val refs = nodeCache.values.toList()
-        nodeCache.clear()
+        nodeCacheLock.writeLock().lock()
+        try {
+            treeGeneration.incrementAndGet()
+            val evicted = nodeCache.values.toList()
+            nodeCache = emptyMap()
+            recycleEvictedCachedNodes(evicted)
+        } finally {
+            nodeCacheLock.writeLock().unlock()
+        }
+    }
+
+    fun cachedNodePackage(nodeId: String): String? {
+        nodeCacheLock.readLock().lock()
+        try {
+            return nodeCache[nodeId]?.packageName
+        } finally {
+            nodeCacheLock.readLock().unlock()
+        }
+    }
+
+    fun cachedNodeBounds(nodeId: String): Rect? {
+        nodeCacheLock.readLock().lock()
+        try {
+            return nodeCache[nodeId]?.bounds?.let { Rect(it) }
+        } finally {
+            nodeCacheLock.readLock().unlock()
+        }
+    }
+
+    fun cachedNodeIdentity(nodeId: String): CachedNodeIdentity? {
+        nodeCacheLock.readLock().lock()
+        try {
+            val ref = nodeCache[nodeId] ?: return null
+            return CachedNodeIdentity(
+                treeGeneration = ref.treeGeneration,
+                nodeId = ref.id,
+                packageName = ref.packageName,
+                className = ref.className,
+                viewId = ref.viewId,
+                bounds = Rect(ref.bounds),
+                text = ref.text,
+                contentDesc = ref.contentDesc,
+            )
+        } finally {
+            nodeCacheLock.readLock().unlock()
+        }
+    }
+
+    /**
+     * Recycles evicted cached nodes only while the write lock is held (no reader can
+     * still be using them). On API 33+ `AccessibilityNodeInfo.recycle()` is a no-op.
+     */
+    private fun recycleEvictedCachedNodes(refs: Collection<CachedNodeRef>) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
         for (ref in refs) {
             recycleQuietly(ref.node)
         }
     }
-
-    fun cachedNodePackage(nodeId: String): String? = nodeCache[nodeId]?.packageName
-
-    fun cachedNodeBounds(nodeId: String): Rect? = nodeCache[nodeId]?.bounds?.let { Rect(it) }
 
     // ---------------------------------------------------------------------
     // Read endpoints
@@ -572,6 +647,13 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     fun capturePrunedUiTree(
         windowPackage: String? = null,
         customBlocked: Collection<String> = emptyList(),
+    ): PrunedUiTree? = synchronized(captureLock) {
+        capturePrunedUiTreeLocked(windowPackage, customBlocked)
+    }
+
+    private fun capturePrunedUiTreeLocked(
+        windowPackage: String?,
+        customBlocked: Collection<String>,
     ): PrunedUiTree? {
         val active = resolveTargetWindow(windowPackage, customBlocked)
         val root = active.root ?: return null
@@ -585,7 +667,6 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             return null
         }
 
-        clearNodeCache()
         val nodeInfoByKey = HashMap<String, AccessibilityNodeInfo>()
         val scratchBounds = Rect()
         var visited = 0
@@ -694,6 +775,8 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
         val retainedKeys = HashSet<String>()
         val nowElapsed = SystemClock.elapsedRealtime()
+        val predictedGeneration = treeGeneration.get() + 1L
+        val newCache = HashMap<String, CachedNodeRef>()
         for (pruned in tree.nodes) {
             val info = nodeInfoByKey[pruned.nodeKey] ?: continue
             if (!retainedKeys.add(pruned.nodeKey)) continue
@@ -703,7 +786,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             } else {
                 Rect()
             }
-            nodeCache[pruned.id] = CachedNodeRef(
+            newCache[pruned.id] = CachedNodeRef(
                 id = pruned.id,
                 node = info,
                 packageName = packageName,
@@ -712,12 +795,36 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                 longClickable = safeFlag { info.isLongClickable },
                 editable = pruned.editable,
                 capturedAtElapsedMs = nowElapsed,
+                treeGeneration = predictedGeneration,
+                className = pruned.className,
+                viewId = pruned.viewId,
+                text = pruned.text,
+                contentDesc = pruned.contentDesc,
             )
         }
         for ((key, info) in nodeInfoByKey) {
             if (!retainedKeys.contains(key)) {
                 recycleQuietly(info)
             }
+        }
+
+        nodeCacheLock.writeLock().lock()
+        try {
+            val generation = treeGeneration.incrementAndGet()
+            val published = if (generation == predictedGeneration) {
+                newCache
+            } else {
+                HashMap<String, CachedNodeRef>(newCache.size).also { stamped ->
+                    for ((key, ref) in newCache) {
+                        stamped[key] = ref.copy(treeGeneration = generation)
+                    }
+                }
+            }
+            val evicted = nodeCache.values.toList()
+            nodeCache = published
+            recycleEvictedCachedNodes(evicted)
+        } finally {
+            nodeCacheLock.writeLock().unlock()
         }
         return tree
     }
@@ -849,70 +956,89 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         y: Float?,
         longClick: Boolean = false,
         allowCoordinateFallback: Boolean = true,
+        expectedGeneration: Long? = null,
     ): Boolean {
         if (nodeId != null) {
-            val ref = nodeCache[nodeId] ?: return false
-            return clickCachedNode(ref, longClick, allowCoordinateFallback)
+            var fallbackBounds: Rect? = null
+            var actionSucceeded = false
+            nodeCacheLock.readLock().lock()
+            try {
+                val ref = nodeCache[nodeId] ?: return false
+                if (expectedGeneration != null && ref.treeGeneration != expectedGeneration) {
+                    return false
+                }
+                if (ref.editable) {
+                    suppressSoftKeyboard()
+                }
+                try {
+                    actionSucceeded = performClickOnCachedNode(ref, longClick)
+                    if (!actionSucceeded &&
+                        allowCoordinateFallback &&
+                        ref.bounds.width() > 0 &&
+                        ref.bounds.height() > 0
+                    ) {
+                        fallbackBounds = Rect(ref.bounds)
+                    }
+                } finally {
+                    if (ref.editable) {
+                        mainHandler.postDelayed(restoreImeRunnable, IME_RESTORE_AFTER_EDITABLE_CLICK_MS)
+                    }
+                }
+            } finally {
+                nodeCacheLock.readLock().unlock()
+            }
+            if (actionSucceeded) return true
+            val bounds = fallbackBounds ?: return false
+            return dispatchTap(bounds.exactCenterX(), bounds.exactCenterY(), longClick)
         }
         if (x == null || y == null) return false
         if (!allowCoordinateFallback) return false
         return dispatchTap(x, y, longClick)
     }
 
-    private fun clickCachedNode(
+    /**
+     * Walks from the cached node up to [MAX_CLICK_ANCESTOR_DEPTH] ancestors performing
+     * the click action. Must be called while holding `nodeCacheLock`'s read lock so the
+     * cached node cannot be recycled mid-action.
+     */
+    private fun performClickOnCachedNode(
         ref: CachedNodeRef,
         longClick: Boolean,
-        allowCoordinateFallback: Boolean,
     ): Boolean {
-        if (ref.editable) {
-            suppressSoftKeyboard()
+        val primary = if (longClick) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
         }
+        var current: AccessibilityNodeInfo? = ref.node
+        var depth = 0
         try {
-            val primary = if (longClick) {
-                AccessibilityNodeInfo.ACTION_LONG_CLICK
-            } else {
-                AccessibilityNodeInfo.ACTION_CLICK
-            }
-            var current: AccessibilityNodeInfo? = ref.node
-            var depth = 0
-            try {
-                while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
-                    val node = current
-                    val acted = try {
-                        node.isEnabled && node.performAction(primary)
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    if (acted) return true
-                    val parent = try {
-                        node.parent
-                    } catch (_: Throwable) {
-                        null
-                    }
-                    if (node !== ref.node) {
-                        recycleQuietly(node)
-                    }
-                    current = parent
-                    depth++
+            while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
+                val node = current
+                val acted = try {
+                    node.isEnabled && node.performAction(primary)
+                } catch (_: Throwable) {
+                    false
                 }
-            } finally {
-                val leftover = current
-                if (leftover != null && leftover !== ref.node) {
-                    recycleQuietly(leftover)
+                if (acted) return true
+                val parent = try {
+                    node.parent
+                } catch (_: Throwable) {
+                    null
                 }
+                if (node !== ref.node) {
+                    recycleQuietly(node)
+                }
+                current = parent
+                depth++
             }
-            if (allowCoordinateFallback &&
-                ref.bounds.width() > 0 &&
-                ref.bounds.height() > 0
-            ) {
-                return dispatchTap(ref.bounds.exactCenterX(), ref.bounds.exactCenterY(), longClick)
-            }
-            return false
         } finally {
-            if (ref.editable) {
-                mainHandler.postDelayed(restoreImeRunnable, IME_RESTORE_AFTER_EDITABLE_CLICK_MS)
+            val leftover = current
+            if (leftover != null && leftover !== ref.node) {
+                recycleQuietly(leftover)
             }
         }
+        return false
     }
 
     /**
@@ -936,37 +1062,42 @@ class DeviceControlAccessibilityService : AccessibilityService() {
             else -> return false
         }
         if (nodeId != null) {
-            val ref = nodeCache[nodeId] ?: return false
-            var current: AccessibilityNodeInfo? = ref.node
-            var depth = 0
+            nodeCacheLock.readLock().lock()
             try {
-                while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
-                    val node = current
-                    if (supportsAccessibilityScroll(node, scrollAction)) {
-                        val performed = try {
-                            node.performAction(scrollAction)
-                        } catch (_: Throwable) {
-                            false
+                val ref = nodeCache[nodeId] ?: return false
+                var current: AccessibilityNodeInfo? = ref.node
+                var depth = 0
+                try {
+                    while (current != null && depth < MAX_CLICK_ANCESTOR_DEPTH) {
+                        val node = current
+                        if (supportsAccessibilityScroll(node, scrollAction)) {
+                            val performed = try {
+                                node.performAction(scrollAction)
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            if (performed) return true
                         }
-                        if (performed) return true
+                        val parent = try {
+                            node.parent
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (node !== ref.node) {
+                            recycleQuietly(node)
+                        }
+                        current = parent
+                        depth++
                     }
-                    val parent = try {
-                        node.parent
-                    } catch (_: Throwable) {
-                        null
+                    return false
+                } finally {
+                    val leftover = current
+                    if (leftover != null && leftover !== ref.node) {
+                        recycleQuietly(leftover)
                     }
-                    if (node !== ref.node) {
-                        recycleQuietly(node)
-                    }
-                    current = parent
-                    depth++
                 }
-                return false
             } finally {
-                val leftover = current
-                if (leftover != null && leftover !== ref.node) {
-                    recycleQuietly(leftover)
-                }
+                nodeCacheLock.readLock().unlock()
             }
         }
         val active = resolveTargetWindow(windowPackage, customBlocked)
@@ -1058,16 +1189,44 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         text: String,
         clear: Boolean = false,
         windowPackage: String? = null,
+        expectedGeneration: Long? = null,
     ): Boolean {
-        var cachedNode: AccessibilityNodeInfo? = null
-        val target: AccessibilityNodeInfo? = if (nodeId != null) {
-            val ref = nodeCache[nodeId] ?: return false
-            cachedNode = ref.node
-            findEditableNode(ref.node, recycleStartIfSkipped = false)
-        } else {
-            findFocusedEditableNode(windowPackage)
+        if (nodeId != null) {
+            nodeCacheLock.readLock().lock()
+            try {
+                val ref = nodeCache[nodeId] ?: return false
+                if (expectedGeneration != null && ref.treeGeneration != expectedGeneration) {
+                    return false
+                }
+                val target = findEditableNode(ref.node, recycleStartIfSkipped = false) ?: return false
+                return applyTypeText(
+                    target = target,
+                    cachedNode = ref.node,
+                    text = text,
+                    clear = clear,
+                )
+            } finally {
+                nodeCacheLock.readLock().unlock()
+            }
         }
-        if (target == null) return false
+        if (expectedGeneration != null && treeGeneration.get() != expectedGeneration) {
+            return false
+        }
+        val target = findFocusedEditableNode(windowPackage) ?: return false
+        return applyTypeText(
+            target = target,
+            cachedNode = null,
+            text = text,
+            clear = clear,
+        )
+    }
+
+    private fun applyTypeText(
+        target: AccessibilityNodeInfo,
+        cachedNode: AccessibilityNodeInfo?,
+        text: String,
+        clear: Boolean,
+    ): Boolean {
         val ownsTarget = target !== cachedNode
         suppressSoftKeyboard()
         try {
@@ -1935,7 +2094,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     }
 
     private fun recycleQuietly(node: AccessibilityNodeInfo?) {
-        if (node == null) return
+        if (node == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
         try {
             @Suppress("DEPRECATION")
             node.recycle()

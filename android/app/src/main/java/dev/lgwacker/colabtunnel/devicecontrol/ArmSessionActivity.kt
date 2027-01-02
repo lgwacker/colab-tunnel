@@ -72,7 +72,7 @@ class ArmSessionActivity : FragmentActivity() {
         // O Android entrega onStart/onResume iniciais antes de onPause quando onCreate abre
         // as configurações de acessibilidade; só processa o retorno após um onPause real.
         if (!waitingForAccessibility || !hasPausedForSettings || biometricLaunched) return
-        runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
+        runCatching { AppPrefs(applicationContext).clearPendingArmReturnAsync() }
         waitingForAccessibility = false
         hasPausedForSettings = false
         val deadlineElapsedMs = waitingDeadlineElapsedMs
@@ -87,7 +87,7 @@ class ArmSessionActivity : FragmentActivity() {
 
     override fun onDestroy() {
         if (!isChangingConfigurations && (isFinishing || !waitingForAccessibility)) {
-            runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
+            runCatching { AppPrefs(applicationContext).clearPendingArmReturnAsync() }
         }
         super.onDestroy()
     }
@@ -112,7 +112,7 @@ class ArmSessionActivity : FragmentActivity() {
         val deadline = elapsedRealtimeProvider() + PENDING_ARM_EXPIRY_MS
         waitingDeadlineElapsedMs = deadline
         runCatching {
-            AppPrefs(applicationContext).setPendingArmReturn(
+            AppPrefs(applicationContext).setPendingArmReturnAsync(
                 AppPrefs.PENDING_ARM_TARGET_TILE,
                 deadline,
             )
@@ -127,7 +127,7 @@ class ArmSessionActivity : FragmentActivity() {
         waitingForAccessibility = false
         hasPausedForSettings = false
         waitingDeadlineElapsedMs = 0L
-        runCatching { AppPrefs(applicationContext).clearPendingArmReturn() }
+        runCatching { AppPrefs(applicationContext).clearPendingArmReturnAsync() }
         Toast.makeText(
             applicationContext,
             "Não foi possível abrir as configurações de acessibilidade.",

@@ -56,6 +56,7 @@ class TunnelServiceClient(context: Context) {
 
     private var bindDesired: Boolean = false
     private var retryRunnable: Runnable? = null
+    private var retryAttempt: Int = 0
 
     private val clientMessenger: Messenger by lazy { Messenger(IncomingHandler()) }
 
@@ -83,6 +84,7 @@ class TunnelServiceClient(context: Context) {
                             it.copy(
                                 armed = false,
                                 remainingSeconds = 0,
+                                expiresElapsedMs = 0L,
                                 accessibilityConnected = false,
                             )
                         }
@@ -101,6 +103,7 @@ class TunnelServiceClient(context: Context) {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             synchronized(bindGuard) {
+                retryAttempt = 0
                 if (!bindDesired) {
                     releaseBindingLocked()
                     return
@@ -129,6 +132,7 @@ class TunnelServiceClient(context: Context) {
                 serviceMessenger = null
                 _isRunningFlow.value = false
                 releaseBindingLocked()
+                retryAttempt = 0
                 if (bindDesired) {
                     bindInternalLocked()
                     scheduleRetryLocked()
@@ -148,6 +152,7 @@ class TunnelServiceClient(context: Context) {
     fun bind() {
         synchronized(bindGuard) {
             bindDesired = true
+            retryAttempt = 0
             if (serviceMessenger != null || bound) return
             cancelRetryLocked()
             bindInternalLocked()
@@ -157,23 +162,29 @@ class TunnelServiceClient(context: Context) {
     fun unbind() {
         synchronized(bindGuard) {
             bindDesired = false
+            retryAttempt = 0
             cancelRetryLocked()
             releaseBindingLocked()
         }
         _isRunningFlow.value = false
         _deviceControlFlow.update {
-            it.copy(armed = false, remainingSeconds = 0, accessibilityConnected = false)
+            it.copy(
+                armed = false,
+                remainingSeconds = 0,
+                expiresElapsedMs = 0L,
+                accessibilityConnected = false,
+            )
         }
     }
 
     fun startStandby() {
-        appPrefs.setExplicitlyStopped(false)
+        appPrefs.setExplicitlyStoppedAsync(false)
         TunnelForegroundService.startStandby(appContext)
         rebindIfStarted()
     }
 
     fun wake() {
-        appPrefs.setExplicitlyStopped(false)
+        appPrefs.setExplicitlyStoppedAsync(false)
         TunnelForegroundService.wake(appContext)
         rebindIfStarted()
     }
@@ -183,19 +194,19 @@ class TunnelServiceClient(context: Context) {
     }
 
     fun reconnect() {
-        appPrefs.setExplicitlyStopped(false)
+        appPrefs.setExplicitlyStoppedAsync(false)
         TunnelForegroundService.reconnect(appContext)
         rebindIfStarted()
     }
 
     fun startOrReload() {
-        appPrefs.setExplicitlyStopped(false)
+        appPrefs.setExplicitlyStoppedAsync(false)
         TunnelForegroundService.startOrReload(appContext)
         rebindIfStarted()
     }
 
     fun stop() {
-        appPrefs.setExplicitlyStopped(true)
+        appPrefs.setExplicitlyStoppedAsync(true)
         synchronized(bindGuard) {
             bindDesired = false
             cancelRetryLocked()
@@ -237,7 +248,7 @@ class TunnelServiceClient(context: Context) {
     }
 
     fun armDeviceControl(ttlMinutes: Int? = null) {
-        appPrefs.setExplicitlyStopped(false)
+        appPrefs.setExplicitlyStoppedAsync(false)
         val messenger = serviceMessenger
         val sentViaIpc = if (messenger != null && _isRunningFlow.value) {
             try {
@@ -365,6 +376,7 @@ class TunnelServiceClient(context: Context) {
     private fun rebindIfStarted() {
         synchronized(bindGuard) {
             bindDesired = true
+            retryAttempt = 0
             if (serviceMessenger != null) return
             cancelRetryLocked()
             if (bound) releaseBindingLocked()
@@ -434,6 +446,9 @@ class TunnelServiceClient(context: Context) {
 
     private fun scheduleRetryLocked() {
         cancelRetryLocked()
+        if (retryAttempt >= REBIND_BACKOFF_DELAYS_MS.size) return
+        val delayMs = REBIND_BACKOFF_DELAYS_MS[retryAttempt]
+        retryAttempt += 1
         val retry = object : Runnable {
             override fun run() {
                 synchronized(bindGuard) {
@@ -442,15 +457,18 @@ class TunnelServiceClient(context: Context) {
                     if (!bindDesired || serviceMessenger != null) return
                     if (bound) releaseBindingLocked()
                     bindInternalLocked()
+                    if (bindDesired && serviceMessenger == null) {
+                        scheduleRetryLocked()
+                    }
                 }
             }
         }
         retryRunnable = retry
-        mainHandler.postDelayed(retry, REBIND_RETRY_DELAY_MS)
+        mainHandler.postDelayed(retry, delayMs)
     }
 
     companion object {
         private const val TAG = "TunnelServiceClient"
-        private const val REBIND_RETRY_DELAY_MS = 250L
+        private val REBIND_BACKOFF_DELAYS_MS = longArrayOf(250L, 500L, 1_000L, 2_000L, 2_000L)
     }
 }
