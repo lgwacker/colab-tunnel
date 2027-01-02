@@ -876,7 +876,12 @@ func TestT3BulkAssetBurstConcurrencyCap(t *testing.T) {
 				return
 			}
 			cur := inFlight.Add(1)
-			defer inFlight.Add(-1)
+			decremented := false
+			defer func() {
+				if !decremented {
+					inFlight.Add(-1)
+				}
+			}()
 			for {
 				old := maxInFlight.Load()
 				if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
@@ -896,7 +901,17 @@ func TestT3BulkAssetBurstConcurrencyCap(t *testing.T) {
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Header().Set("ETag", etags[r.URL.Path])
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-			_, _ = w.Write(body)
+			// Keep inFlight elevated until all but the final byte are flushed;
+			// once the final byte enters the socket, the proxy may legitimately
+			// finish the response, release the bulk gate, and dispatch the next
+			// request before w.Write returns on a loaded runner.
+			_, _ = w.Write(body[:len(body)-1])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			decremented = true
+			inFlight.Add(-1)
+			_, _ = w.Write(body[len(body)-1:])
 		}))
 		t.Cleanup(backend.Close)
 
