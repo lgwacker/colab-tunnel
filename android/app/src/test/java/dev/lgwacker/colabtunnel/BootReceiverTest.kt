@@ -1,5 +1,6 @@
 package dev.lgwacker.colabtunnel
 
+import android.content.Intent
 import dev.lgwacker.colabtunnel.service.BootReceiver
 import dev.lgwacker.colabtunnel.updater.AppUpdater
 import org.junit.Assert.assertEquals
@@ -67,5 +68,17 @@ class BootReceiverTest {
         assertFalse("Expected updates dir to remain absent", updatesDir.exists())
         assertTrue("Expected unrelated sibling file to remain", siblingFile.exists())
         assertEquals("keep", siblingFile.readText())
+    }
+
+    @Test
+    fun `isHandledAction accepts only boot completed and package replaced`() {
+        assertTrue(BootReceiver.isHandledAction(Intent.ACTION_BOOT_COMPLETED))
+        assertTrue(BootReceiver.isHandledAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+
+        assertFalse(BootReceiver.isHandledAction("android.intent.action.QUICKBOOT_POWERON"))
+        assertFalse(BootReceiver.isHandledAction("com.htc.intent.action.QUICKBOOT_POWERON"))
+        assertFalse(BootReceiver.isHandledAction(null))
+        assertFalse(BootReceiver.isHandledAction(""))
+        assertFalse(BootReceiver.isHandledAction("android.intent.action.ACTION_POWER_CONNECTED"))
     }
 }

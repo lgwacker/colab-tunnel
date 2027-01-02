@@ -244,7 +244,7 @@ func isBulkAssetRequest(req *http.Request) bool {
 
 func headerContainsToken(h http.Header, key, token string) bool {
 	for _, value := range h.Values(key) {
-		for _, part := range strings.Split(value, ",") {
+		for part := range strings.SplitSeq(value, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), token) {
 				return true
 			}
@@ -263,7 +263,7 @@ func hasExpectContinue(h http.Header) bool {
 
 func t3HasChunkedTransferEncoding(te []string) bool {
 	for _, value := range te {
-		for _, part := range strings.Split(value, ",") {
+		for part := range strings.SplitSeq(value, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), "chunked") {
 				return true
 			}
@@ -446,8 +446,8 @@ func t3IsNetTimeout(err error) bool {
 	if err == nil {
 		return false
 	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout()
 }
 
 // handleT3Conn proxies a local connection on the t3 forward. Plain HTTP/1.1

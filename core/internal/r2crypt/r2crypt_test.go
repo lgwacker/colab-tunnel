@@ -406,6 +406,30 @@ func TestDataEncryptionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDecryptDataMultiBlockBufferReuse(t *testing.T) {
+	c, err := NewCipher("multi-block-reuse-secret", "", false, "standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := make([]byte, 3*blockDataSize+12345)
+	for i := range plain {
+		plain[i] = byte((i*31 + i/251 + 7) % 256)
+	}
+	enc, err := c.EncryptData(plain)
+	if err != nil {
+		t.Fatalf("EncryptData: %v", err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		dec, err := c.DecryptData(enc)
+		if err != nil {
+			t.Fatalf("DecryptData attempt %d: %v", attempt, err)
+		}
+		if !bytes.Equal(dec, plain) {
+			t.Fatalf("DecryptData attempt %d plaintext mismatch (len got=%d want=%d)", attempt, len(dec), len(plain))
+		}
+	}
+}
+
 func TestIncrementNonce(t *testing.T) {
 	n := [fileNonceSize]byte{0xff, 0xff, 0xfe, 0x01}
 	incrementNonce(&n)
@@ -638,6 +662,33 @@ func TestNewClientEndpointNormalization(t *testing.T) {
 	}
 }
 
+func TestNewClientHTTPEndpointPolicy(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://example.com",
+		"http://example.com:9000",
+		"http://10.0.0.1:9000",
+		"http://192.168.1.10",
+		"http://[2001:db8::1]:9000",
+	} {
+		if _, err := NewClient(Config{Endpoint: endpoint, Bucket: "b", CryptPassword: "pw"}, nil); err == nil {
+			t.Errorf("NewClient accepted non-loopback http endpoint %q", endpoint)
+		}
+	}
+	for _, endpoint := range []string{
+		"http://127.0.0.1:9000",
+		"http://localhost:9000",
+		"http://LOCALHOST:9000",
+		"http://[::1]:9000",
+		"https://example.com",
+		"https://10.0.0.1:9000",
+		"example.com",
+	} {
+		if _, err := NewClient(Config{Endpoint: endpoint, Bucket: "b", CryptPassword: "pw"}, nil); err != nil {
+			t.Errorf("NewClient rejected valid endpoint %q: %v", endpoint, err)
+		}
+	}
+}
+
 func hmacSHA256Test(key []byte, data string) []byte {
 	m := hmac.New(sha256.New, key)
 	_, _ = m.Write([]byte(data))
@@ -864,6 +915,41 @@ func TestGetFileEndToEndAndErrors(t *testing.T) {
 	cancel()
 	if _, err := cl.GetFile(ctx, "sessions.json"); err == nil {
 		t.Fatal("GetFile with canceled context succeeded, want error")
+	}
+}
+
+func TestGetFileRejectsOversizedResponse(t *testing.T) {
+	cfg := Config{
+		Bucket:             "colab-control",
+		Prefix:             "colab-control",
+		AccessKeyID:        "test-access",
+		SecretAccessKey:    "test-secret",
+		CryptPassword:      "r2-password",
+		FilenameEncryption: "off",
+	}
+	cipher, err := NewCipher(cfg.CryptPassword, cfg.CryptPassword2, false, cfg.FilenameEncryption)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := bytes.Repeat([]byte("A"), maxGetFileBytes+1)
+	routes := map[string]testRoute{
+		expectedObjectPath(t, cipher, cfg, "giant.bin"): {body: oversized},
+	}
+	srv := startTestR2Server(t, cfg.AccessKeyID, cfg.SecretAccessKey, routes)
+	cfg.Endpoint = srv.URL
+	cl, err := NewClient(cfg, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := cl.GetFile(context.Background(), "giant.bin")
+	if err == nil {
+		t.Fatalf("GetFile accepted %d-byte response (> %d limit)", len(oversized), maxGetFileBytes)
+	}
+	if got != nil {
+		t.Fatalf("GetFile oversized response returned data of len %d", len(got))
+	}
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("GetFile oversized response error = %q, want explicit size limit error", err)
 	}
 }
 

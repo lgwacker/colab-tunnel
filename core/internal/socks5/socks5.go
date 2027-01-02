@@ -36,7 +36,11 @@ const (
 	repCommandNotSupported = 0x07
 	repAddrNotSupported    = 0x08
 
-	defaultConnectTimeout = 15 * time.Second
+	defaultConnectTimeout     = 15 * time.Second
+	defaultMaxConcurrentConns = 128
+
+	progressFlushBytes    = 256 * 1024
+	progressFlushInterval = 250 * time.Millisecond
 )
 
 // DialFunc establishes an outbound connection to addr on the given network.
@@ -57,11 +61,18 @@ type Options struct {
 	// bytes sent from client to upstream (tx) and from upstream to client (rx).
 	OnBytes func(tx, rx int64)
 	// OnProgress, when set, is called incrementally as chunks are relayed, with
-	// the bytes just copied in the client->upstream (tx) or upstream->client
-	// (rx) direction (the other value is zero). Calls are serialized.
+	// the bytes copied in the client->upstream (tx) or upstream->client (rx)
+	// direction (the other value is zero). The first chunk is reported
+	// immediately, subsequent chunks are batched until ~256 KiB or ~250ms, and
+	// any remainder is flushed when the stream direction finishes. Calls are
+	// serialized.
 	OnProgress func(tx, rx int64)
-	// ConnectTimeout bounds name resolution and dialing. Defaults to 15s.
+	// ConnectTimeout bounds the SOCKS5 handshake, name resolution and dialing.
+	// Defaults to 15s.
 	ConnectTimeout time.Duration
+	// MaxConcurrentConns caps concurrently served connections. Values <= 0
+	// select defaultMaxConcurrentConns.
+	MaxConcurrentConns int
 }
 
 // Server is a SOCKS5 CONNECT proxy server with private-network blocking.
@@ -72,6 +83,7 @@ type Server struct {
 	onBytes        func(tx, rx int64)
 	onProgress     func(tx, rx int64)
 	connectTimeout time.Duration
+	sem            chan struct{}
 	onBytesMu      sync.Mutex
 }
 
@@ -81,15 +93,20 @@ func NewServer(opts Options) *Server {
 	if timeout <= 0 {
 		timeout = defaultConnectTimeout
 	}
+	maxConns := opts.MaxConcurrentConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxConcurrentConns
+	}
 	s := &Server{
 		dial:           opts.Dial,
 		lookupIP:       opts.LookupIP,
 		onBytes:        opts.OnBytes,
 		onProgress:     opts.OnProgress,
 		connectTimeout: timeout,
+		sem:            make(chan struct{}, maxConns),
 	}
 	if s.dial == nil {
-		d := &net.Dialer{Timeout: timeout}
+		d := &net.Dialer{Timeout: timeout, KeepAlive: 60 * time.Second}
 		s.dial = d.DialContext
 	}
 	if s.lookupIP == nil {
@@ -108,6 +125,10 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
 	netip.MustParsePrefix("224.0.0.0/4"),    // multicast
 	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / limited broadcast
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use
+	netip.MustParsePrefix("2001::/32"),      // Teredo
+	netip.MustParsePrefix("2002::/16"),      // 6to4
 	netip.MustParsePrefix("::/128"),         // IPv6 unspecified
 	netip.MustParsePrefix("::1/128"),        // IPv6 loopback
 	netip.MustParsePrefix("fc00::/7"),       // IPv6 ULA
@@ -162,6 +183,13 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		return err
 	}
 	defer conn.Close()
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		return errors.New("socks5: max concurrent connections reached")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(s.connectTimeout))
 	stopHandshakeCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
 	})
@@ -322,6 +350,8 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 	})
 	defer stopRelayCancel()
 
+	_ = conn.SetReadDeadline(time.Time{})
+
 	var onProgress func(tx, rx int64)
 	if s.onProgress != nil {
 		onProgress = func(tx, rx int64) {
@@ -426,30 +456,50 @@ var relayBufPool = sync.Pool{
 	},
 }
 
-// progressWriter reports the bytes of each successful write so long-lived
-// relays can be accounted incrementally while the connection is still open.
+// progressWriter reports the bytes of successful writes so long-lived relays
+// can be accounted incrementally while the connection is still open. The first
+// chunk flushes immediately; later chunks are batched up to progressFlushBytes
+// or progressFlushInterval, with Flush ensuring the remainder is reported when
+// the stream direction finishes.
 type progressWriter struct {
 	w          io.Writer
 	onProgress func(tx, rx int64)
 	isTx       bool
+	pending    int64
+	lastFlush  time.Time
 }
 
 func (w *progressWriter) Write(p []byte) (int, error) {
 	n, err := w.w.Write(p)
 	if n > 0 && w.onProgress != nil {
-		if w.isTx {
-			w.onProgress(int64(n), 0)
-		} else {
-			w.onProgress(0, int64(n))
+		w.pending += int64(n)
+		if w.lastFlush.IsZero() || w.pending >= progressFlushBytes || time.Since(w.lastFlush) >= progressFlushInterval {
+			w.Flush()
 		}
 	}
 	return n, err
 }
 
+// Flush reports any pending bytes immediately.
+func (w *progressWriter) Flush() {
+	if w.pending <= 0 || w.onProgress == nil {
+		return
+	}
+	n := w.pending
+	w.pending = 0
+	w.lastFlush = time.Now()
+	if w.isTx {
+		w.onProgress(n, 0)
+	} else {
+		w.onProgress(0, n)
+	}
+}
+
 // relay copies bytes bidirectionally between client and upstream, propagating
 // half-closes where supported. When onProgress is non-nil it is invoked after
-// each copied chunk with the direction and byte count of that chunk. It
-// returns client->upstream bytes (tx) and upstream->client bytes (rx) once both
+// the first copied chunk and then in batches with the direction and byte count
+// of that batch; any remainder is flushed before relay returns. It returns
+// client->upstream bytes (tx) and upstream->client bytes (rx) once both
 // directions have finished.
 func relay(client, upstream net.Conn, onProgress func(tx, rx int64)) (tx, rx int64) {
 	type copyResult struct {
@@ -465,6 +515,7 @@ func relay(client, upstream net.Conn, onProgress func(tx, rx int64)) (tx, rx int
 		bufPtr := relayBufPool.Get().(*[]byte)
 		n, _ := io.CopyBuffer(txWriter, client, *bufPtr)
 		relayBufPool.Put(bufPtr)
+		txWriter.Flush()
 		closeWrite(upstream)
 		txDone <- copyResult{n: n}
 	}()
@@ -472,6 +523,7 @@ func relay(client, upstream net.Conn, onProgress func(tx, rx int64)) (tx, rx int
 		bufPtr := relayBufPool.Get().(*[]byte)
 		n, _ := io.CopyBuffer(rxWriter, upstream, *bufPtr)
 		relayBufPool.Put(bufPtr)
+		rxWriter.Flush()
 		closeWrite(client)
 		rxDone <- copyResult{n: n}
 	}()

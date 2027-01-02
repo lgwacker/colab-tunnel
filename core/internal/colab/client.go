@@ -1,6 +1,7 @@
 package colab
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -154,11 +155,11 @@ func (c *Client) ListAssignments(ctx context.Context, accessToken string) ([]Ass
 		return nil, classifyHTTPStatus(resp.StatusCode, body)
 	}
 
-	payload := strings.TrimPrefix(string(body), XSSIPrefix)
+	payload := bytes.TrimPrefix(body, []byte(XSSIPrefix))
 	var parsed struct {
 		Assignments []Assignment `json:"assignments"`
 	}
-	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+	if err := json.Unmarshal(payload, &parsed); err != nil {
 		return nil, &ColabError{
 			Kind:       ErrKindBadGateway,
 			StatusCode: resp.StatusCode,
@@ -232,6 +233,9 @@ func FindCPUAssignment(assignments []Assignment, preferredEndpoint string) (*Ass
 }
 
 func bodySnippet(body []byte) string {
+	if len(body) > 4096 {
+		body = body[:4096]
+	}
 	s := strings.TrimSpace(string(body))
 	runes := []rune(s)
 	if len(runes) > 200 {

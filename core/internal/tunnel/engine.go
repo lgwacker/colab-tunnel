@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -267,7 +267,9 @@ type Engine struct {
 	memTrimMu   sync.Mutex
 	lastMemTrim time.Time
 
-	emitMu sync.Mutex
+	emitMu      sync.Mutex
+	emitRunning bool
+	emitPending bool
 }
 
 // NewEngine validates cfg and prepares an Engine in StateStopped. No network
@@ -297,7 +299,14 @@ func NewEngine(cfg *bundle.Payload, stateDir string, opts Options) (*Engine, err
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.MaxIdleConnsPerHost = 4
+		httpClient = &http.Client{Transport: tr}
 	}
 	wsDialer := opts.WSDialer
 	if wsDialer == nil {
@@ -1084,9 +1093,9 @@ func (e *Engine) handleConnectFailure(gen uint64, err error) {
 		e.mu.Unlock()
 		return
 	}
-	var blocked *vmBlockedError
+	blocked, blockedErr := errors.AsType[*vmBlockedError](err)
 	switch {
-	case errors.As(err, &blocked):
+	case blockedErr:
 		e.state = blocked.state
 		e.detail = blocked.detail
 		e.lastError = ""
@@ -1127,7 +1136,6 @@ func (e *Engine) scheduleMemoryTrim() {
 	e.lastMemTrim = now
 	e.memTrimMu.Unlock()
 	go func() {
-		runtime.GC()
 		debug.FreeOSMemory()
 	}()
 }
@@ -1277,8 +1285,7 @@ func (e *Engine) doConnect(ctx context.Context, gen uint64) error {
 		}
 		chosen, findErr := colab.FindCPUAssignment(assignments, preferredEndpoint)
 		if findErr != nil {
-			var ce *colab.ColabError
-			if errors.As(findErr, &ce) && ce.Kind == colab.ErrKindNotFound {
+			if ce, ok := errors.AsType[*colab.ColabError](findErr); ok && ce.Kind == colab.ErrKindNotFound {
 				e.clearWarmCache()
 				return &vmBlockedError{
 					state:  StateVMStopped,
@@ -1526,10 +1533,10 @@ func (e *Engine) connectSSHWithConflictRetry(ctx context.Context, gen uint64, co
 	for i, delay := range delays {
 		attempt := i + 1
 		if ctx.Err() != nil {
+			e.closeIdleHTTP()
 			return nil, ctx.Err()
 		}
 		e.setConnectingDetail(gen, fmt.Sprintf("Limpando sessão antiga (%d/%d)...", attempt, total))
-		e.closeIdleHTTP()
 		if attempt == 1 || attempt == 3 {
 			if _, cleanupErr := e.cleanupSSHD(ctx, runtimeURL, proxyToken, kernelID); cleanupErr != nil {
 				lastCleanupErr = cleanupErr
@@ -1537,18 +1544,20 @@ func (e *Engine) connectSSHWithConflictRetry(ctx context.Context, gen uint64, co
 				lastCleanupErr = nil
 			}
 		}
-		if waitErr := sleepContext(ctx, delay); waitErr != nil {
+		if waitErr := sleepContext(ctx, applyRetryJitter(delay)); waitErr != nil {
+			e.closeIdleHTTP()
 			return nil, waitErr
 		}
-		e.closeIdleHTTP()
 		client, err = connect()
-		if err == nil {
-			return client, nil
-		}
-		if !colab.IsConflict429(err) {
+		if err == nil || !colab.IsConflict429(err) {
+			e.closeIdleHTTP()
+			if err == nil {
+				return client, nil
+			}
 			return nil, err
 		}
 	}
+	e.closeIdleHTTP()
 	if lastCleanupErr != nil {
 		return nil, fmt.Errorf("SSH após %d tentativas de limpeza de sessão 429 (cleanup falhou: %v): %w", total, lastCleanupErr, err)
 	}
@@ -1582,8 +1591,7 @@ func isPermanentAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var ce *colab.ColabError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*colab.ColabError](err); ok {
 		if ce.Kind == colab.ErrKindAuth {
 			return true
 		}
@@ -1595,8 +1603,8 @@ func isPermanentAuthError(err error) bool {
 }
 
 func isPolicyError(err error) bool {
-	var ce *colab.ColabError
-	return errors.As(err, &ce) && ce.Kind == colab.ErrKindPolicy
+	ce, ok := errors.AsType[*colab.ColabError](err)
+	return ok && ce.Kind == colab.ErrKindPolicy
 }
 
 func formatGraceDurationLabel(seconds int) string {
@@ -1851,7 +1859,7 @@ func (e *Engine) reconnectLoop(rCtx context.Context, gen uint64) {
 				if idx >= len(backoff) {
 					idx = len(backoff) - 1
 				}
-				delay = backoff[idx]
+				delay = applyRetryJitter(backoff[idx])
 				if !deadline.IsZero() {
 					rem := deadline.Sub(e.now())
 					if rem <= 0 {
@@ -1913,8 +1921,7 @@ func (e *Engine) reconnectLoop(rCtx context.Context, gen uint64) {
 		onlineAfter := e.networkOnline
 		e.mu.Unlock()
 
-		var blocked *vmBlockedError
-		if errors.As(err, &blocked) {
+		if blocked, ok := errors.AsType[*vmBlockedError](err); ok {
 			e.finishReconnectTerminal(gen, blocked.state, blocked.detail, "")
 			return
 		}
@@ -1997,6 +2004,7 @@ func (e *Engine) idleMonitor(c *sshclient.Client, connCtx context.Context, gen u
 			remaining := timeout - now.Sub(e.lastActivity)
 			if remaining <= 0 {
 				res := e.detachActiveLocked()
+				res.localConns = e.snapshotLocalConnsLocked()
 				e.warmCache = nil
 				e.state = StateStandby
 				e.detail = "Em espera (ocioso)"
@@ -2113,7 +2121,7 @@ func writeDeviceControlError(w http.ResponseWriter, status int, err error) {
 // acceptsGzip reports whether an Accept-Encoding header allows gzip, honoring
 // explicit refusal via q=0 (including q=0.0 / q=0.000).
 func acceptsGzip(acceptEncoding string) bool {
-	for _, part := range strings.Split(acceptEncoding, ",") {
+	for part := range strings.SplitSeq(acceptEncoding, ",") {
 		segments := strings.Split(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(segments[0]), "gzip") {
 			continue
@@ -2338,6 +2346,7 @@ func closeDeviceControl(server *http.Server, ln net.Listener, done <-chan struct
 
 type activeResources struct {
 	ssh                 *sshclient.Client
+	localConns          []net.Conn
 	socksLn             net.Listener
 	deviceControlLn     net.Listener
 	deviceControlServer *http.Server
@@ -2353,6 +2362,22 @@ func (r activeResources) closeDeviceControlAndCancel() {
 	if r.socksLn != nil {
 		_ = r.socksLn.Close()
 	}
+	for _, c := range r.localConns {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
+func (e *Engine) snapshotLocalConnsLocked() []net.Conn {
+	if len(e.localConns) == 0 {
+		return nil
+	}
+	conns := make([]net.Conn, 0, len(e.localConns))
+	for c := range e.localConns {
+		conns = append(conns, c)
+	}
+	return conns
 }
 
 // detachActiveLocked clears the active connection under e.mu and returns the
@@ -2413,6 +2438,7 @@ func (e *Engine) SleepNow() error {
 	e.warmCache = nil
 	wasActive := e.state == StateConnected || e.state == StateConnecting || e.state == StateReconnecting
 	res := e.detachActiveLocked()
+	res.localConns = e.snapshotLocalConnsLocked()
 	if e.started {
 		e.state = StateStandby
 		e.detail = "Em espera"
@@ -2474,6 +2500,9 @@ func (e *Engine) NotifyNetworkChanged() {
 			e.connectCancel = nil
 		}
 		res = e.detachActiveLocked()
+		if res.ssh != nil {
+			res.localConns = e.snapshotLocalConnsLocked()
+		}
 		e.lastError = ""
 		if e.reconnectGraceSeconds > 0 {
 			e.startReconnectLocked(e.now(), "Rede alterada — reconectando...", res)
@@ -2537,6 +2566,9 @@ func (e *Engine) NotifyNetworkLost() {
 			e.connectCancel = nil
 		}
 		res = e.detachActiveLocked()
+		if res.ssh != nil {
+			res.localConns = e.snapshotLocalConnsLocked()
+		}
 		if e.reconnectGraceSeconds > 0 {
 			e.startReconnectLocked(e.now(), "Sem rede — aguardando retorno...", res)
 			e.mu.Unlock()
@@ -2691,6 +2723,7 @@ func (e *Engine) UpdateReconnectGraceSeconds(seconds int) {
 			}
 			e.stopReconnectLoopLocked()
 			res = e.detachActiveLocked()
+			res.localConns = e.snapshotLocalConnsLocked()
 			e.state = StateStandby
 			e.detail = "Em espera"
 			e.lastError = ""
@@ -2740,6 +2773,7 @@ func (e *Engine) Stop() error {
 	e.stopReconnectLoopLocked()
 	e.warmCache = nil
 	res := e.detachActiveLocked()
+	res.localConns = e.snapshotLocalConnsLocked()
 	e.broadcastConnWaitersLocked()
 	listeners := make([]net.Listener, 0, len(e.forwards))
 	for i := range e.forwards {
@@ -2748,18 +2782,11 @@ func (e *Engine) Stop() error {
 			e.forwards[i].ln = nil
 		}
 	}
-	localConns := make([]net.Conn, 0, len(e.localConns))
-	for c := range e.localConns {
-		localConns = append(localConns, c)
-	}
 	e.mu.Unlock()
 
 	res.closeDeviceControlAndCancel()
 	for _, ln := range listeners {
 		_ = ln.Close()
-	}
-	for _, c := range localConns {
-		_ = c.Close()
 	}
 	if res.ssh != nil {
 		_ = res.ssh.Close()
@@ -2940,8 +2967,36 @@ func (e *Engine) emitStatus() {
 		return
 	}
 	e.emitMu.Lock()
-	defer e.emitMu.Unlock()
-	cb(e.GetStatus())
+	if e.emitRunning {
+		e.emitPending = true
+		e.emitMu.Unlock()
+		return
+	}
+	e.emitRunning = true
+	e.emitMu.Unlock()
+
+	defer func() {
+		if r := recover(); r != nil {
+			e.emitMu.Lock()
+			e.emitRunning = false
+			e.emitPending = false
+			e.emitMu.Unlock()
+			panic(r)
+		}
+	}()
+
+	for {
+		st := e.GetStatus()
+		cb(st)
+		e.emitMu.Lock()
+		if !e.emitPending {
+			e.emitRunning = false
+			e.emitMu.Unlock()
+			return
+		}
+		e.emitPending = false
+		e.emitMu.Unlock()
+	}
 }
 
 func (e *Engine) addBytes(channel string, tx, rx int64) {
@@ -3063,6 +3118,20 @@ var (
 	errEngineNotStarted  = errors.New("tunnel: engine is not running; call StartStandby first")
 	errConnectSuperseded = errors.New("tunnel: connection attempt superseded")
 )
+
+// applyRetryJitter adds bounded ±15% jitter to retry delays of at least 100ms
+// to avoid synchronized reconnect storms while keeping sub-100ms test delays
+// exact and fast.
+func applyRetryJitter(d time.Duration) time.Duration {
+	if d < 100*time.Millisecond {
+		return d
+	}
+	jittered := time.Duration(float64(d) * (0.85 + rand.Float64()*0.30))
+	if jittered < time.Millisecond {
+		return time.Millisecond
+	}
+	return jittered
+}
 
 func sleepContext(ctx context.Context, d time.Duration) error {
 	if err := ctx.Err(); err != nil {

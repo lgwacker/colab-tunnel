@@ -372,7 +372,7 @@ fun OnboardingScreen(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = TunnelColors.Background,
+                        color = TunnelColors.TextSecondary,
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(

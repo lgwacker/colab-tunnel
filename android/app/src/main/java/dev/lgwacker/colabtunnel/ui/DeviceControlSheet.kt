@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -59,6 +61,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,8 +72,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -258,7 +263,7 @@ private fun ControlActionPill(
 ) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.height(36.dp),
+        modifier = Modifier.minimumInteractiveComponentSize(),
         shape = RoundedCornerShape(50),
         color = if (primary) TunnelColors.TextPrimary else TunnelColors.SurfaceControl,
         border = BorderStroke(
@@ -267,7 +272,9 @@ private fun ControlActionPill(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp),
+            modifier = Modifier
+                .height(36.dp)
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -345,7 +352,16 @@ fun DeviceControlSheet(
             runCatching {
                 val packageManager = context.packageManager
                 val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                val resolved = packageManager.queryIntentActivities(launcherIntent, 0)
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    packageManager.queryIntentActivities(
+                        launcherIntent,
+                        PackageManager.ResolveInfoFlags.of(0L),
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    val legacyResolved = packageManager.queryIntentActivities(launcherIntent, 0)
+                    legacyResolved
+                }
                 val map = LinkedHashMap<String, String>()
                 for (info in resolved) {
                     val packageName = info.activityInfo?.packageName ?: continue
@@ -1269,7 +1285,14 @@ private fun SheetTab(
     onClick: () -> Unit,
 ) {
     Surface(
-        onClick = onClick,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(50))
+            .selectable(
+                selected = selected,
+                onClick = onClick,
+                role = Role.Tab,
+            ),
         shape = RoundedCornerShape(50),
         color = if (selected) TunnelColors.SurfaceControl else TunnelColors.Background,
         border = BorderStroke(
@@ -1431,7 +1454,10 @@ private fun BlockedPackageRow(
                 color = TunnelColors.TextMuted,
             )
         } else if (onRemove != null) {
-            IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier.minimumInteractiveComponentSize(),
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Delete,
                     contentDescription = "Remover $packageName do bloqueio",

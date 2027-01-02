@@ -7200,3 +7200,217 @@ func TestGraceExpiryDuringInFlightDialCancelsAtDeadline(t *testing.T) {
 		t.Fatalf("expiry status = %+v", st)
 	}
 }
+
+func TestSleepNowClosesHalfClosedRawLocalForwardConnection(t *testing.T) {
+	holdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen hold server: %v", err)
+	}
+	var (
+		holdMu    sync.Mutex
+		heldConns []net.Conn
+	)
+	holdPort := holdLn.Addr().(*net.TCPAddr).Port
+	accepted := make(chan struct{}, 4)
+	go func() {
+		for {
+			c, err := holdLn.Accept()
+			if err != nil {
+				return
+			}
+			holdMu.Lock()
+			heldConns = append(heldConns, c)
+			holdMu.Unlock()
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			go func(c net.Conn) {
+				// Drain client data until EOF but keep our write side open so
+				// the raw forward remains half-open after the client CloseWrite.
+				buf := make([]byte, 1024)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	env := newTestEnv(t, func(env *testEnv) {
+		for i := range env.cfg.Forwards {
+			if env.cfg.Forwards[i].Name == "opencode" {
+				env.cfg.Forwards[i].RemoteHost = "127.0.0.1"
+				env.cfg.Forwards[i].RemotePort = holdPort
+			}
+		}
+	})
+	// Register after newTestEnv so this cleanup runs before testSSHServer.Close
+	// and unblocks its relay goroutines.
+	t.Cleanup(func() {
+		_ = holdLn.Close()
+		holdMu.Lock()
+		for _, c := range heldConns {
+			_ = c.Close()
+		}
+		holdMu.Unlock()
+	})
+	startConnected(t, env)
+
+	conn, err := net.DialTimeout("tcp", localAddr(env.engine.GetStatus().Channels["opencode"].Port), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw local forward: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.Write([]byte("half-close-probe")); err != nil {
+		t.Fatalf("write probe: %v", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("remote hold server did not accept the forwarded connection")
+	}
+	waitForCondition(t, 2*time.Second, "raw forward active", func() bool {
+		return env.engine.GetStatus().Channels["opencode"].Active == 1
+	})
+
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("local forward conn type = %T, want *net.TCPConn", conn)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	// The connection must still be open for reading while half-closed: the
+	// remote write side has not been closed.
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var one [1]byte
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("unexpected byte read on half-closed connection")
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("half-closed connection read error = %v, want timeout (still open)", err)
+		}
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if err := env.engine.SleepNow(); err != nil {
+		t.Fatalf("SleepNow: %v", err)
+	}
+	if st := env.engine.GetStatus(); st.State != StateStandby {
+		t.Fatalf("state after SleepNow = %q, want STANDBY", st.State)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Read(one[:]); err == nil {
+		t.Fatal("read succeeded after SleepNow")
+	} else {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatal("half-closed raw local forward connection still open after SleepNow")
+		}
+	}
+	waitForCondition(t, 2*time.Second, "half-closed local forward released on SleepNow", func() bool {
+		env.engine.mu.Lock()
+		tracked := len(env.engine.localConns)
+		env.engine.mu.Unlock()
+		st := env.engine.GetStatus()
+		return tracked == 0 && st.Channels["opencode"].Active == 0 && st.ActiveConnections == 0
+	})
+}
+
+func TestOnStatusReentrantDoesNotDeadlockAndDeliversUpdatedStatus(t *testing.T) {
+	var (
+		eng       *Engine
+		seenMu    sync.Mutex
+		seen      []Status
+		reentered atomic.Bool
+	)
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.OnStatus = func(st Status) {
+			seenMu.Lock()
+			seen = append(seen, st)
+			seenMu.Unlock()
+			if reentered.CompareAndSwap(false, true) {
+				// Re-enter the engine while OnStatus is executing: this must not
+				// deadlock and the updated snapshot must be delivered.
+				eng.NotifyScreenState(false)
+				_ = eng.GetStatus()
+			}
+		}
+	})
+	eng = env.engine
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- env.engine.StartStandby()
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("StartStandby: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartStandby deadlocked with reentrant OnStatus callback")
+	}
+
+	if st := env.engine.GetStatus(); st.ScreenOn {
+		t.Fatalf("screen_on = true after reentrant NotifyScreenState(false): %+v", st)
+	}
+	seenMu.Lock()
+	statuses := append([]Status(nil), seen...)
+	seenMu.Unlock()
+	foundInitial := false
+	foundUpdated := false
+	for _, st := range statuses {
+		if st.State == StateStandby && st.ScreenOn {
+			foundInitial = true
+		}
+		if st.State == StateStandby && !st.ScreenOn {
+			foundUpdated = true
+		}
+	}
+	if !foundInitial || !foundUpdated {
+		t.Fatalf("reentrant OnStatus statuses = %+v, want STANDBY with screen on then screen off", statuses)
+	}
+}
+
+func TestNewEngineDefaultHTTPClientUsesDedicatedTransport(t *testing.T) {
+	env := newTestEnv(t, func(env *testEnv) {
+		env.opts.HTTPClient = nil
+	})
+	client := env.engine.opts.HTTPClient
+	if client == nil {
+		t.Fatal("default HTTPClient is nil")
+	}
+	if client == http.DefaultClient {
+		t.Fatal("default HTTPClient aliases http.DefaultClient")
+	}
+	def, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		t.Fatalf("http.DefaultTransport type = %T, want *http.Transport", http.DefaultTransport)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("default client transport type = %T, want *http.Transport", client.Transport)
+	}
+	if tr == def {
+		t.Fatal("default client transport aliases http.DefaultTransport")
+	}
+	if tr.MaxIdleConnsPerHost != 4 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want 4", tr.MaxIdleConnsPerHost)
+	}
+}
+
+func TestApplyRetryJitterBounds(t *testing.T) {
+	if got := applyRetryJitter(99 * time.Millisecond); got != 99*time.Millisecond {
+		t.Fatalf("sub-100ms delay changed: got %v, want 99ms", got)
+	}
+	base := time.Second
+	for i := 0; i < 256; i++ {
+		got := applyRetryJitter(base)
+		if got < 849*time.Millisecond || got > 1151*time.Millisecond {
+			t.Fatalf("applyRetryJitter(%v) = %v, want within ±15%% jitter", base, got)
+		}
+	}
+}

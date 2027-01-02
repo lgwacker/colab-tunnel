@@ -10,13 +10,13 @@ import dev.lgwacker.colabtunnel.updater.AppUpdater
 import java.io.File
 
 /**
- * Restarts the tunnel in standby after boot / quickboot / package update when
+ * Restarts the tunnel in standby after boot / package update when
  * auto-start is enabled and a vault config exists. Runs in the `:tunnel` process.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action !in HANDLED_ACTIONS) return
+        if (!isHandledAction(action)) return
         val appContext = context.applicationContext
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             cleanupCachedUpdateApks(appContext.cacheDir)
@@ -26,10 +26,7 @@ class BootReceiver : BroadcastReceiver() {
         val vault = Vault(appContext)
         if (!vault.hasConfig()) return
         when (action) {
-            Intent.ACTION_BOOT_COMPLETED,
-            ACTION_QUICKBOOT_POWERON,
-            ACTION_HTC_QUICKBOOT_POWERON,
-            -> {
+            Intent.ACTION_BOOT_COMPLETED -> {
                 // Boot novo: com auto-start ligado, honra o início mesmo após uma parada anterior.
                 prefs.setExplicitlyStopped(false)
             }
@@ -48,15 +45,14 @@ class BootReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "BootReceiver"
-        const val ACTION_QUICKBOOT_POWERON = "android.intent.action.QUICKBOOT_POWERON"
-        const val ACTION_HTC_QUICKBOOT_POWERON = "com.htc.intent.action.QUICKBOOT_POWERON"
 
         private val HANDLED_ACTIONS = setOf(
             Intent.ACTION_BOOT_COMPLETED,
-            ACTION_QUICKBOOT_POWERON,
-            ACTION_HTC_QUICKBOOT_POWERON,
             Intent.ACTION_MY_PACKAGE_REPLACED,
         )
+
+        internal fun isHandledAction(action: String?): Boolean =
+            action != null && action in HANDLED_ACTIONS
 
         internal fun cleanupCachedUpdateApks(cacheDir: File?) {
             if (cacheDir == null) return

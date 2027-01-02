@@ -6,6 +6,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -765,15 +767,14 @@ class DeviceControlRouter(
         if (requested == null) {
             recordSourcePackage(tree.packageName)
         }
-        val treeJson = tree.toJsonObject()
         return RouteResult(
             statusCode = 200,
             contentType = CONTENT_TYPE_JSON,
-            body = treeJson.toString().toByteArray(StandardCharsets.UTF_8),
+            body = tree.toJson().toByteArray(StandardCharsets.UTF_8),
             outcome = AuditOutcome.OK,
             targetPackage = tree.packageName,
             summary = "ui-tree ${tree.nodes.size} nós truncado=${tree.truncated}",
-            jsonBody = treeJson,
+            jsonBody = null,
         )
     }
 
@@ -993,6 +994,16 @@ class DeviceControlRouter(
                 outcome = AuditOutcome.BLOCKED_TIER3,
                 targetPackage = active.packageName,
                 summary = "screenshot bloqueado (FLAG_SECURE)",
+            )
+        }
+        if (capture.intervalTooShort) {
+            return errorResult(
+                statusCode = 429,
+                code = CODE_SCREENSHOT_FAILED,
+                message = "Captura de tela solicitada rápido demais; aguarde um instante e tente novamente",
+                outcome = AuditOutcome.ERROR,
+                targetPackage = active.packageName,
+                summary = "screenshot intervalo mínimo entre capturas",
             )
         }
         val bytes = capture.jpegBytes
@@ -2237,7 +2248,7 @@ class DeviceControlRouter(
         }
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = try {
-            appContext.packageManager.queryIntentActivities(launcherIntent, 0)
+            queryLauncherActivities(launcherIntent)
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao consultar apps para query", t)
             return errorResult(
@@ -2285,10 +2296,23 @@ class DeviceControlRouter(
         return openPackage(match.pkg, active, customBlocked, mode)
     }
 
+    private fun queryLauncherActivities(intent: Intent): List<ResolveInfo> {
+        val packageManager = appContext.packageManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.queryIntentActivities(intent, 0)
+        }
+    }
+
     private fun handleApps(customBlocked: Collection<String>): RouteResult {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = try {
-            appContext.packageManager.queryIntentActivities(launcherIntent, 0)
+            queryLauncherActivities(launcherIntent)
         } catch (t: Throwable) {
             Log.w(TAG, "Falha ao listar apps", t)
             return errorResult(
@@ -2430,6 +2454,12 @@ class DeviceControlRouter(
         }
     }
 
+    private sealed class ClipboardReadResult {
+        data class Success(val text: String) : ClipboardReadResult()
+        data object Unavailable : ClipboardReadResult()
+        data object Failed : ClipboardReadResult()
+    }
+
     private fun handleClipboardGet(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
@@ -2440,19 +2470,21 @@ class DeviceControlRouter(
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
         }
-        val read = runOnMain<String?>(CLIPBOARD_TIMEOUT_MS) {
+        val read = runOnMain<ClipboardReadResult>(CLIPBOARD_TIMEOUT_MS) {
             val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                ?: return@runOnMain null
-            val clip = clipboard.primaryClip ?: return@runOnMain ""
-            if (clip.itemCount <= 0) return@runOnMain ""
+                ?: return@runOnMain ClipboardReadResult.Failed
+            val clip = clipboard.primaryClip ?: return@runOnMain ClipboardReadResult.Unavailable
+            if (clip.itemCount <= 0) return@runOnMain ClipboardReadResult.Success("")
             val item = clip.getItemAt(0)
-            try {
+            val text = try {
                 item.coerceToText(appContext)?.toString() ?: item.text?.toString().orEmpty()
             } catch (_: Throwable) {
                 item.text?.toString().orEmpty()
             }
+            ClipboardReadResult.Success(text)
         }
-        if (!read.completed || read.value == null) {
+        val value = read.value
+        if (!read.completed || value == null || value is ClipboardReadResult.Failed) {
             return errorResult(
                 statusCode = 500,
                 code = CODE_CLIPBOARD_FAILED,
@@ -2462,7 +2494,17 @@ class DeviceControlRouter(
                 summary = "clipboard leitura falhou",
             )
         }
-        val text = read.value.orEmpty()
+        if (value is ClipboardReadResult.Unavailable) {
+            return errorResult(
+                statusCode = 403,
+                code = CODE_CLIPBOARD_UNAVAILABLE,
+                message = "Clipboard indisponível em segundo plano no Android 10+ (requer foco de janela).",
+                outcome = AuditOutcome.ERROR,
+                targetPackage = active.packageName,
+                summary = "clipboard indisponível em segundo plano",
+            )
+        }
+        val text = (value as ClipboardReadResult.Success).text
         return okResult(
             targetPackage = active.packageName,
             summary = "clipboard read ${text.length} chars",
@@ -2977,7 +3019,7 @@ class DeviceControlRouter(
                     (lastExecutedAction == "ui_tree" || lastExecutedAction == "ui-tree") &&
                     lastExecutedWindowPackage == defaultWindowPackage
                 ) {
-                    result.jsonBody
+                    result.jsonBody ?: parseResultBody(result)
                 } else {
                     null
                 }
@@ -2988,8 +3030,7 @@ class DeviceControlRouter(
                 try {
                     val treeRes = handleUiTree(service, customBlocked, defaultWindowPackage)
                     if (treeRes.statusCode == 200) {
-                        val treeJson = treeRes.jsonBody
-                            ?: JSONObject(String(treeRes.body, StandardCharsets.UTF_8))
+                        val treeJson = treeRes.jsonBody ?: parseResultBody(treeRes)
                         payload.put("ui_tree", treeJson)
                     }
                 } catch (t: Throwable) {
@@ -3270,6 +3311,7 @@ class DeviceControlRouter(
         const val CODE_ACTION_FAILED = "ACTION_FAILED"
         const val CODE_SCREENSHOT_FAILED = "SCREENSHOT_FAILED"
         const val CODE_CLIPBOARD_FAILED = "CLIPBOARD_FAILED"
+        const val CODE_CLIPBOARD_UNAVAILABLE = "CLIPBOARD_UNAVAILABLE"
         const val CODE_INTERNAL_ERROR = "INTERNAL_ERROR"
         const val CODE_WINDOW_NOT_FOUND = "WINDOW_NOT_FOUND"
         const val CODE_NODE_NOT_FOUND = "NODE_NOT_FOUND"

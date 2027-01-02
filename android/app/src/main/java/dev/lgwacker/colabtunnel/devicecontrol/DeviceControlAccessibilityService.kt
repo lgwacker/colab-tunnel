@@ -28,7 +28,8 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
@@ -83,6 +84,9 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     private val nodeCache = ConcurrentHashMap<String, CachedNodeRef>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val screenshotExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dc-screenshot").apply { isDaemon = true }
+    }
     private val imeSuppressed = AtomicBoolean(false)
     private val restoreImeRunnable = Runnable { restoreSoftKeyboard() }
     private val eventWaiters = CopyOnWriteArrayList<CountDownLatch>()
@@ -148,6 +152,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterFromBridge()
+        screenshotExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -720,6 +725,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
     data class ScreenshotCaptureResult(
         val jpegBytes: ByteArray? = null,
         val secureWindow: Boolean = false,
+        val intervalTooShort: Boolean = false,
     )
 
     fun captureScreenshotJpeg(): ByteArray? = captureScreenshotResult().jpegBytes
@@ -734,11 +740,11 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         val latch = CountDownLatch(1)
         val encoded = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
         val secureRejected = java.util.concurrent.atomic.AtomicBoolean(false)
-        val executor = Executor { command -> command.run() }
+        val intervalTooShort = java.util.concurrent.atomic.AtomicBoolean(false)
         return try {
             takeScreenshot(
                 Display.DEFAULT_DISPLAY,
-                executor,
+                screenshotExecutor,
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                         var buffer: android.hardware.HardwareBuffer? = null
@@ -774,8 +780,17 @@ class DeviceControlAccessibilityService : AccessibilityService() {
 
                     override fun onFailure(errorCode: Int) {
                         Log.w(TAG, "takeScreenshot falhou (código $errorCode)")
-                        if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE) {
+                        val secureWindowErrorCode =
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+                            } else {
+                                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE
+                            }
+                        if (errorCode == secureWindowErrorCode) {
                             secureRejected.set(true)
+                        } else if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                            Log.w(TAG, "takeScreenshot rejeitado: intervalo mínimo entre capturas")
+                            intervalTooShort.set(true)
                         }
                         latch.countDown()
                     }
@@ -791,6 +806,7 @@ class DeviceControlAccessibilityService : AccessibilityService() {
                 ScreenshotCaptureResult(
                     jpegBytes = encoded.get(),
                     secureWindow = secureRejected.get(),
+                    intervalTooShort = intervalTooShort.get(),
                 )
             } else {
                 ScreenshotCaptureResult()
@@ -1840,6 +1856,13 @@ class DeviceControlAccessibilityService : AccessibilityService() {
         gesture: GestureDescription,
         timeoutMs: Long = GESTURE_TIMEOUT_MS,
     ): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return try {
+                dispatchGesture(gesture, null, null)
+            } catch (_: Throwable) {
+                false
+            }
+        }
         val latch = CountDownLatch(1)
         val success = AtomicBoolean(false)
         val callback = object : AccessibilityService.GestureResultCallback() {

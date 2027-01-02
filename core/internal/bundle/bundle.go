@@ -3,6 +3,7 @@
 package bundle
 
 import (
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -13,7 +14,6 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 const (
@@ -32,6 +32,7 @@ const (
 	DefaultReconnectGraceSeconds = 120
 
 	minIterations = 100000
+	maxIterations = 2_000_000
 	saltSize      = 16
 	nonceSize     = 12
 	keySize       = 32
@@ -210,7 +211,11 @@ func Encrypt(payload *Payload, passphrase string) ([]byte, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("bundle: generate nonce: %w", err)
 	}
-	key := pbkdf2.Key([]byte(passphrase), salt, DefaultIterations, keySize, sha256.New)
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, DefaultIterations, keySize)
+	if err != nil {
+		return nil, fmt.Errorf("bundle: derive key: %w", err)
+	}
+	defer clear(key)
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		return nil, fmt.Errorf("bundle: init cipher: %w", err)
@@ -254,6 +259,9 @@ func Decrypt(bundleBytes []byte, passphrase string) (*Payload, error) {
 	if env.Iterations < minIterations {
 		return nil, fmt.Errorf("bundle: iterations %d below minimum %d", env.Iterations, minIterations)
 	}
+	if env.Iterations > maxIterations {
+		return nil, fmt.Errorf("bundle: iterations %d exceeds maximum %d", env.Iterations, maxIterations)
+	}
 	salt, err := base64.StdEncoding.DecodeString(env.SaltB64)
 	if err != nil {
 		return nil, fmt.Errorf("bundle: decode salt: %w", err)
@@ -272,7 +280,11 @@ func Decrypt(bundleBytes []byte, passphrase string) (*Payload, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bundle: decode ciphertext: %w", err)
 	}
-	key := pbkdf2.Key([]byte(passphrase), salt, env.Iterations, keySize, sha256.New)
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, env.Iterations, keySize)
+	if err != nil {
+		return nil, fmt.Errorf("bundle: derive key: %w", err)
+	}
+	defer clear(key)
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		return nil, fmt.Errorf("bundle: init cipher: %w", err)

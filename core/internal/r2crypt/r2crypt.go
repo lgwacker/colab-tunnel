@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -60,6 +61,9 @@ const (
 	emptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	sigV4Region        = "auto"
 	sigV4Service       = "s3"
+
+	maxGetFileBytes   = 4 << 20
+	maxErrorBodyBytes = 64 << 10
 )
 
 var base32NameEncoding = base32.HexEncoding.WithPadding(base32.NoPadding)
@@ -204,6 +208,7 @@ func NewCipher(password, password2 string, passwordIsObscured bool, filenameEncr
 	copy(c.dataKey[:], key[0:32])
 	copy(c.nameKey[:], key[32:64])
 	copy(c.nameTweak[:], key[64:80])
+	defer clear(key)
 	block, err := aes.NewCipher(c.nameKey[:])
 	if err != nil {
 		return nil, fmt.Errorf("r2crypt: name cipher: %w", err)
@@ -387,11 +392,11 @@ func (c *Cipher) DecryptData(ciphertext []byte) ([]byte, error) {
 		if len(chunk) < blockOverhead {
 			return nil, errors.New("r2crypt: truncated encrypted block")
 		}
-		opened, ok := secretbox.Open(nil, chunk, &nonce, &c.dataKey)
+		var ok bool
+		plain, ok = secretbox.Open(plain, chunk, &nonce, &c.dataKey)
 		if !ok {
 			return nil, errors.New("r2crypt: failed to authenticate encrypted block")
 		}
-		plain = append(plain, opened...)
 		body = body[chunkLen:]
 		incrementNonce(&nonce)
 	}
@@ -428,6 +433,18 @@ func NewClient(cfg Config, httpClient *http.Client) (*Client, error) {
 	}
 	if u.Host == "" {
 		return nil, errors.New("r2crypt: endpoint host is required")
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		loopback := strings.EqualFold(host, "localhost")
+		if !loopback {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
+				loopback = true
+			}
+		}
+		if !loopback {
+			return nil, fmt.Errorf("r2crypt: insecure http endpoint %q is only allowed for loopback hosts; use https://", u.Host)
+		}
 	}
 	u.RawQuery = ""
 	u.Fragment = ""
@@ -526,9 +543,13 @@ func signRequestV4(req *http.Request, accessKeyID, secretAccessKey, region, serv
 		sha256Hex([]byte(canonicalRequest))
 
 	kDate := hmacSHA256([]byte("AWS4"+secretAccessKey), []byte(dateStamp))
+	defer clear(kDate)
 	kRegion := hmacSHA256(kDate, []byte(region))
+	defer clear(kRegion)
 	kService := hmacSHA256(kRegion, []byte(service))
+	defer clear(kService)
 	kSigning := hmacSHA256(kService, []byte("aws4_request"))
+	defer clear(kSigning)
 	signature := hex.EncodeToString(hmacSHA256(kSigning, []byte(stringToSign)))
 
 	req.Header.Set("Authorization", fmt.Sprintf(
@@ -579,16 +600,22 @@ func (cl *Client) GetFile(ctx context.Context, name string) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return nil, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		if len(body) > 4096 {
+			body = body[:4096]
+		}
 		return nil, fmt.Errorf("r2crypt: get %q: unexpected HTTP status %s: %s", name, resp.Status, strings.TrimSpace(string(body)))
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGetFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("r2crypt: read %q: %w", name, err)
+	}
+	if len(body) > maxGetFileBytes {
+		return nil, fmt.Errorf("r2crypt: get %q: response exceeds maximum size of %d bytes", name, maxGetFileBytes)
 	}
 	plain, err := cl.cipher.DecryptData(body)
 	if err != nil {

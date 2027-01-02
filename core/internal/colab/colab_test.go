@@ -417,6 +417,38 @@ func TestListAssignmentsWithoutXSSIPrefix(t *testing.T) {
 	}
 }
 
+func TestListAssignmentsXSSIPrefixTrimming(t *testing.T) {
+	const wantEndpoint = "cpu-prefixed-1"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, XSSIPrefix+`{"assignments":[{"accelerator":"NONE","endpoint":"`+wantEndpoint+`","variant":0,"machineShape":0,"runtimeProxyInfo":{"token":"tok","tokenExpiresInSeconds":60,"url":"https://runtime.example"}}]}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.Client(), server.URL)
+	got, err := client.ListAssignments(context.Background(), "tok")
+	if err != nil {
+		t.Fatalf("ListAssignments: %v", err)
+	}
+	if len(got) != 1 || got[0].Endpoint != wantEndpoint {
+		t.Fatalf("ListAssignments = %+v, want single endpoint %q", got, wantEndpoint)
+	}
+}
+
+func TestBodySnippetLargeBody(t *testing.T) {
+	large := bytes.Repeat([]byte("x"), 1<<20)
+	got := bodySnippet(large)
+	if len(got) != 203 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("bodySnippet(1 MiB) len=%d suffix=%q, want 200 runes plus ellipsis", len(got), got[len(got)-3:])
+	}
+
+	// Bytes beyond the 4096-byte cap must be ignored before trimming.
+	beyondCap := append(bytes.Repeat([]byte(" "), 4096), []byte("visible")...)
+	if got := bodySnippet(beyondCap); got != "" {
+		t.Fatalf("bodySnippet(4096 spaces + visible) = %q, want empty after 4096-byte cap", got)
+	}
+}
+
 func TestListAssignmentsEmpty(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1282,6 +1314,89 @@ func decodeExecuteRequest(t *testing.T, data []byte) (jupyterMessage, jupyterExe
 		t.Fatalf("decode execute_request content: %v", err)
 	}
 	return msg, content
+}
+
+func TestDialKernelChannelsReadLimit(t *testing.T) {
+	const limit = 1 << 20
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		if err := ws.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("a"), limit)); err != nil {
+			return
+		}
+		if err := ws.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("b"), limit+1)); err != nil {
+			return
+		}
+		holdWebSocketOpen(ws)
+	}))
+	defer server.Close()
+
+	ws, err := dialKernelChannels(context.Background(), websocket.DefaultDialer, server.URL, "kernel-1", "token", "session")
+	if err != nil {
+		t.Fatalf("dialKernelChannels: %v", err)
+	}
+	defer ws.Close()
+	if err := ws.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	msgType, data, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("read exact-limit frame: %v", err)
+	}
+	if msgType != websocket.BinaryMessage || len(data) != limit {
+		t.Fatalf("exact-limit frame type=%d len=%d, want binary/%d", msgType, len(data), limit)
+	}
+	if _, _, err := ws.ReadMessage(); err == nil {
+		t.Fatal("read frame exceeding 1 MiB read limit succeeded")
+	} else if !strings.Contains(err.Error(), "read limit exceeded") {
+		t.Fatalf("over-limit error = %v, want read limit exceeded", err)
+	}
+}
+
+func TestDialSSHWebSocketReadLimit(t *testing.T) {
+	const limit = 8 << 20
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		if err := ws.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("a"), limit)); err != nil {
+			return
+		}
+		if err := ws.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte("b"), limit+1)); err != nil {
+			return
+		}
+		holdWebSocketOpen(ws)
+	}))
+	defer server.Close()
+
+	conn, err := DialSSHWebSocket(context.Background(), websocket.DefaultDialer, server.URL, "tok", "key")
+	if err != nil {
+		t.Fatalf("DialSSHWebSocket: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	buf := make([]byte, limit)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read exact-limit frame: %v", err)
+	}
+	if buf[0] != 'a' || buf[len(buf)-1] != 'a' {
+		t.Fatalf("exact-limit frame content corrupt: first=%q last=%q", buf[0], buf[len(buf)-1])
+	}
+	one := make([]byte, 1)
+	if _, err := conn.Read(one); err == nil {
+		t.Fatal("read frame exceeding 8 MiB read limit succeeded")
+	} else if !strings.Contains(err.Error(), "read limit exceeded") {
+		t.Fatalf("over-limit error = %v, want read limit exceeded", err)
+	}
 }
 
 func TestCleanupStaleSSHDExistingKernel(t *testing.T) {

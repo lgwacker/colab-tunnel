@@ -1,8 +1,16 @@
 package dev.lgwacker.colabtunnel
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import dev.lgwacker.colabtunnel.devicecontrol.ActiveWindowSnapshot
 import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
 import dev.lgwacker.colabtunnel.devicecontrol.AuditLogStore
 import dev.lgwacker.colabtunnel.devicecontrol.AuditOutcome
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlAccessibilityService
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlApprovalHost
+import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlBridge
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlGate
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRouter
 import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlRuntimeMarker
@@ -10,6 +18,7 @@ import dev.lgwacker.colabtunnel.devicecontrol.DeviceControlTier
 import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiNode
 import dev.lgwacker.colabtunnel.devicecontrol.PrunedUiTree
 import dev.lgwacker.colabtunnel.devicecontrol.RawUiNode
+import dev.lgwacker.colabtunnel.devicecontrol.RouterHttpResponse
 import dev.lgwacker.colabtunnel.devicecontrol.RuntimeArmedMarker
 import dev.lgwacker.colabtunnel.devicecontrol.UiTreeSerializer
 import dev.lgwacker.colabtunnel.devicecontrol.VisibleWindowSummary
@@ -22,15 +31,19 @@ import dev.lgwacker.colabtunnel.security.AppPrefs
 import dev.lgwacker.colabtunnel.security.AppPrefsSnapshot
 import dev.lgwacker.colabtunnel.service.TunnelIpc
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
@@ -1856,5 +1869,116 @@ class DeviceControlRouterGeometryTest {
             height in 1123..1363,
         )
         assertTrue("Popup must be portrait (width < height), got ${width}x${height}", width < height)
+    }
+}
+
+/**
+ * Robolectric coverage for `GET /v1/clipboard`: Android 10+ hides the clipboard
+ * from background apps (returning a null primaryClip), which must surface as an
+ * honest HTTP 403 CLIPBOARD_UNAVAILABLE instead of an empty 200 response.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class DeviceControlRouterClipboardTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private lateinit var context: Context
+    private lateinit var auditLog: AuditLogStore
+    private lateinit var clipboard: ClipboardManager
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        DeviceControlBridge.cancelAllPendingApprovals()
+        DeviceControlBridge.gate.disarm()
+        DeviceControlBridge.accessibilityService =
+            Robolectric.setupService(DeviceControlAccessibilityService::class.java)
+        clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.clearPrimaryClip()
+        auditLog = AuditLogStore(File(tempFolder.root, AuditLogStore.AUDIT_FILE_NAME))
+        DeviceControlBridge.gate.arm(
+            ttlSeconds = 300,
+            requireConfirmTier2 = false,
+            disarmOnLock = true,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        try {
+            auditLog.flush(5_000L)
+        } finally {
+            DeviceControlBridge.gate.disarm()
+            DeviceControlBridge.cancelAllPendingApprovals()
+            DeviceControlBridge.accessibilityService = null
+        }
+    }
+
+    private fun buildRouter(): DeviceControlRouter = DeviceControlRouter(
+        context = context,
+        approvalHost = object : DeviceControlApprovalHost {
+            override fun showTier2Approval(requestId: String, summary: String) = Unit
+
+            override fun cancelTier2Approval(requestId: String) = Unit
+        },
+        appPrefs = AppPrefs(File(tempFolder.root, "prefs")),
+        auditLog = auditLog,
+        windowInspector = { _ ->
+            ActiveWindowSnapshot(
+                packageName = "com.example.chat",
+                windowTitle = "Chat",
+                nodeTexts = listOf("Olá"),
+                viewIds = emptyList(),
+            )
+        },
+    )
+
+    private fun responseJson(response: RouterHttpResponse): JSONObject {
+        assertNotNull("RouterHttpResponse body must not be null", response.body)
+        return JSONObject(String(response.body, Charsets.UTF_8))
+    }
+
+    @Test
+    fun `GET clipboard returns 403 clipboard unavailable when primaryClip is null in background`() {
+        val router = buildRouter()
+        clipboard.clearPrimaryClip()
+
+        val response = router.handleRequest("GET", "/v1/clipboard", null)
+
+        assertEquals(403, response.statusCode)
+        val json = responseJson(response)
+        assertFalse("403 clipboard response must have ok=false: $json", json.optBoolean("ok", true))
+        assertEquals(
+            "CLIPBOARD_UNAVAILABLE",
+            DeviceControlRouter.CODE_CLIPBOARD_UNAVAILABLE,
+        )
+        assertEquals(DeviceControlRouter.CODE_CLIPBOARD_UNAVAILABLE, json.optString("code"))
+        assertEquals(
+            "Clipboard indisponível em segundo plano no Android 10+ (requer foco de janela).",
+            json.optString("error"),
+        )
+        val audit = auditLog.readRecent(5).firstOrNull {
+            it.method == "GET" && it.path == "/v1/clipboard"
+        }
+        assertNotNull("clipboard GET must be audited", audit)
+        assertEquals(AuditOutcome.ERROR, audit!!.outcome)
+        assertEquals("com.example.chat", audit.targetPackage)
+        assertEquals("clipboard indisponível em segundo plano", audit.summary)
+    }
+
+    @Test
+    fun `GET clipboard returns 200 with text when primaryClip is present`() {
+        val router = buildRouter()
+        clipboard.setPrimaryClip(ClipData.newPlainText("test", "copiado"))
+
+        val response = router.handleRequest("GET", "/v1/clipboard", null)
+
+        assertEquals(200, response.statusCode)
+        val json = responseJson(response)
+        assertTrue("200 clipboard response must have ok=true: $json", json.optBoolean("ok", false))
+        assertEquals("clipboard_read", json.optString("action"))
+        assertEquals("copiado", json.optString("text"))
     }
 }
