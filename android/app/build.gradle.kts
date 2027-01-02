@@ -4,18 +4,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val releaseKeystorePath: String? = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val releaseKeystorePath: String? =
+    providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull?.takeIf { it.isNotBlank() }
 
 val appVersionName: String =
-    (findProperty("versionName") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "0.1.0"
+    providers.gradleProperty("versionName").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "0.1.0"
 
 val rawVersionCode: String =
-    (findProperty("versionCode") as String?)?.trim()?.takeIf { it.isNotEmpty() } ?: "1"
+    providers.gradleProperty("versionCode").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "1"
 
 val appVersionCode: Int = rawVersionCode.toIntOrNull()?.takeIf { it > 0 }
     ?: throw GradleException(
         "Invalid -PversionCode='$rawVersionCode': expected a positive integer (for example -PversionCode=42).",
     )
+
+val visualSnapshotDir: String =
+    providers.systemProperty("visualSnapshotDir").orNull
+        ?: layout.buildDirectory.dir("outputs/visual-snapshots").get().asFile.absolutePath
 
 android {
     namespace = "dev.lgwacker.colabtunnel"
@@ -31,18 +36,15 @@ android {
         resourceConfigurations += listOf("pt", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary = true
-        }
     }
 
     signingConfigs {
         if (releaseKeystorePath != null) {
             create("release") {
                 storeFile = file(releaseKeystorePath)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASS")
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
-                keyPassword = System.getenv("ANDROID_KEY_PASS")
+                storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASS").orNull
+                keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
+                keyPassword = providers.environmentVariable("ANDROID_KEY_PASS").orNull
             }
         }
     }
@@ -90,14 +92,21 @@ android {
             isReturnDefaultValues = true
             all {
                 it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
-                val snapshotDir = System.getProperty("visualSnapshotDir")
-                    ?: layout.buildDirectory.dir("outputs/visual-snapshots").get().asFile.absolutePath
-                it.systemProperty("visualSnapshotDir", snapshotDir)
+                it.systemProperty("visualSnapshotDir", visualSnapshotDir)
                 if (it.name == "testDebugUnitTest") {
-                    it.outputs.dir(snapshotDir).withPropertyName("visualSnapshotDir")
+                    it.outputs.dir(visualSnapshotDir).withPropertyName("visualSnapshotDir")
                 }
             }
         }
+    }
+
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = false
+        warningsAsErrors = false
+        htmlReport = true
+        xmlReport = true
+        textReport = true
     }
 }
 

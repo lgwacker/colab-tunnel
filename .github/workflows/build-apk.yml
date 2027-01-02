@@ -17,14 +17,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  GOMOBILE_VERSION: 'v0.0.0-20261210021432-8278c22f72ca'
+  GOMOBILE_LDFLAGS: '-s -w -extldflags=-Wl,-z,max-page-size=16384,-z,common-page-size=16384'
+  GOMOBILE_LDFLAGS_CACHE_KEY: 'max16k-common16k-v1'
+
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   test-go:
     name: Test Go core
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -51,6 +57,10 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -135,7 +145,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/app/libs/colabtunnel.aar
-          key: ${{ runner.os }}-aar-arm64-${{ hashFiles('core/**') }}-v2
+          key: ${{ runner.os }}-aar-arm64-${{ env.ANDROID_NDK_VERSION }}-${{ env.GOMOBILE_VERSION }}-${{ env.GOMOBILE_LDFLAGS_CACHE_KEY }}-${{ hashFiles('core/**') }}-v3
 
       - name: Ensure Android SDK packages
         if: steps.changes.outputs.should_run == 'true'
@@ -150,8 +160,8 @@ jobs:
           fi
           export ANDROID_HOME="$ANDROID_SDK"
           export ANDROID_SDK_ROOT="$ANDROID_SDK"
-          export ANDROID_NDK_HOME="${ANDROID_SDK}/ndk/27.2.12479018"
-          export ANDROID_NDK_ROOT="${ANDROID_SDK}/ndk/27.2.12479018"
+          export ANDROID_NDK_HOME="${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
+          export ANDROID_NDK_ROOT="${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
           {
             echo "ANDROID_HOME=${ANDROID_HOME}"
             echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}"
@@ -184,8 +194,8 @@ jobs:
           if [ ! -d "${ANDROID_SDK}/build-tools/35.0.0" ]; then
             MISSING_PACKAGES+=("build-tools;35.0.0")
           fi
-          if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/27.2.12479018" ]; then
-            MISSING_PACKAGES+=("ndk;27.2.12479018")
+          if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}" ]; then
+            MISSING_PACKAGES+=("ndk;${ANDROID_NDK_VERSION}")
           fi
 
           if [ "${#MISSING_PACKAGES[@]}" -eq 0 ]; then
@@ -217,14 +227,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.GOMOBILE_BIN }}
-          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-v1
+          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-${{ env.GOMOBILE_VERSION }}-v2
 
       - name: Install gomobile and gobind
         if: steps.changes.outputs.should_run == 'true' && steps.aar_cache.outputs.cache-hit != 'true'
         run: |
           if ! command -v gomobile >/dev/null 2>&1 || ! command -v gobind >/dev/null 2>&1; then
-            go install golang.org/x/mobile/cmd/gomobile@latest
-            go install golang.org/x/mobile/cmd/gobind@latest
+            go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
           else
             echo "gomobile and gobind are already available; skipping go install."
           fi
@@ -234,16 +244,119 @@ jobs:
         working-directory: core
         run: |
           # Keep core/go.mod clean in the repo: only this ephemeral CI checkout gains the bind module.
-          go get golang.org/x/mobile/bind@latest
-          gomobile init
+          go get "golang.org/x/mobile/bind@${GOMOBILE_VERSION}"
+          # Avoid upstream init: it runs an unpinned gobind install and would overwrite the pinned binary; gomobile bind only requires $GOPATH/pkg/gomobile.
+          mkdir -p "$(go env GOPATH)/pkg/gomobile"
           mkdir -p ../android/app/libs
           gomobile bind \
             -javapkg=dev.lgwacker.colabtunnel \
             -target=android/arm64 \
             -androidapi 29 \
-            -ldflags="-s -w" \
+            -ldflags="${GOMOBILE_LDFLAGS}" \
             -o ../android/app/libs/colabtunnel.aar \
             ./mobile
+
+      - name: Verify 16 KB ELF alignment of gomobile AAR
+        if: steps.changes.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          AAR="android/app/libs/colabtunnel.aar"
+          if [ ! -f "$AAR" ]; then
+            echo "::error::Expected gomobile AAR not found at ${AAR}."
+            exit 1
+          fi
+
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+
+          python3 - "$AAR" "$TMPDIR" <<'PY'
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          aar_path = Path(sys.argv[1])
+          out_dir = Path(sys.argv[2])
+          entry_re = re.compile(r"^jni/[^/]+/libgojni\.so$")
+          with zipfile.ZipFile(aar_path) as zf:
+              members = sorted(name for name in zf.namelist() if entry_re.fullmatch(name))
+              if not members:
+                  print(f"::error::No jni/*/libgojni.so entries found in {aar_path}", file=sys.stderr)
+                  sys.exit(1)
+              for name in members:
+                  target = out_dir / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(zf.read(name))
+                  print(f"Extracted {name}")
+          PY
+
+          mapfile -t SO_FILES < <(find "$TMPDIR" -type f -name 'libgojni.so' | sort)
+          if [ "${#SO_FILES[@]}" -eq 0 ]; then
+            echo "::error::No libgojni.so files were extracted from ${AAR}."
+            exit 1
+          fi
+
+          NDK_OBJDUMP="${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$NDK_OBJDUMP" ]; then
+            VERIFY_MODE="objdump"
+            echo "Using NDK llvm-objdump at ${NDK_OBJDUMP}"
+          elif command -v readelf >/dev/null 2>&1; then
+            VERIFY_MODE="readelf"
+            echo "NDK llvm-objdump not available at ${NDK_OBJDUMP}; falling back to readelf."
+          else
+            echo "::error::Neither NDK llvm-objdump (${NDK_OBJDUMP}) nor readelf is available to verify 16 KB ELF alignment."
+            exit 1
+          fi
+
+          DUMP_INDEX=0
+          for SO_FILE in "${SO_FILES[@]}"; do
+            DUMP_INDEX=$((DUMP_INDEX + 1))
+            DUMP_FILE="${TMPDIR}/program-headers-${DUMP_INDEX}.txt"
+            if [ "$VERIFY_MODE" = "objdump" ]; then
+              "$NDK_OBJDUMP" -p "$SO_FILE" > "$DUMP_FILE"
+            else
+              readelf -lW "$SO_FILE" > "$DUMP_FILE"
+            fi
+            python3 - "$VERIFY_MODE" "$SO_FILE" "$DUMP_FILE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          mode, so_path, dump_path = sys.argv[1:4]
+          text = Path(dump_path).read_text(encoding="utf-8", errors="replace")
+          alignments = []
+          for line in text.splitlines():
+              if not re.match(r"^\s*LOAD\b", line):
+                  continue
+              if mode == "objdump":
+                  match = re.search(r"align\s+2\*\*(\d+)", line)
+                  if not match:
+                      print(f"::error::{so_path}: LOAD segment has no parseable align 2**N field: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+                  exponent = int(match.group(1))
+                  alignment = 1 << exponent
+                  if exponent < 14:
+                      print(f"::error::{so_path}: LOAD segment alignment 2**{exponent} ({alignment} bytes) is below 16384 bytes: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+              else:
+                  tokens = line.split()
+                  try:
+                      alignment = int(tokens[-1], 16)
+                  except (IndexError, ValueError):
+                      print(f"::error::{so_path}: LOAD segment has no parseable hex alignment column: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+                  if alignment < 16384:
+                      print(f"::error::{so_path}: LOAD segment alignment 0x{alignment:x} ({alignment} bytes) is below 16384 bytes: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+              alignments.append(alignment)
+
+          if not alignments:
+              print(f"::error::{so_path}: no LOAD program header segments found.", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified {so_path}: LOAD alignments = {[hex(a) for a in alignments]} ({alignments})")
+          PY
+          done
 
       - name: Set up Gradle 8.10.2
         if: steps.changes.outputs.should_run == 'true'
@@ -256,7 +369,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}-v1
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}-v2
 
       - name: Run Layer 1 unit tests and assemble debug APK
         id: layer1
@@ -497,6 +610,19 @@ jobs:
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+      - name: Run Android Lint (lintDebug)
+        if: steps.changes.outputs.should_run == 'true'
+        run: gradle -p android lintDebug
+
+      - name: Upload Android Lint report
+        if: always() && steps.changes.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: android/app/build/reports/lint-results-debug.*
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Probe release signing secrets
         id: signing
         if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.changes.outputs.should_run == 'true'
@@ -544,6 +670,57 @@ jobs:
       - name: Remove decoded release keystore
         if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true' && steps.changes.outputs.should_run == 'true' }}
         run: rm -f "${{ runner.temp }}/release.keystore"
+
+      - name: Assemble unsigned release APK (R8 verification)
+        if: steps.changes.outputs.should_run == 'true' && !((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true')
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          gradle -p android -PversionName="$VERSION_NAME" -PversionCode="$VERSION_CODE" assembleRelease
+
+          APK_DIR="android/app/build/outputs/apk/release"
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::Release APK output directory not found at ${APK_DIR}."
+            exit 1
+          fi
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one release APK in ${APK_DIR}, found ${#APKS[@]}."
+            exit 1
+          fi
+          echo "Assembled unsigned release APK with R8 minify/shrinkResources: ${APKS[0]}"
+
+      - name: Verify 16 KB APK zipalign (debug & release)
+        if: steps.changes.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::ANDROID_HOME is not set; cannot locate zipalign."
+            exit 1
+          fi
+          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+          if [ ! -x "$ZIPALIGN" ]; then
+            echo "::error::zipalign not found or not executable at ${ZIPALIGN}."
+            exit 1
+          fi
+
+          for APK_DIR in android/app/build/outputs/apk/debug android/app/build/outputs/apk/release; do
+            if [ ! -d "$APK_DIR" ]; then
+              echo "::error::APK output directory not found: ${APK_DIR}."
+              exit 1
+            fi
+            mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | sort)
+            if [ "${#APKS[@]}" -eq 0 ]; then
+              echo "::error::No APK files found in ${APK_DIR}."
+              exit 1
+            fi
+            for APK in "${APKS[@]}"; do
+              echo "Verifying 16 KB page alignment for ${APK}..."
+              "$ZIPALIGN" -v -c -P 16 4 "$APK"
+            done
+          done
 
       - name: Upload release APK
         if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.enabled == 'true' && steps.changes.outputs.should_run == 'true'
@@ -646,7 +823,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: android/app/libs/colabtunnel.aar
-          key: ${{ runner.os }}-aar-amd64-${{ hashFiles('core/**') }}-v1
+          key: ${{ runner.os }}-aar-amd64-${{ env.ANDROID_NDK_VERSION }}-${{ env.GOMOBILE_VERSION }}-${{ env.GOMOBILE_LDFLAGS_CACHE_KEY }}-${{ hashFiles('core/**') }}-v2
 
       - name: Configure Android SDK paths
         if: steps.changes.outputs.should_run == 'true'
@@ -660,8 +837,8 @@ jobs:
           {
             echo "ANDROID_HOME=${ANDROID_SDK}"
             echo "ANDROID_SDK_ROOT=${ANDROID_SDK}"
-            echo "ANDROID_NDK_HOME=${ANDROID_SDK}/ndk/27.2.12479018"
-            echo "ANDROID_NDK_ROOT=${ANDROID_SDK}/ndk/27.2.12479018"
+            echo "ANDROID_NDK_HOME=${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
+            echo "ANDROID_NDK_ROOT=${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
           } >> "$GITHUB_ENV"
           echo "Android SDK root: ${ANDROID_SDK}"
 
@@ -685,8 +862,8 @@ jobs:
           fi
           export ANDROID_HOME="$ANDROID_SDK"
           export ANDROID_SDK_ROOT="$ANDROID_SDK"
-          export ANDROID_NDK_HOME="${ANDROID_SDK}/ndk/27.2.12479018"
-          export ANDROID_NDK_ROOT="${ANDROID_SDK}/ndk/27.2.12479018"
+          export ANDROID_NDK_HOME="${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
+          export ANDROID_NDK_ROOT="${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}"
           {
             echo "ANDROID_HOME=${ANDROID_HOME}"
             echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}"
@@ -724,8 +901,8 @@ jobs:
           if [ ! -d "${ANDROID_SDK}/build-tools/35.0.0" ]; then
             MISSING_PACKAGES+=("build-tools;35.0.0")
           fi
-          if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/27.2.12479018" ]; then
-            MISSING_PACKAGES+=("ndk;27.2.12479018")
+          if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}" ]; then
+            MISSING_PACKAGES+=("ndk;${ANDROID_NDK_VERSION}")
           fi
           if [ ! -x "${ANDROID_SDK}/platform-tools/adb" ]; then
             MISSING_PACKAGES+=("platform-tools")
@@ -775,14 +952,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.GOMOBILE_BIN }}
-          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-v1
+          key: ${{ runner.os }}-gomobile-gobind-go-${{ steps.go.outputs.go-version }}-${{ env.GOMOBILE_VERSION }}-v2
 
       - name: Install gomobile and gobind
         if: steps.changes.outputs.should_run == 'true' && steps.aar_cache.outputs.cache-hit != 'true'
         run: |
           if ! command -v gomobile >/dev/null 2>&1 || ! command -v gobind >/dev/null 2>&1; then
-            go install golang.org/x/mobile/cmd/gomobile@latest
-            go install golang.org/x/mobile/cmd/gobind@latest
+            go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+            go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
           else
             echo "gomobile and gobind are already available; skipping go install."
           fi
@@ -792,15 +969,119 @@ jobs:
         working-directory: core
         run: |
           # Keep core/go.mod clean in the repo: only this ephemeral CI checkout gains the bind module.
-          go get golang.org/x/mobile/bind@latest
-          gomobile init
+          go get "golang.org/x/mobile/bind@${GOMOBILE_VERSION}"
+          # Avoid upstream init: it runs an unpinned gobind install and would overwrite the pinned binary; gomobile bind only requires $GOPATH/pkg/gomobile.
+          mkdir -p "$(go env GOPATH)/pkg/gomobile"
           mkdir -p ../android/app/libs
           gomobile bind \
             -javapkg=dev.lgwacker.colabtunnel \
             -target=android/amd64 \
             -androidapi 29 \
+            -ldflags="${GOMOBILE_LDFLAGS}" \
             -o ../android/app/libs/colabtunnel.aar \
             ./mobile
+
+      - name: Verify 16 KB ELF alignment of gomobile AAR
+        if: steps.changes.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          AAR="android/app/libs/colabtunnel.aar"
+          if [ ! -f "$AAR" ]; then
+            echo "::error::Expected gomobile AAR not found at ${AAR}."
+            exit 1
+          fi
+
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+
+          python3 - "$AAR" "$TMPDIR" <<'PY'
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          aar_path = Path(sys.argv[1])
+          out_dir = Path(sys.argv[2])
+          entry_re = re.compile(r"^jni/[^/]+/libgojni\.so$")
+          with zipfile.ZipFile(aar_path) as zf:
+              members = sorted(name for name in zf.namelist() if entry_re.fullmatch(name))
+              if not members:
+                  print(f"::error::No jni/*/libgojni.so entries found in {aar_path}", file=sys.stderr)
+                  sys.exit(1)
+              for name in members:
+                  target = out_dir / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(zf.read(name))
+                  print(f"Extracted {name}")
+          PY
+
+          mapfile -t SO_FILES < <(find "$TMPDIR" -type f -name 'libgojni.so' | sort)
+          if [ "${#SO_FILES[@]}" -eq 0 ]; then
+            echo "::error::No libgojni.so files were extracted from ${AAR}."
+            exit 1
+          fi
+
+          NDK_OBJDUMP="${ANDROID_NDK_HOME:-}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$NDK_OBJDUMP" ]; then
+            VERIFY_MODE="objdump"
+            echo "Using NDK llvm-objdump at ${NDK_OBJDUMP}"
+          elif command -v readelf >/dev/null 2>&1; then
+            VERIFY_MODE="readelf"
+            echo "NDK llvm-objdump not available at ${NDK_OBJDUMP}; falling back to readelf."
+          else
+            echo "::error::Neither NDK llvm-objdump (${NDK_OBJDUMP}) nor readelf is available to verify 16 KB ELF alignment."
+            exit 1
+          fi
+
+          DUMP_INDEX=0
+          for SO_FILE in "${SO_FILES[@]}"; do
+            DUMP_INDEX=$((DUMP_INDEX + 1))
+            DUMP_FILE="${TMPDIR}/program-headers-${DUMP_INDEX}.txt"
+            if [ "$VERIFY_MODE" = "objdump" ]; then
+              "$NDK_OBJDUMP" -p "$SO_FILE" > "$DUMP_FILE"
+            else
+              readelf -lW "$SO_FILE" > "$DUMP_FILE"
+            fi
+            python3 - "$VERIFY_MODE" "$SO_FILE" "$DUMP_FILE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          mode, so_path, dump_path = sys.argv[1:4]
+          text = Path(dump_path).read_text(encoding="utf-8", errors="replace")
+          alignments = []
+          for line in text.splitlines():
+              if not re.match(r"^\s*LOAD\b", line):
+                  continue
+              if mode == "objdump":
+                  match = re.search(r"align\s+2\*\*(\d+)", line)
+                  if not match:
+                      print(f"::error::{so_path}: LOAD segment has no parseable align 2**N field: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+                  exponent = int(match.group(1))
+                  alignment = 1 << exponent
+                  if exponent < 14:
+                      print(f"::error::{so_path}: LOAD segment alignment 2**{exponent} ({alignment} bytes) is below 16384 bytes: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+              else:
+                  tokens = line.split()
+                  try:
+                      alignment = int(tokens[-1], 16)
+                  except (IndexError, ValueError):
+                      print(f"::error::{so_path}: LOAD segment has no parseable hex alignment column: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+                  if alignment < 16384:
+                      print(f"::error::{so_path}: LOAD segment alignment 0x{alignment:x} ({alignment} bytes) is below 16384 bytes: {line.strip()}", file=sys.stderr)
+                      sys.exit(1)
+              alignments.append(alignment)
+
+          if not alignments:
+              print(f"::error::{so_path}: no LOAD program header segments found.", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified {so_path}: LOAD alignments = {[hex(a) for a in alignments]} ({alignments})")
+          PY
+          done
 
       - name: Set up Gradle 8.10.2
         if: steps.changes.outputs.should_run == 'true'
