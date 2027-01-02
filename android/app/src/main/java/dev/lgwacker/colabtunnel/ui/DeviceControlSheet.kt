@@ -479,23 +479,21 @@ fun DeviceControlSheet(
     var auditErrorMessage by remember { mutableStateOf<String?>(null) }
     var auditRefreshKey by remember { mutableIntStateOf(0) }
 
-    val packageTextFieldColors = remember {
-        OutlinedTextFieldDefaults.colors(
-            focusedTextColor = TunnelColors.TextPrimary,
-            unfocusedTextColor = TunnelColors.TextPrimary,
-            disabledTextColor = TunnelColors.TextMuted,
-            focusedContainerColor = TunnelColors.Background,
-            unfocusedContainerColor = TunnelColors.Background,
-            disabledContainerColor = TunnelColors.Background,
-            cursorColor = TunnelColors.TextPrimary,
-            focusedBorderColor = TunnelColors.TextPrimary,
-            unfocusedBorderColor = TunnelColors.BorderControl,
-            disabledBorderColor = TunnelColors.BorderSubtle,
-            focusedLabelColor = TunnelColors.TextSecondary,
-            unfocusedLabelColor = TunnelColors.TextMuted,
-            disabledLabelColor = TunnelColors.TextMuted,
-        )
-    }
+    val packageTextFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = TunnelColors.TextPrimary,
+        unfocusedTextColor = TunnelColors.TextPrimary,
+        disabledTextColor = TunnelColors.TextMuted,
+        focusedContainerColor = TunnelColors.Background,
+        unfocusedContainerColor = TunnelColors.Background,
+        disabledContainerColor = TunnelColors.Background,
+        cursorColor = TunnelColors.TextPrimary,
+        focusedBorderColor = TunnelColors.TextPrimary,
+        unfocusedBorderColor = TunnelColors.BorderControl,
+        disabledBorderColor = TunnelColors.BorderSubtle,
+        focusedLabelColor = TunnelColors.TextSecondary,
+        unfocusedLabelColor = TunnelColors.TextMuted,
+        disabledLabelColor = TunnelColors.TextMuted,
+    )
 
     LaunchedEffect(Unit) {
         val snapshot = withContext(Dispatchers.IO) {
