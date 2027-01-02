@@ -1,12 +1,18 @@
 package dev.lgwacker.colabtunnel.updater
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageInstaller
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import dev.lgwacker.colabtunnel.BuildConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -98,7 +104,23 @@ sealed class UpdateUiState {
         val needsPermission: Boolean = false,
         val infoMessage: String? = null,
     ) : UpdateUiState()
+    data class Installing(
+        val release: ReleaseInfo,
+        val message: String = "Instalando atualização...",
+    ) : UpdateUiState()
     data class Error(val message: String) : UpdateUiState()
+}
+
+sealed class UpdateInstallState {
+    data object Idle : UpdateInstallState()
+    data class Installing(val sessionId: Int = -1) : UpdateInstallState()
+    data object PendingUserAction : UpdateInstallState()
+    data object Succeeded : UpdateInstallState()
+    data class Failed(
+        val statusCode: Int,
+        val message: String,
+        val isAborted: Boolean = false,
+    ) : UpdateInstallState()
 }
 
 private class UpdateException(message: String) : IOException(message)
@@ -127,6 +149,28 @@ object AppUpdater {
     private val SHA256_SUMS_LINE_REGEX = Regex("^([0-9a-fA-F]{64})\\s+\\*?(.+)$")
     private val REDIRECT_HTTP_CODES = setOf(301, 302, 303, 307, 308)
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+    private val _installState = MutableStateFlow<UpdateInstallState>(UpdateInstallState.Idle)
+    val installStateFlow: StateFlow<UpdateInstallState> = _installState.asStateFlow()
+
+    internal var canInstallPackagesOverride: ((Context) -> Boolean)? = null
+    internal var packageInstallerSessionInstallerOverride: ((Context, File) -> Unit)? = null
+    internal var actionViewFallbackOverride: ((Context, File) -> InstallLaunchResult)? = null
+
+    fun resetInstallState() {
+        _installState.value = UpdateInstallState.Idle
+    }
+
+    internal fun updateInstallState(state: UpdateInstallState) {
+        _installState.value = state
+    }
+
+    internal fun resetTestHooks() {
+        canInstallPackagesOverride = null
+        packageInstallerSessionInstallerOverride = null
+        actionViewFallbackOverride = null
+        resetInstallState()
+    }
 
     fun parseSemVer(raw: String?): SemVer? = SemVer.parse(raw)
 
@@ -465,9 +509,40 @@ object AppUpdater {
         }
     }
 
+    internal fun buildSessionParams(
+        context: Context,
+        apkSizeBytes: Long,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): PackageInstaller.SessionParams {
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(context.packageName)
+        params.setSize(apkSizeBytes)
+        if (sdkInt >= Build.VERSION_CODES.S && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        return params
+    }
+
+    internal fun createInstallStatusPendingIntent(
+        context: Context,
+        sessionId: Int,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): PendingIntent {
+        val statusIntent = Intent(context, UpdateInstallReceiver::class.java).apply {
+            action = UpdateInstallReceiver.ACTION_INSTALL_STATUS
+            putExtra(UpdateInstallReceiver.EXTRA_SESSION_ID, sessionId)
+        }
+        var flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if (sdkInt >= Build.VERSION_CODES.S && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            flags = flags or PendingIntent.FLAG_MUTABLE
+        }
+        return PendingIntent.getBroadcast(context, sessionId, statusIntent, flags)
+    }
+
     fun canInstallPackages(context: Context): Boolean {
         return try {
-            context.packageManager.canRequestPackageInstalls()
+            val override = canInstallPackagesOverride
+            if (override != null) override(context) else context.packageManager.canRequestPackageInstalls()
         } catch (_: Exception) {
             false
         }
@@ -513,6 +588,77 @@ object AppUpdater {
             } else {
                 InstallLaunchResult.Error(
                     "Não foi possível abrir as configurações de permissão de instalação.",
+                )
+            }
+        }
+        return try {
+            installViaPackageInstallerSession(context, apkFile)
+            InstallLaunchResult.LaunchedInstaller
+        } catch (_: Exception) {
+            resetInstallState()
+            installViaActionViewFallback(context, apkFile)
+        }
+    }
+
+    private fun installViaPackageInstallerSession(context: Context, apkFile: File) {
+        val override = packageInstallerSessionInstallerOverride
+        if (override != null) {
+            override(context, apkFile)
+            return
+        }
+        val packageInstaller = context.packageManager.packageInstaller
+        val apkLength = apkFile.length()
+        val params = buildSessionParams(context, apkLength)
+        var sessionId = -1
+        var session: PackageInstaller.Session? = null
+        var committed = false
+        try {
+            sessionId = packageInstaller.createSession(params)
+            val activeSession = packageInstaller.openSession(sessionId)
+            session = activeSession
+            FileInputStream(apkFile).use { input ->
+                activeSession.openWrite("colabtunnel-update.apk", 0L, apkLength).use { output ->
+                    val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                    }
+                    output.flush()
+                    activeSession.fsync(output)
+                }
+            }
+            val statusPendingIntent = createInstallStatusPendingIntent(context, sessionId)
+            updateInstallState(UpdateInstallState.Installing(sessionId))
+            activeSession.commit(statusPendingIntent.intentSender)
+            committed = true
+            runCatching { activeSession.close() }
+            runCatching { apkFile.delete() }
+        } catch (e: Exception) {
+            if (!committed) {
+                runCatching { session?.close() }
+                if (sessionId != -1) {
+                    runCatching { packageInstaller.abandonSession(sessionId) }
+                }
+                resetInstallState()
+            }
+            throw e
+        } finally {
+            runCatching { session?.close() }
+        }
+    }
+
+    private fun installViaActionViewFallback(context: Context, apkFile: File): InstallLaunchResult {
+        val override = actionViewFallbackOverride
+        if (override != null) {
+            return try {
+                override(context, apkFile)
+            } catch (e: Exception) {
+                InstallLaunchResult.Error(
+                    "Não foi possível iniciar o instalador: ${
+                        e.message?.takeIf { it.isNotBlank() } ?: "erro desconhecido"
+                    }",
                 )
             }
         }

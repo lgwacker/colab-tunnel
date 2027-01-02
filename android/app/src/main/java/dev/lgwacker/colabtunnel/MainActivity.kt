@@ -50,6 +50,7 @@ import dev.lgwacker.colabtunnel.updater.DownloadAndVerifyResult
 import dev.lgwacker.colabtunnel.updater.InstallLaunchResult
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateCheckResult
+import dev.lgwacker.colabtunnel.updater.UpdateInstallState
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -152,6 +153,7 @@ private fun ColabTunnelApp(
     val isServiceRunning by serviceClient.isRunningFlow.collectAsStateWithLifecycle()
     val quotasState by serviceClient.quotasFlow.collectAsStateWithLifecycle()
     val deviceControlState by serviceClient.deviceControlFlow.collectAsStateWithLifecycle()
+    val installState by AppUpdater.installStateFlow.collectAsStateWithLifecycle()
 
     var destination by remember { mutableStateOf(AppDestination.LOADING) }
     var onboardingError by remember { mutableStateOf<String?>(null) }
@@ -229,43 +231,70 @@ private fun ColabTunnelApp(
     }
 
     fun launchInstall(release: ReleaseInfo, apkFile: File) {
-        val result = try {
-            AppUpdater.installVerifiedApk(appContext, apkFile)
-        } catch (e: Exception) {
-            InstallLaunchResult.Error(e.message ?: "Falha ao abrir o instalador do Android")
-        }
-        when (result) {
-            is InstallLaunchResult.LaunchedInstaller -> {
-                updateState = UpdateUiState.ReadyToInstall(
-                    release = release,
-                    apkFile = apkFile,
-                    needsPermission = false,
-                    infoMessage = "Instalador do Android aberto.",
-                )
+        if (updateState is UpdateUiState.Installing) return
+        AppUpdater.resetInstallState()
+        updateState = UpdateUiState.Installing(release, "Instalando atualização...")
+        updaterScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    AppUpdater.installVerifiedApk(appContext, apkFile)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    InstallLaunchResult.Error(e.message ?: "Falha ao abrir o instalador do Android")
+                }
             }
-            is InstallLaunchResult.NeedsUnknownSourcesPermission -> {
-                updateState = UpdateUiState.ReadyToInstall(
-                    release = release,
-                    apkFile = apkFile,
-                    needsPermission = true,
-                    infoMessage = "Ative 'Permitir desta fonte' para o Colab Tunnel e volte para concluir a instalação.",
-                )
-            }
-            is InstallLaunchResult.Error -> {
-                updateState = UpdateUiState.Available(release, errorMessage = result.message)
+            when (result) {
+                is InstallLaunchResult.LaunchedInstaller -> {
+                    when (AppUpdater.installStateFlow.value) {
+                        UpdateInstallState.Idle -> {
+                            updateState = UpdateUiState.ReadyToInstall(
+                                release = release,
+                                apkFile = apkFile,
+                                needsPermission = false,
+                                infoMessage = "Instalador do Android aberto.",
+                            )
+                        }
+                        is UpdateInstallState.Installing -> {
+                            updateState = UpdateUiState.Installing(release, "Instalando atualização...")
+                        }
+                        // PendingUserAction, Succeeded, Failed: receiver/LaunchedEffect já assumiu o estado.
+                        else -> Unit
+                    }
+                }
+                is InstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                    updateState = UpdateUiState.ReadyToInstall(
+                        release = release,
+                        apkFile = apkFile,
+                        needsPermission = true,
+                        infoMessage = "Ative 'Permitir desta fonte' para o Colab Tunnel e volte para concluir a instalação.",
+                    )
+                }
+                is InstallLaunchResult.Error -> {
+                    updateState = UpdateUiState.Available(release, errorMessage = result.message)
+                }
             }
         }
     }
 
     fun checkUpdates(force: Boolean) {
         val current = updateState
-        if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading) return
+        if (
+            current is UpdateUiState.Checking ||
+            current is UpdateUiState.Downloading ||
+            current is UpdateUiState.Installing
+        ) {
+            return
+        }
         // Silent background check only runs from a clean Idle state so it never clobbers
         // an already-shown result (Available, UpToDate, ReadyToInstall, Error).
         if (!force && current !is UpdateUiState.Idle) return
         updateCheckToken[0] += 1
         val token = updateCheckToken[0]
-        if (force) updateState = UpdateUiState.Checking
+        if (force) {
+            AppUpdater.resetInstallState()
+            updateState = UpdateUiState.Checking
+        }
         updaterScope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
@@ -293,7 +322,14 @@ private fun ColabTunnelApp(
     }
 
     fun startDownloadAndInstall(release: ReleaseInfo) {
-        if (updateState is UpdateUiState.Downloading) return
+        if (
+            updateState is UpdateUiState.Checking ||
+            updateState is UpdateUiState.Downloading ||
+            updateState is UpdateUiState.Installing
+        ) {
+            return
+        }
+        AppUpdater.resetInstallState()
         updateState = UpdateUiState.Downloading(
             release = release,
             progress = null,
@@ -347,6 +383,42 @@ private fun ColabTunnelApp(
                 needsPermission = false,
                 infoMessage = "Permissão concedida. Toque em Instalar para concluir.",
             )
+        }
+    }
+
+    LaunchedEffect(installState) {
+        val release = when (val current = updateState) {
+            is UpdateUiState.Available -> current.release
+            is UpdateUiState.Downloading -> current.release
+            is UpdateUiState.ReadyToInstall -> current.release
+            is UpdateUiState.Installing -> current.release
+            else -> null
+        }
+        when (val state = installState) {
+            is UpdateInstallState.Installing -> {
+                if (release != null) {
+                    updateState = UpdateUiState.Installing(release, "Instalando atualização...")
+                }
+            }
+            UpdateInstallState.PendingUserAction -> {
+                if (release != null) {
+                    updateState = UpdateUiState.Installing(
+                        release,
+                        "Confirme a atualização na janela do Android...",
+                    )
+                }
+            }
+            UpdateInstallState.Succeeded -> {
+                updateState = UpdateUiState.UpToDate(latestTag = release?.tagName)
+            }
+            is UpdateInstallState.Failed -> {
+                if (release != null) {
+                    updateState = UpdateUiState.Available(release, errorMessage = state.message)
+                } else {
+                    updateState = UpdateUiState.Error(state.message)
+                }
+            }
+            UpdateInstallState.Idle -> Unit
         }
     }
 

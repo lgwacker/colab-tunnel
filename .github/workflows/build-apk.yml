@@ -188,11 +188,11 @@ jobs:
           fi
 
           MISSING_PACKAGES=()
-          if [ ! -d "${ANDROID_SDK}/platforms/android-35" ]; then
-            MISSING_PACKAGES+=("platforms;android-35")
+          if [ ! -d "${ANDROID_SDK}/platforms/android-36" ]; then
+            MISSING_PACKAGES+=("platforms;android-36")
           fi
-          if [ ! -d "${ANDROID_SDK}/build-tools/35.0.0" ]; then
-            MISSING_PACKAGES+=("build-tools;35.0.0")
+          if [ ! -d "${ANDROID_SDK}/build-tools/36.0.0" ]; then
+            MISSING_PACKAGES+=("build-tools;36.0.0")
           fi
           if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}" ]; then
             MISSING_PACKAGES+=("ndk;${ANDROID_NDK_VERSION}")
@@ -358,18 +358,18 @@ jobs:
           PY
           done
 
-      - name: Set up Gradle 8.10.2
+      - name: Set up Gradle 8.13
         if: steps.changes.outputs.should_run == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: '8.13'
 
       - name: Cache Robolectric runtime jars
         if: steps.changes.outputs.should_run == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.m2/repository/org/robolectric
-          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}-v2
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts', 'android/gradle/libs.versions.toml') }}-v2
 
       - name: Run Layer 1 unit tests and assemble debug APK
         id: layer1
@@ -700,7 +700,7 @@ jobs:
             echo "::error::ANDROID_HOME is not set; cannot locate zipalign."
             exit 1
           fi
-          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+          ZIPALIGN="${ANDROID_HOME}/build-tools/36.0.0/zipalign"
           if [ ! -x "$ZIPALIGN" ]; then
             echo "::error::zipalign not found or not executable at ${ZIPALIGN}."
             exit 1
@@ -895,11 +895,11 @@ jobs:
 
           SYSTEM_IMAGE_DIR="${ANDROID_SDK}/system-images/android-37.0/google_apis/x86_64"
           MISSING_PACKAGES=()
-          if [ ! -d "${ANDROID_SDK}/platforms/android-35" ]; then
-            MISSING_PACKAGES+=("platforms;android-35")
+          if [ ! -d "${ANDROID_SDK}/platforms/android-36" ]; then
+            MISSING_PACKAGES+=("platforms;android-36")
           fi
-          if [ ! -d "${ANDROID_SDK}/build-tools/35.0.0" ]; then
-            MISSING_PACKAGES+=("build-tools;35.0.0")
+          if [ ! -d "${ANDROID_SDK}/build-tools/36.0.0" ]; then
+            MISSING_PACKAGES+=("build-tools;36.0.0")
           fi
           if [ "${AAR_CACHE_HIT:-}" != "true" ] && [ ! -d "${ANDROID_SDK}/ndk/${ANDROID_NDK_VERSION}" ]; then
             MISSING_PACKAGES+=("ndk;${ANDROID_NDK_VERSION}")
@@ -1083,11 +1083,11 @@ jobs:
           PY
           done
 
-      - name: Set up Gradle 8.10.2
+      - name: Set up Gradle 8.13
         if: steps.changes.outputs.should_run == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: '8.13'
 
       - name: Run Android emulator E2E
         if: steps.changes.outputs.should_run == 'true'
