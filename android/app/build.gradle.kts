@@ -36,9 +36,11 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
 
-        resourceConfigurations += listOf("pt", "en")
-
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    androidResources {
+        localeFilters += listOf("pt", "en")
     }
 
     signingConfigs {
