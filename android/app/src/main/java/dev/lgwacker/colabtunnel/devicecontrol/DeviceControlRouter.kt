@@ -28,6 +28,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /** Host used by [DeviceControlRouter] to show/cancel approval and feedback notifications. */
 interface DeviceControlApprovalHost {
@@ -71,9 +72,35 @@ class DeviceControlRouter(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gate: DeviceControlGate get() = DeviceControlBridge.gate
     private val lastTier3FeedbackElapsedMs = AtomicLong(Long.MIN_VALUE)
+    private val requestLock = ReentrantLock()
 
     @Volatile
     private var lastSourcePackage: String = ""
+
+    private fun <T> withRequestLock(block: () -> T): T {
+        requestLock.lock()
+        try {
+            return block()
+        } finally {
+            requestLock.unlock()
+        }
+    }
+
+    /**
+     * Releases every [requestLock] hold owned by the current thread before running
+     * [block] and restores the exact hold count afterwards. Used around blocking
+     * Tier 2 approval waits so parallel HTTP requests (including `GET /v1/status`)
+     * are never blocked while the user decides.
+     */
+    private fun <T> releaseRequestLockFor(block: () -> T): T {
+        val held = if (requestLock.isHeldByCurrentThread) requestLock.holdCount else 0
+        repeat(held) { requestLock.unlock() }
+        try {
+            return block()
+        } finally {
+            repeat(held) { requestLock.lock() }
+        }
+    }
 
     internal fun handleRequest(
         method: String,
@@ -703,6 +730,14 @@ class DeviceControlRouter(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
         windowPackage: String? = null,
+    ): RouteResult = withRequestLock {
+        handleUiTreeLocked(service, customBlocked, windowPackage)
+    }
+
+    private fun handleUiTreeLocked(
+        service: DeviceControlAccessibilityService,
+        customBlocked: Collection<String>,
+        windowPackage: String?,
     ): RouteResult {
         val requested = windowPackage?.trim()?.takeIf { it.isNotEmpty() }
         val tree = service.capturePrunedUiTree(requested, customBlocked)
@@ -870,6 +905,13 @@ class DeviceControlRouter(
     )
 
     private fun handleScreenshot(
+        service: DeviceControlAccessibilityService,
+        customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleScreenshotLocked(service, customBlocked)
+    }
+
+    private fun handleScreenshotLocked(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
     ): RouteResult {
@@ -1163,7 +1205,7 @@ class DeviceControlRouter(
             var matchedTree: PrunedUiTree? = null
             var matchedNode: PrunedUiNode? = null
             var blockedResult: RouteResult? = null
-            val found = service.waitForCondition(waitMs) {
+            fun evaluateSemanticWait(): Boolean {
                 when (
                     val auth = captureAuthorizedUiTree(
                         service = service,
@@ -1176,19 +1218,24 @@ class DeviceControlRouter(
                     is UiTreeAuthorization.Denied -> {
                         if (auth.result.outcome == AuditOutcome.BLOCKED_TIER3) {
                             blockedResult = auth.result
-                            return@waitForCondition true
+                            return true
                         }
-                        return@waitForCondition false
+                        return false
                     }
                     is UiTreeAuthorization.Allowed -> {
                         val candidate = DeviceControlSelectors.selectNode(auth.tree.nodes, selector)
                         if (candidate != null) {
                             matchedTree = auth.tree
                             matchedNode = candidate
-                            return@waitForCondition true
+                            return true
                         }
-                        return@waitForCondition false
+                        return false
                     }
+                }
+            }
+            val found = releaseRequestLockFor {
+                service.waitForCondition(waitMs) {
+                    withRequestLock { evaluateSemanticWait() }
                 }
             }
             val blocked = blockedResult
@@ -1308,6 +1355,14 @@ class DeviceControlRouter(
     }
 
     private fun handleClick(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleClickLocked(service, json, customBlocked)
+    }
+
+    private fun handleClickLocked(
         service: DeviceControlAccessibilityService,
         json: JSONObject,
         customBlocked: Collection<String>,
@@ -1512,6 +1567,52 @@ class DeviceControlRouter(
         return null
     }
 
+    private fun staleTargetResult(
+        service: DeviceControlAccessibilityService,
+        targetPackage: String,
+        summary: String,
+    ): RouteResult {
+        service.clearNodeCache()
+        return errorResult(
+            statusCode = 409,
+            code = CODE_STALE_TARGET,
+            message = "O alvo mudou durante a aprovação; capture a tela novamente",
+            outcome = AuditOutcome.ERROR,
+            targetPackage = targetPackage,
+            summary = summary,
+        )
+    }
+
+    private fun matchesCapturedTarget(
+        identity: CachedNodeIdentity,
+        packageName: String,
+        node: PrunedUiNode,
+    ): Boolean {
+        if (packageName != identity.packageName) return false
+        if (node.className != identity.className) return false
+        if (node.viewId != identity.viewId) return false
+        return boundsMatch(identity.bounds, node.bounds)
+    }
+
+    private fun boundsMatch(rect: Rect, bounds: List<Int>): Boolean =
+        bounds.size >= 4 &&
+            rect.left == bounds[0] &&
+            rect.top == bounds[1] &&
+            rect.right == bounds[2] &&
+            rect.bottom == bounds[3]
+
+    private fun findNodeMatchingTargetIdentity(
+        nodes: List<PrunedUiNode>,
+        identity: CachedNodeIdentity,
+        packageName: String,
+        preferredId: String?,
+    ): PrunedUiNode? {
+        if (packageName != identity.packageName) return null
+        val matches = nodes.filter { node -> matchesCapturedTarget(identity, packageName, node) }
+        if (matches.isEmpty()) return null
+        return matches.firstOrNull { preferredId != null && it.id == preferredId } ?: matches.first()
+    }
+
     private fun handleType(
         service: DeviceControlAccessibilityService,
         body: ByteArray?,
@@ -1524,6 +1625,15 @@ class DeviceControlRouter(
     }
 
     private fun handleType(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
+        tier: DeviceControlTier,
+    ): RouteResult = withRequestLock {
+        handleTypeLocked(service, json, customBlocked, tier)
+    }
+
+    private fun handleTypeLocked(
         service: DeviceControlAccessibilityService,
         json: JSONObject,
         customBlocked: Collection<String>,
@@ -1581,12 +1691,26 @@ class DeviceControlRouter(
                     summary = "type nó inválido",
                 )
             }
-            val approval = requireApprovalIfNeeded(
-                tier = tier,
-                targetPackage = tree.packageName,
-                actionName = "type",
-                summary = "Digitar em ${tree.packageName}: \"$preview\"",
-            )
+            val targetIdentity = service.cachedNodeIdentity(matched.id)
+            if (targetIdentity == null || targetIdentity.packageName != tree.packageName) {
+                service.clearNodeCache()
+                return errorResult(
+                    statusCode = 403,
+                    code = DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                    message = "Nó não pertence à janela ativa",
+                    outcome = AuditOutcome.BLOCKED_TIER3,
+                    targetPackage = tree.packageName,
+                    summary = "type nó inválido",
+                )
+            }
+            val approval = releaseRequestLockFor {
+                requireApprovalIfNeeded(
+                    tier = tier,
+                    targetPackage = tree.packageName,
+                    actionName = "type",
+                    summary = "Digitar em ${tree.packageName}: \"$preview\"",
+                )
+            }
             val sessionGranted = when (approval) {
                 is ApprovalOutcome.Allowed -> approval.sessionGranted
                 is ApprovalOutcome.Denied -> return approval.result
@@ -1603,14 +1727,72 @@ class DeviceControlRouter(
                 sessionGranted = sessionGranted,
             )
             if (reauthFailure != null) return reauthFailure
-            val ok = service.typeText(matched.id, textValue, clear, windowPackage)
+            val prompted = !sessionGranted && gate.requiresTier2Confirmation()
+            val generationChanged = service.currentTreeGeneration() != targetIdentity.treeGeneration
+            var typeNodeId = matched.id
+            var typePackage = tree.packageName
+            var expectedGeneration = targetIdentity.treeGeneration
+            if (prompted || generationChanged) {
+                val freshTree = when (
+                    val auth = captureAuthorizedUiTree(
+                        service = service,
+                        customBlocked = customBlocked,
+                        windowPackage = windowPackage,
+                        isAction = true,
+                        actionName = "type",
+                    )
+                ) {
+                    is UiTreeAuthorization.Allowed -> auth.tree
+                    is UiTreeAuthorization.Denied -> {
+                        if (auth.result.outcome == AuditOutcome.BLOCKED_TIER3) {
+                            return auth.result
+                        }
+                        return staleTargetResult(
+                            service = service,
+                            targetPackage = targetIdentity.packageName,
+                            summary = "type árvore indisponível após aprovação",
+                        )
+                    }
+                }
+                val freshMatch = DeviceControlSelectors.selectNode(freshTree.nodes, selector)
+                if (freshMatch == null ||
+                    !matchesCapturedTarget(targetIdentity, freshTree.packageName, freshMatch)
+                ) {
+                    return staleTargetResult(
+                        service = service,
+                        targetPackage = targetIdentity.packageName,
+                        summary = "type alvo mudou após aprovação",
+                    )
+                }
+                val freshIdentity = service.cachedNodeIdentity(freshMatch.id)
+                if (freshIdentity == null ||
+                    freshIdentity.packageName != freshTree.packageName ||
+                    !matchesCapturedTarget(freshIdentity, freshTree.packageName, freshMatch)
+                ) {
+                    return staleTargetResult(
+                        service = service,
+                        targetPackage = freshTree.packageName,
+                        summary = "type alvo inválido após aprovação",
+                    )
+                }
+                typeNodeId = freshMatch.id
+                typePackage = freshTree.packageName
+                expectedGeneration = freshIdentity.treeGeneration
+            }
+            val ok = service.typeText(
+                typeNodeId,
+                textValue,
+                clear,
+                windowPackage,
+                expectedGeneration = expectedGeneration,
+            )
             if (!ok) {
                 return errorResult(
                     statusCode = 500,
                     code = CODE_ACTION_FAILED,
                     message = "Não foi possível digitar no campo selecionado",
                     outcome = AuditOutcome.ERROR,
-                    targetPackage = tree.packageName,
+                    targetPackage = typePackage,
                     summary = "type falhou (${textValue.length} chars)",
                 )
             }
@@ -1622,13 +1804,13 @@ class DeviceControlRouter(
                 append("type ${textValue.length} chars clear=$clear submit=$submit")
                 if (sessionGranted) append(" (aprovado na sessão)")
             }
-            return okResult(targetPackage = tree.packageName, summary = summary) {
+            return okResult(targetPackage = typePackage, summary = summary) {
                 put("action", "type")
                 put("typed_chars", textValue.length)
                 put("clear", clear)
                 put("submit", submit)
                 put("submitted", submitted)
-                put("node_id", matched.id)
+                put("node_id", typeNodeId)
             }
         }
         val active = when (
@@ -1643,7 +1825,7 @@ class DeviceControlRouter(
             is WindowAuthorization.Allowed -> auth.window
             is WindowAuthorization.Denied -> return auth.result
         }
-        if (nodeId != null) {
+        val targetIdentity: CachedNodeIdentity? = if (nodeId != null) {
             val nodePackage = service.cachedNodePackage(nodeId)
             if (nodePackage == null || nodePackage != active.packageName) {
                 service.clearNodeCache()
@@ -1656,13 +1838,30 @@ class DeviceControlRouter(
                     summary = "type nó inválido",
                 )
             }
+            val identity = service.cachedNodeIdentity(nodeId)
+            if (identity == null || identity.packageName != active.packageName) {
+                service.clearNodeCache()
+                return errorResult(
+                    statusCode = 403,
+                    code = DeviceControlGate.CODE_BLOCKED_SENSITIVE_APP,
+                    message = "Nó não pertence à janela ativa",
+                    outcome = AuditOutcome.BLOCKED_TIER3,
+                    targetPackage = active.packageName,
+                    summary = "type nó inválido",
+                )
+            }
+            identity
+        } else {
+            null
         }
-        val approval = requireApprovalIfNeeded(
-            tier = tier,
-            targetPackage = active.packageName,
-            actionName = "type",
-            summary = "Digitar em ${active.packageName}: \"$preview\"",
-        )
+        val approval = releaseRequestLockFor {
+            requireApprovalIfNeeded(
+                tier = tier,
+                targetPackage = active.packageName,
+                actionName = "type",
+                summary = "Digitar em ${active.packageName}: \"$preview\"",
+            )
+        }
         val sessionGranted = when (approval) {
             is ApprovalOutcome.Allowed -> approval.sessionGranted
             is ApprovalOutcome.Denied -> return approval.result
@@ -1679,14 +1878,86 @@ class DeviceControlRouter(
             sessionGranted = sessionGranted,
         )
         if (reauthFailure != null) return reauthFailure
-        val ok = service.typeText(nodeId, textValue, clear, windowPackage)
+        val prompted = !sessionGranted && gate.requiresTier2Confirmation()
+        var effectiveNodeId = nodeId
+        var typePackage = active.packageName
+        var expectedGeneration: Long? = null
+        if (nodeId != null && targetIdentity != null) {
+            if (service.currentTreeGeneration() != targetIdentity.treeGeneration ||
+                service.cachedNodeIdentity(nodeId) != targetIdentity
+            ) {
+                return staleTargetResult(
+                    service = service,
+                    targetPackage = targetIdentity.packageName,
+                    summary = "type alvo mudou após aprovação",
+                )
+            }
+            expectedGeneration = targetIdentity.treeGeneration
+            if (prompted) {
+                val freshTree = when (
+                    val auth = captureAuthorizedUiTree(
+                        service = service,
+                        customBlocked = customBlocked,
+                        windowPackage = windowPackage,
+                        isAction = true,
+                        actionName = "type",
+                    )
+                ) {
+                    is UiTreeAuthorization.Allowed -> auth.tree
+                    is UiTreeAuthorization.Denied -> {
+                        if (auth.result.outcome == AuditOutcome.BLOCKED_TIER3) {
+                            return auth.result
+                        }
+                        return staleTargetResult(
+                            service = service,
+                            targetPackage = targetIdentity.packageName,
+                            summary = "type árvore indisponível após aprovação",
+                        )
+                    }
+                }
+                val freshMatch = findNodeMatchingTargetIdentity(
+                    nodes = freshTree.nodes,
+                    identity = targetIdentity,
+                    packageName = freshTree.packageName,
+                    preferredId = nodeId,
+                )
+                if (freshMatch == null) {
+                    return staleTargetResult(
+                        service = service,
+                        targetPackage = targetIdentity.packageName,
+                        summary = "type alvo sumiu após aprovação",
+                    )
+                }
+                val freshIdentity = service.cachedNodeIdentity(freshMatch.id)
+                if (freshIdentity == null ||
+                    freshIdentity.packageName != freshTree.packageName ||
+                    !matchesCapturedTarget(targetIdentity, freshTree.packageName, freshMatch)
+                ) {
+                    return staleTargetResult(
+                        service = service,
+                        targetPackage = freshTree.packageName,
+                        summary = "type alvo inválido após aprovação",
+                    )
+                }
+                effectiveNodeId = freshMatch.id
+                typePackage = freshTree.packageName
+                expectedGeneration = freshIdentity.treeGeneration
+            }
+        }
+        val ok = service.typeText(
+            effectiveNodeId,
+            textValue,
+            clear,
+            windowPackage,
+            expectedGeneration = expectedGeneration,
+        )
         if (!ok) {
             return errorResult(
                 statusCode = 500,
                 code = CODE_ACTION_FAILED,
                 message = "Não foi possível digitar no campo focado",
                 outcome = AuditOutcome.ERROR,
-                targetPackage = active.packageName,
+                targetPackage = typePackage,
                 summary = "type falhou (${textValue.length} chars)",
             )
         }
@@ -1698,13 +1969,14 @@ class DeviceControlRouter(
             append("type ${textValue.length} chars clear=$clear submit=$submit")
             if (sessionGranted) append(" (aprovado na sessão)")
         }
-        return okResult(targetPackage = active.packageName, summary = summary) {
+        val finalNodeId = effectiveNodeId
+        return okResult(targetPackage = typePackage, summary = summary) {
             put("action", "type")
             put("typed_chars", textValue.length)
             put("clear", clear)
             put("submit", submit)
             put("submitted", submitted)
-            if (nodeId != null) put("node_id", nodeId)
+            finalNodeId?.let { put("node_id", it) }
         }
     }
 
@@ -1719,6 +1991,14 @@ class DeviceControlRouter(
     }
 
     private fun handleSwipe(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleSwipeLocked(service, json, customBlocked)
+    }
+
+    private fun handleSwipeLocked(
         service: DeviceControlAccessibilityService,
         json: JSONObject,
         customBlocked: Collection<String>,
@@ -1967,6 +2247,14 @@ class DeviceControlRouter(
         service: DeviceControlAccessibilityService,
         json: JSONObject,
         customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleKeyLocked(service, json, customBlocked)
+    }
+
+    private fun handleKeyLocked(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
     ): RouteResult {
         val key = json.optString("key").trim().ifBlank { json.optString("name").trim() }
         if (key.isEmpty()) {
@@ -2017,6 +2305,16 @@ class DeviceControlRouter(
     }
 
     private fun handleOpenApp(
+        service: DeviceControlAccessibilityService?,
+        windowPackage: String?,
+        json: JSONObject,
+        customBlocked: Collection<String>,
+        defaultLaunchInPopup: Boolean,
+    ): RouteResult = withRequestLock {
+        handleOpenAppLocked(service, windowPackage, json, customBlocked, defaultLaunchInPopup)
+    }
+
+    private fun handleOpenAppLocked(
         service: DeviceControlAccessibilityService?,
         windowPackage: String?,
         json: JSONObject,
@@ -2370,6 +2668,14 @@ class DeviceControlRouter(
         service: DeviceControlAccessibilityService,
         json: JSONObject,
         customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleMediaLocked(service, json, customBlocked)
+    }
+
+    private fun handleMediaLocked(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
     ): RouteResult {
         val rawAction = json.optString("action").trim()
             .ifBlank { json.optString("command").trim() }
@@ -2463,6 +2769,13 @@ class DeviceControlRouter(
     private fun handleClipboardGet(
         service: DeviceControlAccessibilityService,
         customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleClipboardGetLocked(service, customBlocked)
+    }
+
+    private fun handleClipboardGetLocked(
+        service: DeviceControlAccessibilityService,
+        customBlocked: Collection<String>,
     ): RouteResult {
         val active = when (
             val auth = authorizeWindow(service, customBlocked, isAction = false, actionName = "clipboard")
@@ -2530,6 +2843,15 @@ class DeviceControlRouter(
         json: JSONObject,
         customBlocked: Collection<String>,
         tier: DeviceControlTier,
+    ): RouteResult = withRequestLock {
+        handleClipboardSetLocked(service, json, customBlocked, tier)
+    }
+
+    private fun handleClipboardSetLocked(
+        service: DeviceControlAccessibilityService,
+        json: JSONObject,
+        customBlocked: Collection<String>,
+        tier: DeviceControlTier,
     ): RouteResult {
         if (!json.has("text") || json.isNull("text")) {
             return badRequest("Campo text é obrigatório", "clipboard sem texto")
@@ -2548,12 +2870,14 @@ class DeviceControlRouter(
             is WindowAuthorization.Denied -> return auth.result
         }
         val preview = formatApprovalPreview(textValue)
-        val approval = requireApprovalIfNeeded(
-            tier = tier,
-            targetPackage = active.packageName,
-            actionName = "clipboard_set",
-            summary = "Escrever no clipboard: \"$preview\"",
-        )
+        val approval = releaseRequestLockFor {
+            requireApprovalIfNeeded(
+                tier = tier,
+                targetPackage = active.packageName,
+                actionName = "clipboard_set",
+                summary = "Escrever no clipboard: \"$preview\"",
+            )
+        }
         val sessionGranted = when (approval) {
             is ApprovalOutcome.Allowed -> approval.sessionGranted
             is ApprovalOutcome.Denied -> return approval.result
@@ -2598,6 +2922,14 @@ class DeviceControlRouter(
         service: DeviceControlAccessibilityService,
         stepJson: JSONObject,
         customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleWaitForLocked(service, stepJson, customBlocked)
+    }
+
+    private fun handleWaitForLocked(
+        service: DeviceControlAccessibilityService,
+        stepJson: JSONObject,
+        customBlocked: Collection<String>,
     ): RouteResult {
         val timeoutMs = if (stepJson.has("timeout_ms") && !stepJson.isNull("timeout_ms")) {
             val raw = stepJson.optDouble("timeout_ms", Double.NaN)
@@ -2635,7 +2967,7 @@ class DeviceControlRouter(
         var blockedResult: RouteResult? = null
         var matchedNode: PrunedUiNode? = null
         var matchedPackage = ""
-        val found = service.waitForCondition(timeoutMs) {
+        fun evaluateWaitCondition(): Boolean {
             val activeSelector = selector
             if (activeSelector != null && activeSelector.hasAnyCriteria()) {
                 when (
@@ -2650,24 +2982,24 @@ class DeviceControlRouter(
                     is UiTreeAuthorization.Denied -> {
                         if (auth.result.outcome == AuditOutcome.BLOCKED_TIER3) {
                             blockedResult = auth.result
-                            return@waitForCondition true
+                            return true
                         }
-                        return@waitForCondition false
+                        return false
                     }
                     is UiTreeAuthorization.Allowed -> {
                         val candidate = DeviceControlSelectors.selectNode(auth.tree.nodes, activeSelector)
                         if (candidate != null) {
                             matchedNode = candidate
                             matchedPackage = auth.tree.packageName
-                            return@waitForCondition true
+                            return true
                         }
-                        return@waitForCondition false
+                        return false
                     }
                 }
             }
-            val pkg = targetPackage ?: return@waitForCondition false
+            val pkg = targetPackage ?: return false
             if (!service.hasVisibleWindowPackage(pkg)) {
-                return@waitForCondition false
+                return false
             }
             when (
                 val auth = authorizeWindow(
@@ -2681,14 +3013,19 @@ class DeviceControlRouter(
                 is WindowAuthorization.Denied -> {
                     if (auth.result.outcome == AuditOutcome.BLOCKED_TIER3) {
                         blockedResult = auth.result
-                        return@waitForCondition true
+                        return true
                     }
-                    return@waitForCondition false
+                    return false
                 }
                 is WindowAuthorization.Allowed -> {
                     matchedPackage = auth.window.packageName
-                    return@waitForCondition true
+                    return true
                 }
+            }
+        }
+        val found = releaseRequestLockFor {
+            service.waitForCondition(timeoutMs) {
+                withRequestLock { evaluateWaitCondition() }
             }
         }
         if (!DeviceControlBridge.isArmed()) {
@@ -2774,6 +3111,14 @@ class DeviceControlRouter(
     }
 
     private fun handleScrollUntil(
+        service: DeviceControlAccessibilityService,
+        stepJson: JSONObject,
+        customBlocked: Collection<String>,
+    ): RouteResult = withRequestLock {
+        handleScrollUntilLocked(service, stepJson, customBlocked)
+    }
+
+    private fun handleScrollUntilLocked(
         service: DeviceControlAccessibilityService,
         stepJson: JSONObject,
         customBlocked: Collection<String>,
@@ -2901,7 +3246,9 @@ class DeviceControlRouter(
                     put("scroll_exhausted", true)
                 }
             }
-            service.awaitAccessibilityEvent(settleMs.toLong())
+            releaseRequestLockFor {
+                service.awaitAccessibilityEvent(settleMs.toLong())
+            }
         }
         return errorResult(
             statusCode = 404,
@@ -3316,6 +3663,7 @@ class DeviceControlRouter(
         const val CODE_WINDOW_NOT_FOUND = "WINDOW_NOT_FOUND"
         const val CODE_NODE_NOT_FOUND = "NODE_NOT_FOUND"
         const val CODE_WAIT_TIMEOUT = "WAIT_TIMEOUT"
+        const val CODE_STALE_TARGET = "STALE_TARGET"
 
         private const val MODE_POPUP = "popup"
         private const val MODE_FULLSCREEN = "fullscreen"

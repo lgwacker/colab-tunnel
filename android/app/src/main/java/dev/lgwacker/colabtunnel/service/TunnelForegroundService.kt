@@ -25,6 +25,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.PowerManager
 import android.os.RemoteException
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.util.Log
@@ -81,6 +82,9 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private val engineExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "colab-tunnel-engine").apply { isDaemon = false }
     }
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "colab-tunnel-io").apply { isDaemon = false }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stopGeneration = AtomicInteger(0)
     private val wakeLockGuard = Any()
@@ -133,8 +137,12 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private var stopping = false
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockAcquiredAtElapsedMs: Long = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenReceiverRegistered = false
+
+    @Volatile
+    private var cachedBootCount: Int? = null
 
     @Volatile
     private var foregroundStarted = false
@@ -167,15 +175,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         }
     }
 
-    private val deviceControlTickRunnable = object : Runnable {
-        override fun run() {
-            if (destroyed || stopping || !uiObserverAttached) return
-            if (!DeviceControlBridge.isArmed()) return
-            pushDeviceControlStateToClients()
-            mainHandler.postDelayed(this, DEVICE_CONTROL_TICK_MS)
-        }
-    }
-
     private val serviceMessenger: Messenger by lazy { Messenger(ServiceMessageHandler()) }
 
     private inner class ServiceMessageHandler : Handler(Looper.getMainLooper()) {
@@ -187,7 +186,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                 TunnelIpc.MSG_REQUEST_REFRESH_QUOTAS -> submitRefreshQuotas()
                 TunnelIpc.MSG_SYNC_SCREEN_STATE -> submitSyncScreenState()
                 TunnelIpc.MSG_STOP_SERVICE -> {
-                    appPrefs.setExplicitlyStopped(true)
+                    appPrefs.setExplicitlyStoppedAsync(true)
                     submitStop()
                 }
                 TunnelIpc.MSG_ARM_DEVICE_CONTROL -> {
@@ -289,7 +288,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         if (!ensureForeground(statusFlow.value)) return START_NOT_STICKY
         return when (val action = intent.action) {
             ACTION_STOP -> {
-                appPrefs.setExplicitlyStopped(true)
+                appPrefs.setExplicitlyStoppedAsync(true)
                 submitStop()
                 START_NOT_STICKY
             }
@@ -302,7 +301,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                 if (appPrefs.isExplicitlyStopped()) START_NOT_STICKY else START_STICKY
             }
             ACTION_START_STANDBY, ACTION_WAKE, ACTION_RECONNECT, ACTION_RELOAD_CONFIG, "" -> {
-                appPrefs.setExplicitlyStopped(false)
+                appPrefs.setExplicitlyStoppedAsync(false)
                 // Uma nova solicitação explícita do usuário cancela um agendamento de parada ainda pendente.
                 if (stopping) {
                     stopping = false
@@ -317,7 +316,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
                 START_STICKY
             }
             ACTION_ARM_DEVICE_CONTROL -> {
-                appPrefs.setExplicitlyStopped(false)
+                appPrefs.setExplicitlyStoppedAsync(false)
                 if (stopping) {
                     stopping = false
                     stopGeneration.incrementAndGet()
@@ -377,11 +376,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             writeMarker = true,
             notifyTile = false,
         )
-        runCatching {
-            if (::auditLogStore.isInitialized) auditLogStore.flush(2_000L)
-        }
+        flushAuditLogOnIo()
         mainHandler.removeCallbacks(deviceControlExpiryRunnable)
-        mainHandler.removeCallbacks(deviceControlTickRunnable)
         unregisterNetworkCallback()
         unregisterScreenReceiver()
         updateWakeLock(shouldHold = false)
@@ -418,6 +414,8 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         )
         broadcast(TunnelIpc.MSG_QUOTAS_UPDATE, buildQuotasBundle())
         clients.clear()
+        // Nunca shutdownNow(): tarefas de I/O já enfileiradas (marcador/auditoria) terminam em ordem.
+        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -767,7 +765,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         } catch (e: RejectedExecutionException) {
             Log.w(TAG, "Executor do engine já encerrado ao propagar observer de UI", e)
         }
-        runOnMain { updateDeviceControlTick() }
     }
 
     private fun buildQuotasBundle(): Bundle {
@@ -817,6 +814,9 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             status.copy(deviceControlArmed = bridgeArmed)
         }
         val effectiveJson = if (synced === status) rawJson else statusToJson(synced)
+        if (effectiveJson == lastStatusJson && statusFlow.value == synced) {
+            return
+        }
         statusFlow.value = synced
         lastStatusJson = effectiveJson
         updateWakeLock(shouldHold = TunnelIpc.shouldHoldWakeLock(synced))
@@ -997,11 +997,21 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         val lock = wakeLock ?: return
         synchronized(wakeLockGuard) {
             try {
+                val nowElapsedMs = SystemClock.elapsedRealtime()
                 if (shouldHold) {
-                    // Re-arma o timeout de 30 min a cada atualização enquanto CONNECTING ou CONNECTED com tela apagada.
-                    lock.acquire(WAKE_LOCK_TIMEOUT_MS)
-                } else if (lock.isHeld) {
-                    lock.release()
+                    // Re-arma o timeout de 30 min no máximo a cada 15 min enquanto CONNECTING ou
+                    // CONNECTED com tela apagada, evitando acquires redundantes a cada status.
+                    val needsRenew = !lock.isHeld ||
+                        nowElapsedMs - wakeLockAcquiredAtElapsedMs >= WAKE_LOCK_REARM_INTERVAL_MS
+                    if (needsRenew) {
+                        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+                        wakeLockAcquiredAtElapsedMs = nowElapsedMs
+                    }
+                } else {
+                    if (lock.isHeld) {
+                        lock.release()
+                    }
+                    wakeLockAcquiredAtElapsedMs = 0L
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Falha ao atualizar WakeLock", t)
@@ -1508,7 +1518,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         updateEngineDeviceControlArmed(true)
         applyDeviceControlArmedToStatus(true)
         scheduleDeviceControlExpiry(snapshot.remainingSeconds)
-        updateDeviceControlTick()
         requestTileListeningState()
         engineExecutor.execute {
             if (destroyed || stopping) return@execute
@@ -1573,7 +1582,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             statusFlow.value.deviceControlArmed
         sessionArmedInService = false
         mainHandler.removeCallbacks(deviceControlExpiryRunnable)
-        mainHandler.removeCallbacks(deviceControlTickRunnable)
         DeviceControlBridge.gate.disarm()
         DeviceControlBridge.cancelAllPendingApprovals()
         DeviceControlBridge.accessibilityService?.clearNodeCache()
@@ -1609,14 +1617,11 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         }
         runOnMain {
             cancelAllApprovalNotificationsOnMain()
-            updateDeviceControlTick()
         }
         if (notifyTile && !destroyed) {
             requestTileListeningState()
         }
-        runCatching {
-            if (::auditLogStore.isInitialized) auditLogStore.flush(2_000L)
-        }
+        flushAuditLogOnIo()
         if (wasArmed) {
             Log.i(TAG, "Controle remoto desarmado ($reason)")
         }
@@ -1652,6 +1657,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             },
             disarmOnLock = if (armed) snapshot.disarmOnLock else cached.deviceControlDisarmOnLock,
             ttlMinutes = ttlMinutes,
+            expiresElapsedMs = if (armed) snapshot.expiresElapsedMs else 0L,
         )
     }
 
@@ -1675,14 +1681,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         scheduleDeviceControlExpiry(remainingSeconds)
     }
 
-    private fun updateDeviceControlTick() {
-        mainHandler.removeCallbacks(deviceControlTickRunnable)
-        if (destroyed || stopping) return
-        if (uiObserverAttached && DeviceControlBridge.isArmed()) {
-            mainHandler.postDelayed(deviceControlTickRunnable, DEVICE_CONTROL_TICK_MS)
-        }
-    }
-
     private fun updateEngineDeviceControlArmed(armed: Boolean) {
         try {
             engineExecutor.execute {
@@ -1701,16 +1699,42 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
     private fun writeRuntimeMarker(armed: Boolean, expiresElapsedMs: Long) {
         if (!::deviceControlRuntimeMarker.isInitialized) return
         try {
-            deviceControlRuntimeMarker.write(armed, expiresElapsedMs, currentBootCount())
-        } catch (t: Throwable) {
-            Log.w(TAG, "Falha ao gravar marcador de runtime de controle", t)
+            ioExecutor.execute {
+                try {
+                    deviceControlRuntimeMarker.write(armed, expiresElapsedMs, currentBootCount())
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao gravar marcador de runtime de controle", t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Executor de I/O já encerrado ao gravar marcador de runtime", e)
         }
     }
 
-    private fun currentBootCount(): Int = try {
-        Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, 0)
-    } catch (_: Throwable) {
-        0
+    private fun flushAuditLogOnIo() {
+        if (!::auditLogStore.isInitialized) return
+        try {
+            ioExecutor.execute {
+                try {
+                    auditLogStore.flush(2_000L)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Falha ao gravar log de auditoria do controle", t)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Executor de I/O já encerrado ao gravar log de auditoria", e)
+        }
+    }
+
+    private fun currentBootCount(): Int {
+        cachedBootCount?.let { return it }
+        val count = try {
+            Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, 0)
+        } catch (_: Throwable) {
+            0
+        }
+        cachedBootCount = count
+        return count
     }
 
     private fun requestTileListeningState() {
@@ -1740,6 +1764,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "ColabTunnel:ActiveSSH"
         private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val WAKE_LOCK_REARM_INTERVAL_MS = 15L * 60L * 1000L
         private const val NETWORK_STABILIZE_DELAY_MS = 1_000L
         private const val NETWORK_VALIDATED_NOTIFY_DELAY_MS = 150L
         private const val NO_NETWORK_HANDLE = -1L
@@ -1778,7 +1803,6 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         private const val APPROVAL_NOTIFICATION_TIMEOUT_MS = APPROVAL_TIMEOUT_MS + 1_000L
         private const val APPROVAL_NOTIFICATION_ID_BASE = 2000
         private const val REQUEST_CODE_DISARM_ACTION = 2001
-        private const val DEVICE_CONTROL_TICK_MS = 1_000L
         private const val EXPIRY_GRACE_MS = 250L
         private const val MAX_ARM_TTL_MINUTES = 120
 
@@ -1786,10 +1810,32 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
         private const val QUOTAS_CACHE_FILE_NAME = "quotas_cache.json"
         private const val MAX_QUOTAS_CACHE_BYTES = 1024L * 1024L
 
+        private fun startForegroundServiceSafely(context: Context, intent: Intent): Boolean {
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Sem permissão para iniciar o serviço do túnel em primeiro plano", e)
+                false
+            } catch (e: IllegalStateException) {
+                var blockedByBackgroundPolicy = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    blockedByBackgroundPolicy =
+                        e is android.app.ForegroundServiceStartNotAllowedException
+                }
+                if (blockedByBackgroundPolicy) {
+                    Log.w(TAG, "Serviço em primeiro plano bloqueado pelo sistema (segundo plano)", e)
+                } else {
+                    Log.w(TAG, "Falha ao iniciar o serviço do túnel em primeiro plano", e)
+                }
+                false
+            }
+        }
+
         private fun sendAction(context: Context, action: String) {
             val appContext = context.applicationContext ?: context
             val intent = Intent(appContext, TunnelForegroundService::class.java).setAction(action)
-            ContextCompat.startForegroundService(appContext, intent)
+            startForegroundServiceSafely(appContext, intent)
         }
 
         /**
@@ -1853,7 +1899,7 @@ class TunnelForegroundService : Service(), DeviceControlApprovalHost {
             if (ttlMinutes != null) {
                 intent.putExtra(EXTRA_ARM_TTL_MINUTES, ttlMinutes)
             }
-            ContextCompat.startForegroundService(appContext, intent)
+            startForegroundServiceSafely(appContext, intent)
         }
 
         fun disarmDeviceControl(context: Context) {

@@ -68,6 +68,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -79,7 +80,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -87,6 +87,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -138,7 +139,9 @@ import dev.lgwacker.colabtunnel.ui.theme.quotaStatusColor
 import dev.lgwacker.colabtunnel.ui.theme.tunnelStateColor
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -154,6 +157,12 @@ private val TabularMonoStyle = TextStyle(
 private val TabularSansStyle = TextStyle(
     fontFeatureSettings = "tnum",
 )
+
+/**
+ * Escopo durável fora do ciclo de vida da composição/Activity para persistência em disco e
+ * sincronização IPC: fechar uma sheet ou girar a tela no meio de um salvamento nunca cancela a escrita.
+ */
+internal val DurablePersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 @Composable
 fun DashboardScreen(
@@ -177,9 +186,11 @@ fun DashboardScreen(
     onStartUpdate: (ReleaseInfo) -> Unit,
     onInstallReadyApk: (ReleaseInfo, File) -> Unit,
     onRefreshUpdatePermission: () -> Unit,
+    persistenceScope: CoroutineScope = DurablePersistenceScope,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val resumeScope = rememberCoroutineScope()
     val currentOnRefreshUpdatePermission by rememberUpdatedState(onRefreshUpdatePermission)
     val currentIsServiceRunning by rememberUpdatedState(isServiceRunning)
 
@@ -215,7 +226,7 @@ fun DashboardScreen(
         val deadline = SystemClock.elapsedRealtime() + AppPrefs.PENDING_ARM_WINDOW_MS
         pendingArmUntilElapsedMs = deadline
         runCatching {
-            appPrefs.setPendingArmReturn(AppPrefs.PENDING_ARM_TARGET_DASHBOARD, deadline)
+            appPrefs.setPendingArmReturnAsync(AppPrefs.PENDING_ARM_TARGET_DASHBOARD, deadline)
         }
         Toast.makeText(
             context,
@@ -224,7 +235,7 @@ fun DashboardScreen(
         ).show()
         if (!BiometricAuthHelper.openAccessibilitySettings(context)) {
             pendingArmUntilElapsedMs = 0L
-            runCatching { appPrefs.clearPendingArmReturn() }
+            runCatching { appPrefs.clearPendingArmReturnAsync() }
             Toast.makeText(
                 context,
                 "Não foi possível abrir as configurações de acessibilidade.",
@@ -238,48 +249,57 @@ fun DashboardScreen(
             override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
                 if (event == Lifecycle.Event.ON_RESUME) {
                     currentOnRefreshUpdatePermission()
-                    val latestA11y = BiometricAuthHelper.isAccessibilityServiceEnabled(context)
-                    accessibilityEnabled = latestA11y
-                    val latestPrefs = runCatching { appPrefs.read() }.getOrNull()
-                    if (latestPrefs != null) {
-                        deviceControlEnabled = latestPrefs.deviceControlEnabled
-                        autoDisableAccessibility = latestPrefs.autoDisableAccessibilityOnDisarm
-                    }
                     val deadline = pendingArmUntilElapsedMs
-                    if (!latestA11y || deadline > 0L) {
-                        runCatching { appPrefs.clearPendingArmReturn() }
-                    }
                     if (deadline > 0L) {
                         pendingArmUntilElapsedMs = 0L
-                        val now = SystemClock.elapsedRealtime()
-                        val latestControlEnabled =
-                            latestPrefs?.deviceControlEnabled ?: currentDeviceControlEnabled
-                        val latestAutoDisable =
-                            latestPrefs?.autoDisableAccessibilityOnDisarm
-                                ?: currentAutoDisableAccessibility
-                        if (
-                            now <= deadline &&
-                            latestA11y &&
-                            latestControlEnabled &&
-                            !currentDeviceControlArmed
-                        ) {
-                            currentOnAuthenticate(
-                                "Armar Controle IA",
-                                "Confirme para liberar o controle remoto pelo tempo configurado (TTL).",
-                                { serviceClient.armDeviceControl() },
-                                { message ->
-                                    if (latestAutoDisable) {
-                                        serviceClient.disableAccessibility()
-                                        accessibilityEnabled = false
-                                    }
-                                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                                },
-                            )
-                        }
                     }
-                    if (currentIsServiceRunning) {
-                        // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
-                        serviceClient.syncScreenState()
+                    resumeScope.launch {
+                        val (latestA11y, latestPrefs) = withContext(Dispatchers.IO) {
+                            val a11y = runCatching {
+                                BiometricAuthHelper.isAccessibilityServiceEnabled(context)
+                            }.getOrDefault(false)
+                            val prefs = runCatching { appPrefs.read() }.getOrNull()
+                            if (!a11y || deadline > 0L) {
+                                runCatching { appPrefs.clearPendingArmReturn() }
+                            }
+                            a11y to prefs
+                        }
+                        accessibilityEnabled = latestA11y
+                        if (latestPrefs != null) {
+                            deviceControlEnabled = latestPrefs.deviceControlEnabled
+                            autoDisableAccessibility = latestPrefs.autoDisableAccessibilityOnDisarm
+                        }
+                        if (deadline > 0L) {
+                            val now = SystemClock.elapsedRealtime()
+                            val latestControlEnabled =
+                                latestPrefs?.deviceControlEnabled ?: currentDeviceControlEnabled
+                            val latestAutoDisable =
+                                latestPrefs?.autoDisableAccessibilityOnDisarm
+                                    ?: currentAutoDisableAccessibility
+                            if (
+                                now <= deadline &&
+                                latestA11y &&
+                                latestControlEnabled &&
+                                !currentDeviceControlArmed
+                            ) {
+                                currentOnAuthenticate(
+                                    "Armar Controle IA",
+                                    "Confirme para liberar o controle remoto pelo tempo configurado (TTL).",
+                                    { serviceClient.armDeviceControl() },
+                                    { message ->
+                                        if (latestAutoDisable) {
+                                            serviceClient.disableAccessibility()
+                                            accessibilityEnabled = false
+                                        }
+                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                                    },
+                                )
+                            }
+                        }
+                        if (currentIsServiceRunning) {
+                            // Garante que o estado da tela esteja sincronizado com o engine ao voltar ao app.
+                            serviceClient.syncScreenState()
+                        }
                     }
                 }
             }
@@ -385,6 +405,7 @@ fun DashboardScreen(
                 showDeviceControlSheet = true
             },
             onDeviceControlEnabledChange = { enabled -> deviceControlEnabled = enabled },
+            persistenceScope = persistenceScope,
         )
     }
 
@@ -407,6 +428,7 @@ fun DashboardScreen(
                 launchAccessibilityShortcutForArm()
             },
             onDismiss = { showDeviceControlSheet = false },
+            persistenceScope = persistenceScope,
         )
     }
 
@@ -878,25 +900,25 @@ private fun StatusHeroCard(
 
 @Composable
 private fun StatusDot(state: TunnelState, color: Color) {
-    val dotAlpha = if (state == TunnelState.CONNECTING || state == TunnelState.RECONNECTING) {
-        val transition = rememberInfiniteTransition(label = "statusDot")
-        val animated by transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.25f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 700, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "statusDotAlpha",
-        )
-        animated
-    } else {
-        1f
-    }
+    val dotAlpha: State<Float>? =
+        if (state == TunnelState.CONNECTING || state == TunnelState.RECONNECTING) {
+            val transition = rememberInfiniteTransition(label = "statusDot")
+            transition.animateFloat(
+                initialValue = 1f,
+                targetValue = 0.25f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 700, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "statusDotAlpha",
+            )
+        } else {
+            null
+        }
     Box(
         modifier = Modifier
             .size(8.dp)
-            .alpha(dotAlpha)
+            .graphicsLayer { alpha = dotAlpha?.value ?: 1f }
             .background(color, CircleShape),
     )
 }
@@ -1375,13 +1397,25 @@ private fun QuotasEmptyState(
 private fun BatteryStatusPill() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var ignoring by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    val scope = rememberCoroutineScope()
+    var ignoring by remember { mutableStateOf(false) }
+
+    LaunchedEffect(lifecycleOwner) {
+        ignoring = withContext(Dispatchers.IO) {
+            runCatching { isIgnoringBatteryOptimizations(context) }.getOrDefault(false)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = object : LifecycleEventObserver {
             override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
                 if (event == Lifecycle.Event.ON_RESUME) {
-                    ignoring = isIgnoringBatteryOptimizations(context)
+                    scope.launch {
+                        ignoring = withContext(Dispatchers.IO) {
+                            runCatching { isIgnoringBatteryOptimizations(context) }
+                                .getOrDefault(false)
+                        }
+                    }
                 }
             }
         }
@@ -1637,21 +1671,23 @@ private fun OAuthReauthDialog(
         }
     }
 
-    val textFieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TunnelColors.TextPrimary,
-        unfocusedTextColor = TunnelColors.TextPrimary,
-        disabledTextColor = TunnelColors.TextMuted,
-        focusedContainerColor = TunnelColors.Background,
-        unfocusedContainerColor = TunnelColors.Background,
-        disabledContainerColor = TunnelColors.Background,
-        cursorColor = TunnelColors.TextPrimary,
-        focusedBorderColor = TunnelColors.TextPrimary,
-        unfocusedBorderColor = TunnelColors.BorderControl,
-        disabledBorderColor = TunnelColors.BorderSubtle,
-        focusedLabelColor = TunnelColors.TextSecondary,
-        unfocusedLabelColor = TunnelColors.TextMuted,
-        disabledLabelColor = TunnelColors.TextMuted,
-    )
+    val textFieldColors = remember {
+        OutlinedTextFieldDefaults.colors(
+            focusedTextColor = TunnelColors.TextPrimary,
+            unfocusedTextColor = TunnelColors.TextPrimary,
+            disabledTextColor = TunnelColors.TextMuted,
+            focusedContainerColor = TunnelColors.Background,
+            unfocusedContainerColor = TunnelColors.Background,
+            disabledContainerColor = TunnelColors.Background,
+            cursorColor = TunnelColors.TextPrimary,
+            focusedBorderColor = TunnelColors.TextPrimary,
+            unfocusedBorderColor = TunnelColors.BorderControl,
+            disabledBorderColor = TunnelColors.BorderSubtle,
+            focusedLabelColor = TunnelColors.TextSecondary,
+            unfocusedLabelColor = TunnelColors.TextMuted,
+            disabledLabelColor = TunnelColors.TextMuted,
+        )
+    }
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },

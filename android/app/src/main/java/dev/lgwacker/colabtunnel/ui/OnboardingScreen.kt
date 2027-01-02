@@ -135,21 +135,23 @@ fun OnboardingScreen(
         }
     }
 
-    val textFieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TunnelColors.TextPrimary,
-        unfocusedTextColor = TunnelColors.TextPrimary,
-        disabledTextColor = TunnelColors.TextMuted,
-        focusedContainerColor = TunnelColors.Background,
-        unfocusedContainerColor = TunnelColors.Background,
-        disabledContainerColor = TunnelColors.Background,
-        cursorColor = TunnelColors.TextPrimary,
-        focusedBorderColor = TunnelColors.TextPrimary,
-        unfocusedBorderColor = TunnelColors.BorderControl,
-        disabledBorderColor = TunnelColors.BorderSubtle,
-        focusedLabelColor = TunnelColors.TextSecondary,
-        unfocusedLabelColor = TunnelColors.TextMuted,
-        disabledLabelColor = TunnelColors.TextMuted,
-    )
+    val textFieldColors = remember {
+        OutlinedTextFieldDefaults.colors(
+            focusedTextColor = TunnelColors.TextPrimary,
+            unfocusedTextColor = TunnelColors.TextPrimary,
+            disabledTextColor = TunnelColors.TextMuted,
+            focusedContainerColor = TunnelColors.Background,
+            unfocusedContainerColor = TunnelColors.Background,
+            disabledContainerColor = TunnelColors.Background,
+            cursorColor = TunnelColors.TextPrimary,
+            focusedBorderColor = TunnelColors.TextPrimary,
+            unfocusedBorderColor = TunnelColors.BorderControl,
+            disabledBorderColor = TunnelColors.BorderSubtle,
+            focusedLabelColor = TunnelColors.TextSecondary,
+            unfocusedLabelColor = TunnelColors.TextMuted,
+            disabledLabelColor = TunnelColors.TextMuted,
+        )
+    }
 
     Box(
         modifier = Modifier

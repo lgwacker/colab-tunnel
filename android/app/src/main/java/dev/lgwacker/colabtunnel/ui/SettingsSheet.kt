@@ -4,6 +4,8 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -32,7 +34,6 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -44,9 +45,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,12 +67,13 @@ import dev.lgwacker.colabtunnel.service.TunnelServiceClient
 import dev.lgwacker.colabtunnel.ui.theme.TunnelColors
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsSheet(
     vault: Vault,
@@ -87,19 +89,22 @@ fun SettingsSheet(
     onOpenOAuthReauth: () -> Unit,
     onOpenDeviceControl: () -> Unit,
     onDeviceControlEnabledChange: (Boolean) -> Unit,
+    persistenceScope: CoroutineScope = DurablePersistenceScope,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var idleTimeout by remember { mutableStateOf(300) }
-    var reconnectGrace by remember { mutableStateOf(TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS) }
+    var idleTimeout by remember { mutableIntStateOf(300) }
+    var reconnectGrace by remember {
+        mutableIntStateOf(TunnelStatus.DEFAULT_RECONNECT_GRACE_SECONDS)
+    }
     var opencodeEnabled by remember { mutableStateOf(true) }
     var socksEnabled by remember { mutableStateOf(true) }
     var autoStartOnBoot by remember { mutableStateOf(true) }
     var deviceControlEnabled by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var saving by remember { mutableStateOf(false) }
+    var pendingPrefWrites by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var confirmWipe by remember { mutableStateOf(false) }
 
@@ -135,21 +140,28 @@ fun SettingsSheet(
         val previous = deviceControlEnabled
         deviceControlEnabled = enabled
         onDeviceControlEnabledChange(enabled)
-        scope.launch {
+        pendingPrefWrites += 1
+        persistenceScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { appPrefs.setDeviceControlEnabled(enabled) }
             }
-            if (result.isSuccess) {
-                if (!enabled) {
-                    serviceClient.disarmDeviceControl()
+            withContext(Dispatchers.Main.immediate) {
+                try {
+                    if (result.isSuccess) {
+                        if (!enabled) {
+                            serviceClient.disarmDeviceControl()
+                        }
+                        serviceClient.syncDeviceControlPrefs()
+                    } else {
+                        deviceControlEnabled = previous
+                        onDeviceControlEnabledChange(previous)
+                        errorMessage = "Falha ao salvar Controle Remoto (IA): ${
+                            result.exceptionOrNull()?.message ?: "erro desconhecido"
+                        }"
+                    }
+                } finally {
+                    pendingPrefWrites = (pendingPrefWrites - 1).coerceAtLeast(0)
                 }
-                serviceClient.syncDeviceControlPrefs()
-            } else {
-                deviceControlEnabled = previous
-                onDeviceControlEnabledChange(previous)
-                errorMessage = "Falha ao salvar Controle Remoto (IA): ${
-                    result.exceptionOrNull()?.message ?: "erro desconhecido"
-                }"
             }
         }
     }
@@ -158,33 +170,47 @@ fun SettingsSheet(
         if (saving || loading) return
         saving = true
         errorMessage = null
-        scope.launch {
+        val pendingIdleTimeout = idleTimeout
+        val pendingReconnectGrace = reconnectGrace
+        val pendingOpencodeEnabled = opencodeEnabled
+        val pendingSocksEnabled = socksEnabled
+        val pendingAutoStartOnBoot = autoStartOnBoot
+        val appContext = context.applicationContext
+        persistenceScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     vault.updateTunnelSettings(
-                        idleTimeoutSeconds = idleTimeout,
-                        reconnectGraceSeconds = reconnectGrace,
-                        opencodeEnabled = opencodeEnabled,
-                        socksEnabled = socksEnabled,
+                        idleTimeoutSeconds = pendingIdleTimeout,
+                        reconnectGraceSeconds = pendingReconnectGrace,
+                        opencodeEnabled = pendingOpencodeEnabled,
+                        socksEnabled = pendingSocksEnabled,
                     )
-                    appPrefs.setAutoStartOnBoot(autoStartOnBoot)
+                    appPrefs.setAutoStartOnBoot(pendingAutoStartOnBoot)
                 }
             }
-            saving = false
-            if (result.isSuccess) {
-                serviceClient.startOrReload()
-                Toast.makeText(context, "Configurações aplicadas", Toast.LENGTH_SHORT).show()
-                onDismiss()
-            } else {
-                errorMessage = "Falha ao salvar: ${
-                    result.exceptionOrNull()?.message ?: "erro desconhecido"
-                }"
+            withContext(Dispatchers.Main.immediate) {
+                saving = false
+                if (result.isSuccess) {
+                    serviceClient.startOrReload()
+                    Toast.makeText(
+                        appContext,
+                        "Configurações aplicadas",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    onDismiss()
+                } else {
+                    errorMessage = "Falha ao salvar: ${
+                        result.exceptionOrNull()?.message ?: "erro desconhecido"
+                    }"
+                }
             }
         }
     }
 
     ModalBottomSheet(
-        onDismissRequest = { if (!saving) onDismiss() },
+        onDismissRequest = {
+            if (!saving && pendingPrefWrites == 0) onDismiss()
+        },
         sheetState = sheetState,
         containerColor = TunnelColors.SurfaceCard,
         contentColor = TunnelColors.TextPrimary,
@@ -227,12 +253,13 @@ fun SettingsSheet(
                     fontSize = 12.sp,
                     color = TunnelColors.TextSecondary,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     DurationOptionChip(60, "1 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
                     DurationOptionChip(300, "5 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
                     DurationOptionChip(600, "10 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DurationOptionChip(900, "15 min", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
                     DurationOptionChip(0, "Nunca", idleTimeout, enabled = !loading && !saving) { idleTimeout = it }
                 }
@@ -252,15 +279,16 @@ fun SettingsSheet(
                     fontSize = 12.sp,
                     color = TunnelColors.TextSecondary,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     DurationOptionChip(0, "Desligado", reconnectGrace, enabled = !loading && !saving) {
                         reconnectGrace = it
                     }
                     DurationOptionChip(120, "2 min (padrão)", reconnectGrace, enabled = !loading && !saving) {
                         reconnectGrace = it
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DurationOptionChip(300, "5 min", reconnectGrace, enabled = !loading && !saving) {
                         reconnectGrace = it
                     }
@@ -306,7 +334,7 @@ fun SettingsSheet(
                 title = "Controle Remoto (IA)",
                 subtitle = "Opt-in: permite que a IA controle o aparelho quando você armar (biometria/PIN, TTL curto e bloqueio de apps sensíveis).",
                 checked = deviceControlEnabled,
-                enabled = !loading && !saving,
+                enabled = !loading && !saving && pendingPrefWrites == 0,
                 onCheckedChange = { updateDeviceControlEnabled(it) },
             )
 
@@ -315,7 +343,7 @@ fun SettingsSheet(
                     serviceClient.syncDeviceControlPrefs()
                     onOpenDeviceControl()
                 },
-                enabled = deviceControlEnabled && !saving,
+                enabled = deviceControlEnabled && !saving && pendingPrefWrites == 0,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, TunnelColors.BorderControl),
@@ -545,7 +573,9 @@ fun SettingsSheet(
 
     if (confirmWipe) {
         AlertDialog(
-            onDismissRequest = { if (!saving) confirmWipe = false },
+            onDismissRequest = {
+                if (!saving && pendingPrefWrites == 0) confirmWipe = false
+            },
             shape = RoundedCornerShape(20.dp),
             containerColor = TunnelColors.SurfaceCard,
             tonalElevation = 0.dp,
@@ -573,17 +603,19 @@ fun SettingsSheet(
                         saving = true
                         errorMessage = null
                         serviceClient.stop()
-                        scope.launch {
+                        persistenceScope.launch {
                             val result = withContext(Dispatchers.IO) {
                                 runCatching { vault.clear() }
                             }
-                            saving = false
-                            if (result.isSuccess) {
-                                onVaultWiped()
-                            } else {
-                                errorMessage = "Falha ao apagar o cofre: ${
-                                    result.exceptionOrNull()?.message ?: "erro desconhecido"
-                                }"
+                            withContext(Dispatchers.Main.immediate) {
+                                saving = false
+                                if (result.isSuccess) {
+                                    onVaultWiped()
+                                } else {
+                                    errorMessage = "Falha ao apagar o cofre: ${
+                                        result.exceptionOrNull()?.message ?: "erro desconhecido"
+                                    }"
+                                }
                             }
                         }
                     },
