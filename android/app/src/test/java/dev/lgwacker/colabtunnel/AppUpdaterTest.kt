@@ -1,23 +1,40 @@
 package dev.lgwacker.colabtunnel
 
+import android.app.Application
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.os.Build
+import android.provider.Settings
+import androidx.test.core.app.ApplicationProvider
 import dev.lgwacker.colabtunnel.updater.AppUpdater
 import dev.lgwacker.colabtunnel.updater.DownloadAndVerifyResult
 import dev.lgwacker.colabtunnel.updater.InstallLaunchResult
 import dev.lgwacker.colabtunnel.updater.ReleaseInfo
 import dev.lgwacker.colabtunnel.updater.SemVer
 import dev.lgwacker.colabtunnel.updater.UpdateCheckResult
+import dev.lgwacker.colabtunnel.updater.UpdateInstallReceiver
+import dev.lgwacker.colabtunnel.updater.UpdateInstallState
 import dev.lgwacker.colabtunnel.updater.UpdateUiState
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 private const val SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -543,6 +560,29 @@ class AppUpdaterTest {
         assertNull(UpdateUiState.Available(release).errorMessage)
         assertFalse(UpdateUiState.ReadyToInstall(release, File("apk")).needsPermission)
         assertNull(UpdateUiState.ReadyToInstall(release, File("apk")).infoMessage)
+
+        val installing = UpdateUiState.Installing(release)
+        assertEquals(release, installing.release)
+        assertEquals("Instalando atualização...", installing.message)
+        assertEquals(
+            "Confirmando no Android...",
+            UpdateUiState.Installing(release, "Confirmando no Android...").message,
+        )
+    }
+
+    @Test
+    fun `update install state models match the public contract`() {
+        assertEquals(-1, UpdateInstallState.Installing().sessionId)
+        assertEquals(7, UpdateInstallState.Installing(7).sessionId)
+        assertTrue(UpdateInstallState.Idle is UpdateInstallState)
+        assertTrue(UpdateInstallState.PendingUserAction is UpdateInstallState)
+        assertTrue(UpdateInstallState.Succeeded is UpdateInstallState)
+
+        val failed = UpdateInstallState.Failed(statusCode = 3, message = "cancelada")
+        assertEquals(3, failed.statusCode)
+        assertEquals("cancelada", failed.message)
+        assertFalse(failed.isAborted)
+        assertTrue(UpdateInstallState.Failed(3, "cancelada", isAborted = true).isAborted)
     }
 
     private fun asset(name: String, url: String, size: Long = 1024L): JSONObject =
@@ -587,5 +627,325 @@ class AppUpdaterTest {
 
     private fun ByteArray.toHexForTest(): String = joinToString("") { byte ->
         (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class AppUpdaterInstallSessionTest {
+
+    private lateinit var application: Application
+
+    @Before
+    fun setUp() {
+        application = ApplicationProvider.getApplicationContext()
+        AppUpdater.resetTestHooks()
+    }
+
+    @After
+    fun tearDown() {
+        AppUpdater.resetTestHooks()
+    }
+
+    @Test
+    fun `installVerifiedApk streams APK into PackageInstaller Session, sets USER_ACTION_NOT_REQUIRED, deletes cached APK, and updates installStateFlow to Installing`() {
+        val apkFile = createCachedApk()
+        AppUpdater.canInstallPackagesOverride = { true }
+
+        val result = AppUpdater.installVerifiedApk(application, apkFile)
+
+        assertEquals(InstallLaunchResult.LaunchedInstaller, result)
+        assertFalse(
+            "Cached APK must be deleted immediately after session.commit()",
+            apkFile.exists(),
+        )
+        assertTrue(AppUpdater.installStateFlow.value is UpdateInstallState.Installing)
+
+        val sessions = application.packageManager.packageInstaller.mySessions
+        assertEquals(1, sessions.size)
+        assertEquals(application.packageName, sessions.single().appPackageName)
+
+        val params = AppUpdater.buildSessionParams(
+            application,
+            apkSizeBytes = 4096L,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+        )
+        assertEquals(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+            ReflectionHelpers.getField<Int>(params, "mode"),
+        )
+        assertEquals(
+            application.packageName,
+            ReflectionHelpers.getField<String>(params, "appPackageName"),
+        )
+        assertEquals(4096L, ReflectionHelpers.getField<Long>(params, "sizeBytes").toLong())
+        assertEquals(
+            PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED,
+            ReflectionHelpers.getField<Int>(params, "requireUserAction"),
+        )
+    }
+
+    @Test
+    fun `createInstallStatusPendingIntent uses explicit UpdateInstallReceiver component and FLAG_MUTABLE on API 31+`() {
+        val pendingIntent = AppUpdater.createInstallStatusPendingIntent(
+            application,
+            sessionId = 42,
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+        )
+
+        val shadow = Shadows.shadowOf(pendingIntent)
+        assertTrue(shadow.isBroadcastIntent)
+        val savedIntent = shadow.savedIntent
+        assertEquals(
+            UpdateInstallReceiver::class.java.name,
+            savedIntent.component?.className,
+        )
+        assertEquals(UpdateInstallReceiver.ACTION_INSTALL_STATUS, savedIntent.action)
+        assertEquals(42, savedIntent.getIntExtra(UpdateInstallReceiver.EXTRA_SESSION_ID, -1))
+        val flags = shadow.flags
+        assertTrue(
+            "Expected FLAG_UPDATE_CURRENT",
+            (flags and PendingIntent.FLAG_UPDATE_CURRENT) != 0,
+        )
+        assertTrue(
+            "Expected FLAG_MUTABLE on API 31+",
+            (flags and PendingIntent.FLAG_MUTABLE) != 0,
+        )
+    }
+
+    @Test
+    fun `installVerifiedApk falls back to ACTION_VIEW when PackageInstaller session fails before commit`() {
+        val apkFile = createCachedApk()
+        AppUpdater.canInstallPackagesOverride = { true }
+        AppUpdater.packageInstallerSessionInstallerOverride = { _, _ ->
+            throw IOException("simulated session failure")
+        }
+
+        val result = AppUpdater.installVerifiedApk(application, apkFile)
+
+        assertEquals(InstallLaunchResult.LaunchedInstaller, result)
+        assertEquals(UpdateInstallState.Idle, AppUpdater.installStateFlow.value)
+        assertTrue(
+            "Cached APK must remain available for the FileProvider fallback",
+            apkFile.exists(),
+        )
+        val startedIntent = Shadows.shadowOf(application).nextStartedActivity
+        assertNotNull("Expected ACTION_VIEW fallback to start an Activity", startedIntent)
+        assertEquals(Intent.ACTION_VIEW, startedIntent.action)
+        assertEquals("application/vnd.android.package-archive", startedIntent.type)
+        assertTrue(
+            "Expected temporary read permission grant for FileProvider URI",
+            (startedIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0,
+        )
+        val contentUri = startedIntent.data
+        assertNotNull("Expected FileProvider content URI", contentUri)
+        assertEquals("content", contentUri?.scheme)
+        assertEquals("${application.packageName}.fileprovider", contentUri?.authority)
+    }
+
+    @Test
+    fun `installVerifiedApk rejects APK outside updates cache dir and requests unknown sources permission when denied`() {
+        val outsideApk = File(application.cacheDir, "outside-update.apk").apply {
+            writeText("outside-apk")
+        }
+
+        val outsideResult = AppUpdater.installVerifiedApk(application, outsideApk)
+
+        assertTrue(outsideResult is InstallLaunchResult.Error)
+
+        val cachedApk = createCachedApk()
+        AppUpdater.canInstallPackagesOverride = { false }
+
+        val deniedResult = AppUpdater.installVerifiedApk(application, cachedApk)
+
+        assertEquals(InstallLaunchResult.NeedsUnknownSourcesPermission, deniedResult)
+        val settingsIntent = Shadows.shadowOf(application).nextStartedActivity
+        assertNotNull("Expected unknown app sources settings screen", settingsIntent)
+        assertEquals(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, settingsIntent.action)
+    }
+
+    @Test
+    fun `UpdateInstallReceiver handles STATUS_PENDING_USER_ACTION by launching confirmation intent with FLAG_ACTIVITY_NEW_TASK`() {
+        val receiver = UpdateInstallReceiver()
+        val broadcast = Intent(UpdateInstallReceiver.ACTION_INSTALL_STATUS).apply {
+            putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_PENDING_USER_ACTION)
+            putExtra(Intent.EXTRA_INTENT, Intent("com.example.CONFIRM_INSTALL"))
+        }
+
+        receiver.onReceive(application, broadcast)
+
+        assertEquals(UpdateInstallState.PendingUserAction, AppUpdater.installStateFlow.value)
+        val startedIntent = Shadows.shadowOf(application).nextStartedActivity
+        assertNotNull("Expected installation confirmation intent to start", startedIntent)
+        assertEquals("com.example.CONFIRM_INSTALL", startedIntent.action)
+        assertTrue(
+            "Expected FLAG_ACTIVITY_NEW_TASK on confirmation intent",
+            (startedIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0,
+        )
+    }
+
+    @Test
+    fun `UpdateInstallReceiver handles STATUS_SUCCESS and STATUS_FAILURE_* codes`() {
+        val receiver = UpdateInstallReceiver()
+        fun sendStatus(status: Int) {
+            receiver.onReceive(
+                application,
+                Intent(UpdateInstallReceiver.ACTION_INSTALL_STATUS)
+                    .putExtra(PackageInstaller.EXTRA_STATUS, status),
+            )
+        }
+
+        sendStatus(PackageInstaller.STATUS_SUCCESS)
+        assertEquals(UpdateInstallState.Succeeded, AppUpdater.installStateFlow.value)
+
+        sendStatus(PackageInstaller.STATUS_FAILURE_ABORTED)
+        val aborted = AppUpdater.installStateFlow.value
+        assertTrue("Expected Failed for aborted install", aborted is UpdateInstallState.Failed)
+        aborted as UpdateInstallState.Failed
+        assertEquals(PackageInstaller.STATUS_FAILURE_ABORTED, aborted.statusCode)
+        assertTrue(aborted.isAborted)
+        assertTrue(
+            "Expected Portuguese cancellation message: ${aborted.message}",
+            aborted.message.contains("cancelad", ignoreCase = true),
+        )
+
+        sendStatus(PackageInstaller.STATUS_FAILURE_STORAGE)
+        val storage = AppUpdater.installStateFlow.value
+        assertTrue("Expected Failed for storage failure", storage is UpdateInstallState.Failed)
+        storage as UpdateInstallState.Failed
+        assertEquals(PackageInstaller.STATUS_FAILURE_STORAGE, storage.statusCode)
+        assertFalse(storage.isAborted)
+        assertTrue(
+            "Expected insufficient storage message: ${storage.message}",
+            storage.message.contains("espaço insuficiente", ignoreCase = true),
+        )
+
+        sendStatus(PackageInstaller.STATUS_FAILURE_INCOMPATIBLE)
+        val incompatible = AppUpdater.installStateFlow.value
+        assertTrue(
+            "Expected Failed for incompatible install",
+            incompatible is UpdateInstallState.Failed,
+        )
+        incompatible as UpdateInstallState.Failed
+        assertEquals(PackageInstaller.STATUS_FAILURE_INCOMPATIBLE, incompatible.statusCode)
+        assertFalse(incompatible.isAborted)
+        assertTrue(
+            "Expected incompatible message: ${incompatible.message}",
+            incompatible.message.contains("incompatível", ignoreCase = true),
+        )
+
+        for (status in listOf(
+            PackageInstaller.STATUS_FAILURE_CONFLICT,
+            PackageInstaller.STATUS_FAILURE_BLOCKED,
+            PackageInstaller.STATUS_FAILURE_INVALID,
+            PackageInstaller.STATUS_FAILURE,
+        )) {
+            sendStatus(status)
+            val failed = AppUpdater.installStateFlow.value
+            assertTrue("Expected Failed for status $status", failed is UpdateInstallState.Failed)
+            failed as UpdateInstallState.Failed
+            assertEquals(status, failed.statusCode)
+            assertFalse(failed.isAborted)
+            assertTrue("Expected non-blank message for status $status", failed.message.isNotBlank())
+        }
+
+        receiver.onReceive(
+            application,
+            Intent(UpdateInstallReceiver.ACTION_INSTALL_STATUS)
+                .putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+                .putExtra(
+                    PackageInstaller.EXTRA_STATUS_MESSAGE,
+                    "erro detalhado do sistema",
+                ),
+        )
+        val genericWithMessage = AppUpdater.installStateFlow.value
+        assertTrue(genericWithMessage is UpdateInstallState.Failed)
+        genericWithMessage as UpdateInstallState.Failed
+        assertEquals(PackageInstaller.STATUS_FAILURE, genericWithMessage.statusCode)
+        assertEquals("erro detalhado do sistema", genericWithMessage.message)
+
+        sendStatus(PackageInstaller.STATUS_SUCCESS)
+        assertEquals(UpdateInstallState.Succeeded, AppUpdater.installStateFlow.value)
+        receiver.onReceive(
+            application,
+            Intent("com.example.UNRELATED_ACTION")
+                .putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE),
+        )
+        assertEquals(UpdateInstallState.Succeeded, AppUpdater.installStateFlow.value)
+        receiver.onReceive(application, Intent(UpdateInstallReceiver.ACTION_INSTALL_STATUS))
+        assertEquals(UpdateInstallState.Succeeded, AppUpdater.installStateFlow.value)
+    }
+
+    private fun createCachedApk(name: String = RELEASE_APK_NAME): File {
+        val updatesDir = File(application.cacheDir, AppUpdater.UPDATES_CACHE_SUBDIR)
+        assertTrue("Expected updates cache dir to exist", updatesDir.exists() || updatesDir.mkdirs())
+        return File(updatesDir, name).apply {
+            writeBytes("fake-apk-bytes".toByteArray(Charsets.UTF_8))
+        }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29])
+class AppUpdaterApi29InstallSessionTest {
+
+    private lateinit var application: Application
+
+    @Before
+    fun setUp() {
+        application = ApplicationProvider.getApplicationContext()
+        AppUpdater.resetTestHooks()
+    }
+
+    @After
+    fun tearDown() {
+        AppUpdater.resetTestHooks()
+    }
+
+    @Test
+    fun `createInstallStatusPendingIntent omits FLAG_MUTABLE on API 29 and targets UpdateInstallReceiver`() {
+        assertEquals(Build.VERSION_CODES.Q, Build.VERSION.SDK_INT)
+
+        val pendingIntent = AppUpdater.createInstallStatusPendingIntent(
+            application,
+            sessionId = 42,
+        )
+
+        val shadow = Shadows.shadowOf(pendingIntent)
+        assertTrue(shadow.isBroadcastIntent)
+        val savedIntent = shadow.savedIntent
+        assertEquals(
+            UpdateInstallReceiver::class.java.name,
+            savedIntent.component?.className,
+        )
+        assertEquals(UpdateInstallReceiver.ACTION_INSTALL_STATUS, savedIntent.action)
+        assertEquals(42, savedIntent.getIntExtra(UpdateInstallReceiver.EXTRA_SESSION_ID, -1))
+        val flags = shadow.flags
+        assertTrue(
+            "Expected FLAG_UPDATE_CURRENT",
+            (flags and PendingIntent.FLAG_UPDATE_CURRENT) != 0,
+        )
+        // PendingIntent.FLAG_MUTABLE (0x02000000) does not exist on API 29; assert it is unset.
+        assertEquals(0, flags and 0x02000000)
+    }
+
+    @Test
+    fun `installVerifiedApk installs via PackageInstaller Session and deletes cached APK on API 29`() {
+        assertEquals(Build.VERSION_CODES.Q, Build.VERSION.SDK_INT)
+        val updatesDir = File(application.cacheDir, AppUpdater.UPDATES_CACHE_SUBDIR)
+        assertTrue("Expected updates cache dir to exist", updatesDir.exists() || updatesDir.mkdirs())
+        val apkFile = File(updatesDir, RELEASE_APK_NAME).apply {
+            writeBytes("fake-apk-bytes".toByteArray(Charsets.UTF_8))
+        }
+        AppUpdater.canInstallPackagesOverride = { true }
+
+        val result = AppUpdater.installVerifiedApk(application, apkFile)
+
+        assertEquals(InstallLaunchResult.LaunchedInstaller, result)
+        assertFalse("Cached APK must be deleted after commit on API 29", apkFile.exists())
+        assertTrue(AppUpdater.installStateFlow.value is UpdateInstallState.Installing)
+        val sessions = application.packageManager.packageInstaller.mySessions
+        assertEquals(1, sessions.size)
+        assertEquals(application.packageName, sessions.single().appPackageName)
     }
 }

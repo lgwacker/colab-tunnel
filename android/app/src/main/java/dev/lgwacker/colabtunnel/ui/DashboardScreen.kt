@@ -1,6 +1,7 @@
 package dev.lgwacker.colabtunnel.ui
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -89,10 +90,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -333,7 +334,8 @@ fun DashboardScreen(
             if (
                 updateState is UpdateUiState.Available ||
                 updateState is UpdateUiState.Downloading ||
-                updateState is UpdateUiState.ReadyToInstall
+                updateState is UpdateUiState.ReadyToInstall ||
+                updateState is UpdateUiState.Installing
             ) {
                 UpdateBannerCard(
                     updateState = updateState,
@@ -651,6 +653,42 @@ private fun UpdateBannerCard(
                         text = progressLabel,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
+                        color = TunnelColors.TextSecondary,
+                    )
+                }
+            }
+        }
+
+        is UpdateUiState.Installing -> {
+            val release = updateState.release
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = TunnelColors.SurfaceCard,
+                border = BorderStroke(1.dp, TunnelColors.BorderSubtle),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Instalando ${release.tagName}...",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TunnelColors.TextPrimary,
+                    )
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                        color = TunnelColors.TextPrimary,
+                        trackColor = TunnelColors.QuotaTrack,
+                        strokeCap = StrokeCap.Round,
+                        gapSize = 0.dp,
+                    )
+                    Text(
+                        text = updateState.message,
+                        fontSize = 12.sp,
                         color = TunnelColors.TextSecondary,
                     )
                 }
@@ -1471,7 +1509,8 @@ private fun BatteryStatusPill() {
 @Composable
 private fun AdbUsbSection() {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val clipboardScope = rememberCoroutineScope()
     var expanded by rememberSaveable { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1524,8 +1563,16 @@ private fun AdbUsbSection() {
                         AdbCommandRow(
                             command = command,
                             onCopy = {
-                                clipboard.setText(AnnotatedString(command))
-                                Toast.makeText(context, "Comando copiado", Toast.LENGTH_SHORT).show()
+                                clipboardScope.launch {
+                                    clipboard.setClipEntry(
+                                        ClipEntry(ClipData.newPlainText("adb_command", command)),
+                                    )
+                                    Toast.makeText(
+                                        context,
+                                        "Comando copiado",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
                             },
                         )
                     }
@@ -1602,7 +1649,7 @@ private fun OAuthReauthDialog(
     onSuccess: () -> Unit,
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
 
     var credentials by remember { mutableStateOf<OAuthCredentials?>(null) }
@@ -1754,9 +1801,16 @@ private fun OAuthReauthDialog(
                     trailingIcon = {
                         TextButton(
                             onClick = {
-                                val pasted = clipboard.getText()?.text
-                                if (!pasted.isNullOrBlank()) {
-                                    code = pasted.trim()
+                                scope.launch {
+                                    val clipData = clipboard.getClipEntry()?.clipData
+                                    val pasted = if (clipData != null && clipData.itemCount > 0) {
+                                        clipData.getItemAt(0)?.coerceToText(context)?.toString()
+                                    } else {
+                                        null
+                                    }
+                                    if (!pasted.isNullOrBlank()) {
+                                        code = pasted.trim()
+                                    }
                                 }
                             },
                         ) {

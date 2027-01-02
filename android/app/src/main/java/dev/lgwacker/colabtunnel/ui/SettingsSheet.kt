@@ -490,7 +490,8 @@ fun SettingsSheet(
                 UpdateStatusDetail(updateState = updateState)
 
                 val updateBusy = updateState is UpdateUiState.Checking ||
-                    updateState is UpdateUiState.Downloading
+                    updateState is UpdateUiState.Downloading ||
+                    updateState is UpdateUiState.Installing
                 OutlinedButton(
                     onClick = onCheckUpdates,
                     enabled = !updateBusy && !saving,
@@ -713,6 +714,10 @@ private fun UpdateStatusLine(updateState: UpdateUiState) {
             text = "Baixando ${updateState.release.tagName}..."
             color = TunnelColors.TextSecondary
         }
+        is UpdateUiState.Installing -> {
+            text = "Instalando ${updateState.release.tagName}..."
+            color = TunnelColors.TextSecondary
+        }
         is UpdateUiState.ReadyToInstall -> {
             text = "${updateState.release.tagName} pronto para instalar (SHA-256 verificado)"
             color = TunnelColors.TextPrimary
@@ -788,6 +793,22 @@ private fun UpdateStatusDetail(updateState: UpdateUiState) {
                 text = progressLabel,
                 fontSize = 11.sp,
                 color = TunnelColors.TextMuted,
+            )
+        }
+        is UpdateUiState.Installing -> {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp),
+                color = TunnelColors.TextPrimary,
+                trackColor = TunnelColors.QuotaTrack,
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+            )
+            Text(
+                text = updateState.message,
+                fontSize = 12.sp,
+                color = TunnelColors.TextSecondary,
             )
         }
         is UpdateUiState.ReadyToInstall -> {
