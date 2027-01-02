@@ -296,6 +296,7 @@ func dialKernelChannels(ctx context.Context, dialer *websocket.Dialer, baseURL, 
 	if err != nil {
 		return nil, handshakeError(resp, err)
 	}
+	ws.SetReadLimit(1 << 20)
 	return ws, nil
 }
 

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -48,6 +50,10 @@ func TestIsBlockedIP(t *testing.T) {
 		{name: "ipv6 link-local fe80::1", ip: net.ParseIP("fe80::1"), want: true},
 		{name: "ipv6 link-local febf::1", ip: net.ParseIP("febf::1"), want: true},
 		{name: "ipv6 multicast ff02::1", ip: net.ParseIP("ff02::1"), want: true},
+		{name: "ipv6 6to4 2002::/16", ip: net.ParseIP("2002:c0a8:101::1"), want: true},
+		{name: "ipv6 nat64 well-known 64:ff9b::/96", ip: net.ParseIP("64:ff9b::7f00:1"), want: true},
+		{name: "ipv6 nat64 local-use 64:ff9b:1::/48", ip: net.ParseIP("64:ff9b:1::1"), want: true},
+		{name: "ipv6 teredo 2001::/32", ip: net.ParseIP("2001::1"), want: true},
 
 		// IPv4-mapped IPv6 must be unmapped and blocked.
 		{name: "mapped loopback ::ffff:127.0.0.1", ip: net.ParseIP("::ffff:127.0.0.1"), want: true},
@@ -74,6 +80,7 @@ func TestIsBlockedIP(t *testing.T) {
 		{name: "public above 100.64/10", ip: net.ParseIP("100.128.0.1"), want: false},
 		{name: "public ipv6 cloudflare", ip: net.ParseIP("2606:4700:4700::1111"), want: false},
 		{name: "public ipv6 google", ip: net.ParseIP("2001:4860:4860::8888"), want: false},
+		{name: "public ipv6 google 2a00", ip: net.ParseIP("2a00:1450:4001:81a::200e"), want: false},
 		{name: "mapped public ::ffff:1.1.1.1", ip: net.ParseIP("::ffff:1.1.1.1"), want: false},
 	}
 
@@ -1133,6 +1140,9 @@ func TestNewServerDefaults(t *testing.T) {
 	if srv.lookupIP == nil {
 		t.Fatal("default LookupIP is nil")
 	}
+	if cap(srv.sem) != defaultMaxConcurrentConns {
+		t.Fatalf("default semaphore capacity = %d, want %d", cap(srv.sem), defaultMaxConcurrentConns)
+	}
 
 	custom := 123 * time.Millisecond
 	srv2 := NewServer(Options{ConnectTimeout: custom})
@@ -1140,9 +1150,17 @@ func TestNewServerDefaults(t *testing.T) {
 		t.Fatalf("connectTimeout = %v, want %v", srv2.connectTimeout, custom)
 	}
 
-	srv3 := NewServer(Options{ConnectTimeout: -time.Second})
+	srv3 := NewServer(Options{ConnectTimeout: -time.Second, MaxConcurrentConns: -5})
 	if srv3.connectTimeout != defaultConnectTimeout {
 		t.Fatalf("negative connectTimeout = %v, want default %v", srv3.connectTimeout, defaultConnectTimeout)
+	}
+	if cap(srv3.sem) != defaultMaxConcurrentConns {
+		t.Fatalf("negative MaxConcurrentConns semaphore capacity = %d, want %d", cap(srv3.sem), defaultMaxConcurrentConns)
+	}
+
+	srv4 := NewServer(Options{MaxConcurrentConns: 3})
+	if cap(srv4.sem) != 3 {
+		t.Fatalf("custom semaphore capacity = %d, want 3", cap(srv4.sem))
 	}
 }
 
@@ -1454,5 +1472,192 @@ func TestServeReturnsAcceptError(t *testing.T) {
 	srv := NewServer(Options{})
 	if err := srv.Serve(testErrListener{err: want}); !errors.Is(err, want) {
 		t.Fatalf("Serve returned %v, want %v", err, want)
+	}
+}
+
+func TestHandshakeReadDeadlineSilentClient(t *testing.T) {
+	timeout := 80 * time.Millisecond
+	srv := NewServer(Options{ConnectTimeout: timeout})
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- srv.ServeConn(context.Background(), server)
+	}()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeConn did not return for silent client")
+	}
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("ServeConn returned nil for silent client")
+	}
+	var ne net.Error
+	if !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("ServeConn error = %v, want timeout error", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("handshake deadline took %v, want ~%v", elapsed, timeout)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, rerr := client.Read(one[:]); rerr == nil {
+		t.Fatal("client connection still open after handshake deadline")
+	}
+}
+
+func TestMaxConcurrentConnsRejectsExcessAndReleasesSlot(t *testing.T) {
+	firstUpstream, firstEchoDone := testEchoPipe(t)
+	secondUpstream, secondEchoDone := testEchoPipe(t)
+	var dialCalls atomic.Int32
+	dialer := &testDialer{fn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dialCalls.Add(1) == 1 {
+			return firstUpstream, nil
+		}
+		return secondUpstream, nil
+	}}
+	srv := NewServer(Options{Dial: dialer.dial, MaxConcurrentConns: 1})
+
+	client1, done1 := testStartServeConn(t, context.Background(), srv)
+	rep, raw := testHandshake(t, client1, testReqIPv4(cmdConnect, net.ParseIP("1.1.1.1"), 443))
+	if rep.rep != repSucceeded {
+		t.Fatalf("client1 reply = %+v (raw %x), want success", rep, raw)
+	}
+
+	client2, server2 := net.Pipe()
+	t.Cleanup(func() { _ = client2.Close() })
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- srv.ServeConn(context.Background(), server2)
+	}()
+	err := testWait(t, done2, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "max concurrent connections reached") {
+		t.Fatalf("second ServeConn error = %v, want max concurrent connections rejection", err)
+	}
+	_ = client2.SetReadDeadline(time.Now().Add(time.Second))
+	var one [1]byte
+	if _, rerr := client2.Read(one[:]); rerr == nil {
+		t.Fatal("rejected client connection was not closed")
+	}
+
+	// Closing the first connection must release its slot.
+	_ = client1.Close()
+	if err := testWait(t, done1, 3*time.Second); err != nil {
+		t.Fatalf("client1 ServeConn returned %v, want nil", err)
+	}
+	select {
+	case <-firstEchoDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first echo goroutine did not exit")
+	}
+
+	client3, done3 := testStartServeConn(t, context.Background(), srv)
+	rep3, raw3 := testHandshake(t, client3, testReqIPv4(cmdConnect, net.ParseIP("1.1.1.1"), 443))
+	if rep3.rep != repSucceeded {
+		t.Fatalf("client3 reply = %+v (raw %x), want success after slot release", rep3, raw3)
+	}
+	payload := []byte("slot-released")
+	if err := writeFull(client3, payload); err != nil {
+		t.Fatalf("client3 write: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(client3, got); err != nil {
+		t.Fatalf("client3 read echo: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("client3 echo = %q, want %q", got, payload)
+	}
+	_ = client3.Close()
+	if err := testWait(t, done3, 3*time.Second); err != nil {
+		t.Fatalf("client3 ServeConn returned %v, want nil", err)
+	}
+	select {
+	case <-secondEchoDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second echo goroutine did not exit")
+	}
+}
+
+func TestOnProgressBatchesMultiMiBTransfer(t *testing.T) {
+	upstream, echoDone := testEchoPipe(t)
+	bound := &net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 4242}
+	wrapped := &testAddrConn{Conn: upstream, local: bound}
+	dialer := &testDialer{fn: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return wrapped, nil
+	}}
+	var (
+		progressCalls atomic.Int64
+		progressTx    atomic.Int64
+		progressRx    atomic.Int64
+		bytesCalls    atomic.Int64
+		bytesTx       atomic.Int64
+		bytesRx       atomic.Int64
+	)
+	srv := NewServer(Options{
+		Dial: dialer.dial,
+		OnProgress: func(tx, rx int64) {
+			progressCalls.Add(1)
+			progressTx.Add(tx)
+			progressRx.Add(rx)
+		},
+		OnBytes: func(tx, rx int64) {
+			bytesCalls.Add(1)
+			bytesTx.Add(tx)
+			bytesRx.Add(rx)
+		},
+	})
+	client, done := testStartServeConn(t, context.Background(), srv)
+	rep, raw := testHandshake(t, client, testReqIPv4(cmdConnect, net.ParseIP("1.1.1.1"), 443))
+	if rep.rep != repSucceeded {
+		t.Fatalf("reply = %+v (raw %x), want success", rep, raw)
+	}
+
+	payload := bytes.Repeat([]byte{0x5a}, 4*1024*1024)
+	writeErr := make(chan error, 1)
+	go func() {
+		if err := client.SetWriteDeadline(time.Now().Add(20 * time.Second)); err != nil {
+			writeErr <- err
+			return
+		}
+		_, err := client.Write(payload)
+		writeErr <- err
+	}()
+	got := make([]byte, len(payload))
+	if err := client.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	if _, err := io.ReadFull(client, got); err != nil {
+		t.Fatalf("read echoed multi-MiB payload: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("write multi-MiB payload: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("echoed multi-MiB payload mismatch")
+	}
+	_ = client.Close()
+	if err := testWait(t, done, 5*time.Second); err != nil {
+		t.Fatalf("ServeConn returned %v, want nil", err)
+	}
+	select {
+	case <-echoDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("echo goroutine did not exit")
+	}
+
+	want := int64(len(payload))
+	if progressTx.Load() != want || progressRx.Load() != want {
+		t.Fatalf("OnProgress totals = (%d, %d), want (%d, %d)", progressTx.Load(), progressRx.Load(), want, want)
+	}
+	if bytesCalls.Load() != 1 || bytesTx.Load() != want || bytesRx.Load() != want {
+		t.Fatalf("OnBytes = calls=%d (%d, %d), want calls=1 (%d, %d)", bytesCalls.Load(), bytesTx.Load(), bytesRx.Load(), want, want)
+	}
+	unbatchedCallbacks := int64(2 * (len(payload) / relayBufSize))
+	if calls := progressCalls.Load(); calls <= 0 || calls >= unbatchedCallbacks/2 {
+		t.Fatalf("OnProgress calls = %d, want batched (< %d; unbatched chunk callbacks ~%d)", calls, unbatchedCallbacks/2, unbatchedCallbacks)
 	}
 }

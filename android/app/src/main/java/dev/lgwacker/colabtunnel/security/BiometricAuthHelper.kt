@@ -28,8 +28,9 @@ object BiometricAuthHelper {
     /**
      * Abre o BiometricPrompt com biometria forte + PIN/padrão/senha.
      *
-     * API 30+: `BIOMETRIC_STRONG or DEVICE_CREDENTIAL`, sem botão negativo.
-     * API 29: `setDeviceCredentialAllowed(true)` para compatibilidade.
+     * API 30+: `BIOMETRIC_STRONG or DEVICE_CREDENTIAL`.
+     * API 29: `BIOMETRIC_WEAK or DEVICE_CREDENTIAL` via `setAllowedAuthenticators`,
+     * sem botão negativo.
      */
     fun authenticate(
         activity: FragmentActivity,
@@ -60,14 +61,7 @@ object BiometricAuthHelper {
         val promptInfo = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title.ifBlank { "Confirme sua identidade" })
             .setSubtitle(subtitle.ifBlank { "Use biometria ou PIN do aparelho" })
-            .apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setAllowedAuthenticators(authenticators)
-                } else {
-                    @Suppress("DEPRECATION")
-                    setDeviceCredentialAllowed(true)
-                }
-            }
+            .setAllowedAuthenticators(authenticators)
             .build()
 
         val callback = object : BiometricPrompt.AuthenticationCallback() {

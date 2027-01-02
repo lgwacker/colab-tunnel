@@ -58,7 +58,7 @@ Gerado por `colabctl export-android-bundle` e aberto no app por `Mobile.decryptB
 ## 4. Listeners locais e superfície Android
 
 - **Somente loopback** — os forwards locais escutam exclusivamente em `127.0.0.1:49378` (T3) e `127.0.0.1:49377` (OpenCode, quando habilitado). Não há bind em `0.0.0.0`/IPv6 público/LAN. O acesso remoto é sempre via `adb forward` explícito no PC ou pelo próprio WebView/app no telefone.
-- **Serviço não exportado** — `TunnelForegroundService` é `exported="false"`; `BootReceiver` é exportado apenas para o broadcast protegido `BOOT_COMPLETED` e só inicia o serviço em standby se `Vault.hasConfig()` for verdadeiro. O app não usa `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`; o usuário concede "Sem restrições" manualmente nas configurações do Android.
+- **Serviços não exportados** — `TunnelForegroundService` e `BootReceiver` são `exported="false"` (o SO continua entregando `BOOT_COMPLETED` e `MY_PACKAGE_REPLACED` ao `BootReceiver`, bloqueando broadcasts forjados por apps de terceiros), e o `BootReceiver` só inicia o serviço em standby se `Vault.hasConfig()` for verdadeiro. O app não usa `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`; o usuário concede "Sem restrições" manualmente nas configurações do Android.
 - **Sem autenticação local** — qualquer processo no próprio telefone que alcance `127.0.0.1:49378/49377` usa o túnel; isso é equivalente ao loopback do Termux e não cruza a fronteira do aparelho. No PC, a exposição depende do `adb forward` (USB/autorização de depuração do usuário).
 
 ## 5. Reverse SOCKS5 (`-R 127.0.0.1:49379`): SSRF e pivot para LAN

@@ -64,6 +64,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -89,6 +90,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -1195,9 +1197,14 @@ private fun QuotaRefreshButton(
 ) {
     Box(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .size(28.dp)
             .clip(CircleShape)
-            .clickable(enabled = !isLoading, onClick = onClick),
+            .clickable(
+                enabled = !isLoading,
+                role = Role.Button,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         if (isLoading) {
@@ -1391,8 +1398,13 @@ private fun BatteryStatusPill() {
 
     Surface(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = !ignoring) { openAppDetailsSettings(context) },
+            .clickable(
+                enabled = !ignoring,
+                role = Role.Button,
+                onClick = { openAppDetailsSettings(context) },
+            ),
         shape = RoundedCornerShape(10.dp),
         color = TunnelColors.SurfaceCard,
         border = BorderStroke(1.dp, borderColor),
@@ -1432,6 +1444,7 @@ private fun AdbUsbSection() {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .minimumInteractiveComponentSize()
                 .clip(RoundedCornerShape(10.dp))
                 .clickable { expanded = !expanded }
                 .padding(vertical = 8.dp),
@@ -1523,9 +1536,13 @@ private fun AdbCommandRow(
             )
             Box(
                 modifier = Modifier
+                    .minimumInteractiveComponentSize()
                     .size(34.dp)
                     .clip(CircleShape)
-                    .clickable(onClick = onCopy),
+                    .clickable(
+                        role = Role.Button,
+                        onClick = onCopy,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -1761,7 +1778,7 @@ private fun OAuthReauthDialog(
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = TunnelColors.Background,
+                        color = TunnelColors.TextSecondary,
                     )
                     Spacer(Modifier.width(8.dp))
                 }

@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"bytes"
+	"crypto/pbkdf2"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,7 +13,6 @@ import (
 	"testing"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/pbkdf2"
 )
 
 func mustHex(t *testing.T, s string) []byte {
@@ -190,7 +190,10 @@ func sealEnvelope(t *testing.T, payloadJSON []byte, passphrase string, iteration
 	t.Helper()
 	salt := bytes.Repeat([]byte{0x11}, 16)
 	nonce := bytes.Repeat([]byte{0x22}, 12)
-	key := pbkdf2.Key([]byte(passphrase), salt, iterations, 32, sha256.New)
+	key, err := pbkdf2.Key(sha256.New, passphrase, salt, iterations, 32)
+	if err != nil {
+		t.Fatalf("pbkdf2.Key: %v", err)
+	}
 	aead, err := chacha20poly1305.New(key)
 	if err != nil {
 		t.Fatalf("chacha20poly1305.New: %v", err)
@@ -390,6 +393,46 @@ func TestDecryptIterationsBoundaryAndPayloadValidation(t *testing.T) {
 			t.Fatalf("Decrypt valid envelope with invalid payload %q returned %+v", bad, got)
 		}
 	}
+}
+
+func TestDecryptIterationsUpperBoundAndRoundtrip(t *testing.T) {
+	if maxIterations != 2_000_000 {
+		t.Fatalf("maxIterations = %d, want 2000000", maxIterations)
+	}
+	passphrase := "upper-bound-passphrase"
+	payload := validPayload()
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Iteration counts above maxIterations must be rejected before key
+	// derivation so a hostile bundle cannot pin the CPU.
+	t.Run("above_maximum_rejected", func(t *testing.T) {
+		base := parseEnvelope(t, sealEnvelope(t, payloadJSON, passphrase, minIterations, BundleAAD))
+		for _, iterations := range []int{maxIterations + 1, maxIterations * 10} {
+			env := base
+			env.Iterations = iterations
+			_, err := Decrypt(resealEnvelope(t, env), passphrase)
+			if err == nil {
+				t.Fatalf("Decrypt accepted iterations %d above maxIterations %d", iterations, maxIterations)
+			}
+			if !strings.Contains(err.Error(), "iterations") {
+				t.Fatalf("error %q does not mention iterations", err)
+			}
+		}
+	})
+
+	t.Run("roundtrip_minimum_iterations", func(t *testing.T) {
+		raw := sealEnvelope(t, payloadJSON, passphrase, minIterations, BundleAAD)
+		got, err := Decrypt(raw, passphrase)
+		if err != nil {
+			t.Fatalf("Decrypt at minIterations: %v", err)
+		}
+		if !reflect.DeepEqual(got, payload) {
+			t.Fatalf("roundtrip payload mismatch:\n got %#v\nwant %#v", got, payload)
+		}
+	})
 }
 
 func TestEncryptRejectsInvalidInputs(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -462,22 +463,32 @@ func TestMobileEngineLifecycleAndStatusJSON(t *testing.T) {
 	}
 
 	// Listener received valid JSON snapshots reflecting the state changes.
-	events := listener.snapshot()
+	// Delivery is asynchronous via the status dispatcher, so poll briefly.
+	deadline := time.Now().Add(2 * time.Second)
+	var events []string
+	var sawStandby, sawScreenOff bool
+	for {
+		events = listener.snapshot()
+		sawStandby, sawScreenOff = false, false
+		for _, ev := range events {
+			var w wireStatus
+			if err := json.Unmarshal([]byte(ev), &w); err != nil {
+				t.Fatalf("listener received invalid JSON: %v", err)
+			}
+			if w.State == "STANDBY" {
+				sawStandby = true
+			}
+			if !w.ScreenOn {
+				sawScreenOff = true
+			}
+		}
+		if (len(events) > 0 && sawStandby && sawScreenOff) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if len(events) == 0 {
 		t.Fatal("StatusListener received no events")
-	}
-	var sawStandby, sawScreenOff bool
-	for _, ev := range events {
-		var w wireStatus
-		if err := json.Unmarshal([]byte(ev), &w); err != nil {
-			t.Fatalf("listener received invalid JSON: %v", err)
-		}
-		if w.State == "STANDBY" {
-			sawStandby = true
-		}
-		if !w.ScreenOn {
-			sawScreenOff = true
-		}
 	}
 	if !sawStandby {
 		t.Fatalf("listener never saw STANDBY: %v", events)
@@ -800,6 +811,252 @@ func TestDecryptBundleErrors(t *testing.T) {
 	}
 	if _, err := DecryptBundle(blob, "wrong"); err == nil {
 		t.Error("DecryptBundle accepted wrong passphrase")
+	}
+}
+
+func TestDecryptBundleRejectsOversizedPayload(t *testing.T) {
+	if maxBundleBytes != 8<<20 {
+		t.Fatalf("maxBundleBytes = %d, want %d", maxBundleBytes, 8<<20)
+	}
+	oversized := make([]byte, maxBundleBytes+1)
+	if _, err := DecryptBundle(oversized, fixturePassphrase); err == nil {
+		t.Fatal("DecryptBundle accepted payload larger than 8 MiB")
+	} else if !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized bundle error = %q, want explicit size limit error", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestExchangeOAuthCodeDefaultClientAndContextTimeout(t *testing.T) {
+	origClient := exchangeHTTPClient
+	origURI := exchangeTokenURI
+	t.Cleanup(func() {
+		exchangeHTTPClient = origClient
+		exchangeTokenURI = origURI
+	})
+
+	if exchangeHTTPClient == nil {
+		t.Fatal("default exchangeHTTPClient is nil")
+	}
+	if exchangeHTTPClient == http.DefaultClient {
+		t.Fatal("default exchangeHTTPClient shares http.DefaultClient")
+	}
+	if got := exchangeHTTPClient.Timeout; got != 30*time.Second {
+		t.Fatalf("default exchangeHTTPClient.Timeout = %v, want 30s", got)
+	}
+
+	var hasDeadline bool
+	var remaining time.Duration
+	exchangeHTTPClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var deadline time.Time
+			deadline, hasDeadline = req.Context().Deadline()
+			if hasDeadline {
+				remaining = time.Until(deadline)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"access_token":"tok","expires_in":3600,"token_type":"Bearer"}`)),
+				Request:    req,
+			}, nil
+		}),
+	}
+	exchangeTokenURI = "https://oauth2.googleapis.com/token"
+
+	out, err := ExchangeOAuthCode("cid", "csecret", "code")
+	if err != nil {
+		t.Fatalf("ExchangeOAuthCode: %v", err)
+	}
+	if !strings.Contains(out, `"access_token":"tok"`) {
+		t.Fatalf("ExchangeOAuthCode output = %q", out)
+	}
+	if !hasDeadline {
+		t.Fatal("ExchangeOAuthCode did not enforce a request context deadline")
+	}
+	if remaining <= 0 || remaining > 30*time.Second || remaining < 20*time.Second {
+		t.Fatalf("context timeout remaining = %v, want ~30s", remaining)
+	}
+}
+
+type panicOnceListener struct {
+	mu     sync.Mutex
+	calls  int
+	events []string
+}
+
+func (l *panicOnceListener) OnStatusChanged(statusJSON string) {
+	l.mu.Lock()
+	l.calls++
+	if l.calls == 1 {
+		l.mu.Unlock()
+		panic("status listener panic")
+	}
+	l.events = append(l.events, statusJSON)
+	l.mu.Unlock()
+}
+
+func (l *panicOnceListener) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.events))
+	copy(out, l.events)
+	return out
+}
+
+func TestMobileStatusListenerPanicRecovered(t *testing.T) {
+	payload := fixturePayload()
+	payload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	payload.ReverseSocksPort = 0
+	payload.R2Crypt.PasswordIsObscured = false
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	listener := &panicOnceListener{}
+	eng, err := NewEngine(string(configJSON), t.TempDir(), listener)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Stop()
+
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	eng.NotifyScreenState(false)
+	eng.UpdateIdleTimeoutSeconds(42)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var events []string
+	for {
+		events = listener.snapshot()
+		if len(events) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(events) == 0 {
+		t.Fatal("listener received no events after recovering from a panic")
+	}
+	var sawScreenOff bool
+	for _, ev := range events {
+		w := decodeWireStatus(t, ev)
+		if !w.ScreenOn {
+			sawScreenOff = true
+		}
+	}
+	if !sawScreenOff {
+		t.Fatalf("subsequent status events not delivered after panic: %v", events)
+	}
+	if err := eng.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+type blockingStatusListener struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	events  []string
+}
+
+func (l *blockingStatusListener) OnStatusChanged(statusJSON string) {
+	l.once.Do(func() { close(l.entered) })
+	<-l.release
+	l.mu.Lock()
+	l.events = append(l.events, statusJSON)
+	l.mu.Unlock()
+}
+
+func TestMobileBlockingStatusListenerDoesNotDeadlock(t *testing.T) {
+	payload := fixturePayload()
+	payload.Forwards = []bundle.ForwardRule{
+		{Name: "t3", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49378},
+		{Name: "opencode", Enabled: true, LocalPort: reserveFreePort(t), RemoteHost: "127.0.0.1", RemotePort: 49377},
+	}
+	payload.ReverseSocksPort = 0
+	payload.R2Crypt.PasswordIsObscured = false
+	configJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+
+	listener := &blockingStatusListener{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(listener.release) })
+	}
+	t.Cleanup(release)
+
+	eng, err := NewEngine(string(configJSON), t.TempDir(), listener)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if err := eng.StartStandby(); err != nil {
+		t.Fatalf("StartStandby: %v", err)
+	}
+	select {
+	case <-listener.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("status listener was never invoked")
+	}
+
+	statusCh := make(chan string, 1)
+	go func() { statusCh <- eng.GetStatusJSON() }()
+	select {
+	case raw := <-statusCh:
+		if decodeWireStatus(t, raw).State != "STANDBY" {
+			t.Fatalf("GetStatusJSON returned unexpected state: %s", raw)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("GetStatusJSON deadlocked while status listener was blocked")
+	}
+
+	screenDone := make(chan struct{})
+	go func() {
+		eng.NotifyScreenState(false)
+		close(screenDone)
+	}()
+	select {
+	case <-screenDone:
+	case <-time.After(time.Second):
+		t.Fatal("NotifyScreenState deadlocked while status listener was blocked")
+	}
+
+	// Stop must return even while the listener callback is blocked; the
+	// dispatcher then drains and exits once the callback unblocks.
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- eng.Stop() }()
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop deadlocked while status listener was blocked")
+	}
+
+	release()
+	if eng.dispatcher != nil {
+		select {
+		case <-eng.dispatcher.finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("status dispatcher goroutine did not exit after listener unblocked")
+		}
 	}
 }
 
@@ -1420,9 +1677,13 @@ func TestGoMobileExportedAPIConstraints(t *testing.T) {
 		t.Error(err)
 	}
 
-	// Engine may not expose fields other than supported types (and currently none).
-	if engineType.NumField() != 1 {
-		t.Errorf("Engine has %d fields, expected 1 unexported inner field", engineType.NumField())
+	// Engine must expose zero exported fields; unexported fields are invisible
+	// to gomobile.
+	for i := 0; i < engineType.NumField(); i++ {
+		field := engineType.Field(i)
+		if field.PkgPath == "" {
+			t.Errorf("Engine exposes exported field %s (%s); gomobile would bind it", field.Name, field.Type)
+		}
 	}
 	if err := errors.New("sanity"); err == nil {
 		t.Fatal("unreachable sanity check")

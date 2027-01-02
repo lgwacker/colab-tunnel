@@ -119,6 +119,7 @@ object AppUpdater {
     private const val MAX_API_RESPONSE_BYTES = 1024L * 1024L
     private const val STREAM_BUFFER_BYTES = 8 * 1024
     private const val PROGRESS_STEP_BYTES = 64L * 1024L
+    private const val PROGRESS_THROTTLE_NS = 100_000_000L
     private const val FILE_PROVIDER_SUFFIX = ".fileprovider"
     private const val MIME_TYPE_APK = "application/vnd.android.package-archive"
 
@@ -406,6 +407,7 @@ object AppUpdater {
             val digest = MessageDigest.getInstance("SHA-256")
             var bytesRead = 0L
             var lastProgressBytes = 0L
+            var lastProgressNs = System.nanoTime()
             onProgress(0L, totalBytes)
 
             activeConnection.inputStream.use { input ->
@@ -421,9 +423,13 @@ object AppUpdater {
                         }
                         digest.update(buffer, 0, read)
                         output.write(buffer, 0, read)
-                        if (bytesRead - lastProgressBytes >= PROGRESS_STEP_BYTES) {
+                        val nowNs = System.nanoTime()
+                        if (bytesRead - lastProgressBytes >= PROGRESS_STEP_BYTES &&
+                            nowNs - lastProgressNs >= PROGRESS_THROTTLE_NS
+                        ) {
                             onProgress(bytesRead, totalBytes)
                             lastProgressBytes = bytesRead
+                            lastProgressNs = nowNs
                         }
                     }
                     output.flush()

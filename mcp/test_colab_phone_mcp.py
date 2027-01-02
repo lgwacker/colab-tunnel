@@ -1948,6 +1948,31 @@ class TestTools(MockPhoneTestCase):
         self.assertEqual(self.state.requests[-1]["method"], "POST")
         self.assertEqual(self.state.requests[-1]["body"], {"text": ""})
 
+    def test_phone_clipboard_get_background_unavailable_403(self) -> None:
+        message = (
+            "Clipboard indisponível em segundo plano no Android 10+ "
+            "(requer foco de janela)."
+        )
+        self.state.overrides[("GET", "/v1/clipboard")] = {
+            "status": 403,
+            "body": {
+                "ok": False,
+                "code": "CLIPBOARD_UNAVAILABLE",
+                "error": message,
+            },
+        }
+        try:
+            result = self.mcp.call_tool("phone_clipboard", {"action": "get"})
+        finally:
+            self.state.overrides.pop(("GET", "/v1/clipboard"), None)
+        text = self.error_text(result)
+        self.assertIn("CLIPBOARD_UNAVAILABLE", text)
+        self.assertIn("HTTP 403", text)
+        self.assertIn(message, text)
+        record = self.state.requests[-1]
+        self.assertEqual(record["method"], "GET")
+        self.assertEqual(record["path"], "/v1/clipboard")
+
     def test_keepalive_reuses_single_connection(self) -> None:
         for _ in range(3):
             self.assertFalse(self.mcp.call_tool("phone_status", {})["isError"])

@@ -43,21 +43,114 @@ type DeviceControlHandler interface {
 
 // Engine is the Android-facing wrapper around tunnel.Engine.
 type Engine struct {
-	inner *tunnel.Engine
+	inner      *tunnel.Engine
+	dispatcher *statusDispatcher
 }
 
 // Test seams for ExchangeOAuthCode; unexported so gomobile never exposes them.
 var (
-	exchangeHTTPClient = http.DefaultClient
+	exchangeHTTPClient = &http.Client{Timeout: 30 * time.Second}
 	exchangeTokenURI   = colab.DefaultTokenURI
 )
+
+const (
+	maxBundleBytes              = 8 << 20
+	statusQueueCapacity         = 64
+	statusDispatcherStopTimeout = 100 * time.Millisecond
+)
+
+type statusDispatcher struct {
+	listener StatusListener
+	queue    chan string
+	done     chan struct{}
+	finished chan struct{}
+	mu       sync.Mutex
+	closed   bool
+}
+
+func newStatusDispatcher(listener StatusListener) *statusDispatcher {
+	d := &statusDispatcher{
+		listener: listener,
+		queue:    make(chan string, statusQueueCapacity),
+		done:     make(chan struct{}),
+		finished: make(chan struct{}),
+	}
+	go d.run()
+	return d
+}
+
+func (d *statusDispatcher) run() {
+	defer close(d.finished)
+	for {
+		select {
+		case status := <-d.queue:
+			deliverStatus(d.listener, status)
+		case <-d.done:
+			for {
+				select {
+				case status := <-d.queue:
+					deliverStatus(d.listener, status)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (d *statusDispatcher) enqueue(status string) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	select {
+	case d.queue <- status:
+		return
+	default:
+	}
+	select {
+	case <-d.queue:
+	default:
+	}
+	select {
+	case d.queue <- status:
+	default:
+	}
+}
+
+func (d *statusDispatcher) stop() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		close(d.done)
+	}
+	d.mu.Unlock()
+	timer := time.NewTimer(statusDispatcherStopTimeout)
+	defer timer.Stop()
+	select {
+	case <-d.finished:
+	case <-timer.C:
+	}
+}
+
+func deliverStatus(listener StatusListener, payload string) {
+	defer func() { _ = recover() }()
+	listener.OnStatusChanged(payload)
+}
 
 var runtimeTuningOnce sync.Once
 
 func configureMobileRuntime() {
 	runtimeTuningOnce.Do(func() {
-		debug.SetGCPercent(35)
-		debug.SetMemoryLimit(20 << 20)
+		debug.SetGCPercent(60)
+		debug.SetMemoryLimit(64 << 20)
 	})
 }
 
@@ -83,20 +176,23 @@ func NewEngine(configJSON string, stateDir string, listener StatusListener) (*En
 		return nil, err
 	}
 	opts := tunnel.Options{}
+	var dispatcher *statusDispatcher
 	if listener != nil {
+		dispatcher = newStatusDispatcher(listener)
 		opts.OnStatus = func(status tunnel.Status) {
 			data, err := json.Marshal(status)
 			if err != nil {
 				return
 			}
-			listener.OnStatusChanged(string(data))
+			dispatcher.enqueue(string(data))
 		}
 	}
 	inner, err := tunnel.NewEngine(&payload, stateDir, opts)
 	if err != nil {
+		dispatcher.stop()
 		return nil, err
 	}
-	return &Engine{inner: inner}, nil
+	return &Engine{inner: inner, dispatcher: dispatcher}, nil
 }
 
 // StartStandby binds the local 127.0.0.1 listeners and enters STANDBY without
@@ -110,10 +206,15 @@ func (e *Engine) StartStandby() error {
 
 // Stop tears down listeners, SSH and goroutines.
 func (e *Engine) Stop() error {
-	if e == nil || e.inner == nil {
+	if e == nil {
 		return nil
 	}
-	return e.inner.Stop()
+	var err error
+	if e.inner != nil {
+		err = e.inner.Stop()
+	}
+	e.dispatcher.stop()
+	return err
 }
 
 // WakeNow forces an immediate connection attempt.
@@ -258,6 +359,9 @@ func (e *Engine) FetchQuotasJSON() (string, error) {
 // DecryptBundle validates and decrypts a ColabTunnelBundleV1 envelope using
 // the bundle passphrase, returning the plaintext payload JSON.
 func DecryptBundle(bundleBytes []byte, passphrase string) (string, error) {
+	if len(bundleBytes) > maxBundleBytes {
+		return "", fmt.Errorf("bundle: size %d exceeds limit of %d bytes", len(bundleBytes), maxBundleBytes)
+	}
 	payload, err := bundle.Decrypt(bundleBytes, passphrase)
 	if err != nil {
 		return "", err
@@ -286,8 +390,10 @@ func ExchangeOAuthCode(clientID string, clientSecret string, code string) (strin
 	if trimmedCode == "" {
 		return "", errors.New("oauth: código de autorização é obrigatório")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	resp, err := colab.ExchangeAuthCode(
-		context.Background(),
+		ctx,
 		exchangeHTTPClient,
 		exchangeTokenURI,
 		trimmedClient,

@@ -17,7 +17,7 @@ object TunnelColors {
 
     val TextPrimary = Color(0xFFF4F4F5)      // crisp bone-white
     val TextSecondary = Color(0xFFA1A1AA)    // secondary gray
-    val TextMuted = Color(0xFF71717A)        // muted zinc
+    val TextMuted = Color(0xFF8E8E98)        // muted zinc
 
     val LiveEmerald = Color(0xFF22C55E)      // ONLY tiny live status dots
     val QuotaBarHealthy = Color(0xFFE4E4E7)  // solid current fill (healthy)

@@ -18,7 +18,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -410,8 +409,8 @@ private fun ColabTunnelApp(
     }
 
     val secure = destination == AppDestination.ONBOARDING || showOAuthDialog
-    SideEffect { onSecureFlagChange(secure) }
-    DisposableEffect(Unit) {
+    DisposableEffect(secure) {
+        onSecureFlagChange(secure)
         onDispose { onSecureFlagChange(false) }
     }
 

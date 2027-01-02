@@ -107,6 +107,7 @@ type wsConn struct {
 var _ net.Conn = (*wsConn)(nil)
 
 func newWSConn(conn *websocket.Conn) *wsConn {
+	conn.SetReadLimit(8 << 20)
 	return &wsConn{conn: conn}
 }
 
