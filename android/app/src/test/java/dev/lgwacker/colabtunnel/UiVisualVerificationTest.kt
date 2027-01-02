@@ -20,10 +20,12 @@ import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import dev.lgwacker.colabtunnel.devicecontrol.AuditEntry
@@ -905,13 +907,23 @@ class UiVisualVerificationTest {
                     .isNotEmpty()
         }
 
-        composeTestRule.onNodeWithText("Auditoria local").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("OK").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Bloqueado Tier 3").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Negado").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("com.android.chrome").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("com.nu.production").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("com.whatsapp").performScrollTo().assertIsDisplayed()
+        val auditList = composeTestRule.onNodeWithTag("device_control_audit_list")
+        auditList.performScrollToNode(hasText("Auditoria local"))
+        composeTestRule.onNodeWithText("Auditoria local").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("OK"))
+        composeTestRule.onNodeWithText("OK").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("Bloqueado Tier 3"))
+        composeTestRule.onNodeWithText("Bloqueado Tier 3").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("Negado"))
+        composeTestRule.onNodeWithText("Negado").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("com.android.chrome"))
+        composeTestRule.onNodeWithText("com.android.chrome").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("com.nu.production"))
+        composeTestRule.onNodeWithText("com.nu.production").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("com.whatsapp"))
+        composeTestRule.onNodeWithText("com.whatsapp").assertIsDisplayed()
+        auditList.performScrollToNode(hasText("Auditoria local"))
+        composeTestRule.waitForIdle()
 
         val auditBitmap = withRobolectricFrameCommit {
             composeTestRule.onNode(isDialog()).captureToImage().asAndroidBitmap()

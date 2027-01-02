@@ -12,11 +12,13 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
@@ -931,20 +933,21 @@ class DeviceControlE2ETest {
             composeRule.waitUntil(10_000) {
                 composeRule.onAllNodesWithText("Auditoria local")
                     .fetchSemanticsNodes().isNotEmpty() &&
-                    composeRule.onAllNodesWithText("Bloqueado Tier 3")
-                        .fetchSemanticsNodes().isNotEmpty() &&
-                    composeRule.onAllNodesWithText("OK")
-                        .fetchSemanticsNodes().isNotEmpty() &&
                     composeRule.onAllNodesWithText("Negado")
                         .fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
+            val auditList = composeRule.onNodeWithTag("device_control_audit_list")
+            auditList.performScrollToNode(hasText("Auditoria local"))
             composeRule.onNodeWithText("Auditoria local").assertIsDisplayed()
-            composeRule.onAllNodesWithText("OK")[0].assertIsDisplayed()
+            auditList.performScrollToNode(hasText("Negado"))
+            composeRule.onAllNodesWithText("Negado")[0].assertIsDisplayed()
+            auditList.performScrollToNode(hasText("Bloqueado Tier 3"))
             composeRule.onAllNodesWithText("Bloqueado Tier 3")[0].assertIsDisplayed()
-            composeRule.onAllNodesWithText("Negado")[0]
-                .performScrollTo()
-                .assertIsDisplayed()
+            auditList.performScrollToNode(hasText("OK"))
+            composeRule.onAllNodesWithText("OK")[0].assertIsDisplayed()
+            auditList.performScrollToNode(hasText("Auditoria local"))
+            composeRule.waitForIdle()
 
             captureVerifiedScreenshot("05-emulator-device-control-audit.png")
         } finally {
